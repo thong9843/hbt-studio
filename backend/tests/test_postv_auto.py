@@ -116,3 +116,139 @@ def test_build_auto_script():
     p2.comments = [c.model_copy() for c in project.comments]
     build_auto_script(p2, style_id="ke-chuyen", comments_count=2, seed=42)
     assert [s.voice for s in p.segments] == [s.voice for s in p2.segments]
+
+
+def test_tier1_junk_filter_and_log_engagement_ranking():
+    from hbt.postv.auto import rank_comments_tier1, score_comment
+
+    comments = [
+        PostvComment(id="j1", text="hóng", likes=500),
+        PostvComment(id="j2", text=".", likes=300),
+        PostvComment(id="j3", text="chấm", likes=250),
+        PostvComment(id="j4", text="xin link với bạn ơi", likes=400),
+        PostvComment(id="j5", text="kkk", likes=120),
+        PostvComment(id="j6", text="oke", likes=90),
+        PostvComment(id="j7", text="up", likes=60),
+        PostvComment(id="j8", text="@minh_anh @hoang_nam", likes=200),
+        PostvComment(id="j9", text="https://shopee.vn/deal-hot", likes=150),
+        PostvComment(id="j10", text="😂🔥💀", likes=999),
+        PostvComment(
+            id="g1",
+            text="Mình từng gặp tình huống y chang ở công ty cũ, xử lý khéo lắm mới êm.",
+            likes=320,
+            replies=28,
+        ),
+        PostvComment(
+            id="g2",
+            text="Đúng kiểu nghe xong chỉ biết đứng hình mất năm giây luôn á trời.",
+            likes=450,
+            replies=1,
+        ),
+        PostvComment(
+            id="g3",
+            text="Đúng kiểu nghe xong chỉ biết đứng hình mất năm giây luôn á trời.",
+            likes=10,
+        ),
+    ]
+    candidates, rejected = rank_comments_tier1(comments, top_n=10)
+    cand_ids = [c.id for c in candidates]
+    assert set(cand_ids) == {"g1", "g2"}
+    assert len(rejected) == 11
+    # g1 có replies=28 giúp điểm tổng hợp log1p(likes)*1.0 + log1p(replies)*1.4 vượt g2 (replies=1)
+    assert score_comment(candidates[0]) > score_comment(candidates[1])
+    assert cand_ids[0] == "g1"
+
+
+def test_tier2_curate_comments_orders_story_arc_and_sanitizes_lead_ins(monkeypatch):
+    from hbt.postv import auto as auto_mod
+
+    calls: list[dict] = []
+
+    def fake_gen(sys_p, user_p, **kwargs):
+        calls.append(kwargs)
+        return (
+            {
+                "selected": [
+                    {
+                        "id": "c3",
+                        "lead_in": "Góc nhìn đầu tiên từ người trong cuộc:",
+                        "reason": "mở bài hợp lý",
+                    },
+                    {
+                        "id": "hallucinated-id",
+                        "lead_in": "Không tồn tại",
+                        "reason": "rác",
+                    },
+                    {
+                        "id": "c1",
+                        "lead_in": "Nhưng pha phản biện {gắt} này | mới đáng chú ý:",
+                        "reason": "punchline",
+                    },
+                ]
+            },
+            {"model": "gemini-3.1-flash-lite"},
+        )
+
+    monkeypatch.setattr(auto_mod, "generate_structured_json", fake_gen)
+    candidates = [
+        PostvComment(
+            id="c1", text="Phản biện siêu sắc bén ở cuối danh sách.", likes=400, replies=20
+        ),
+        PostvComment(id="c2", text="Ý kiến bình thường ở giữa.", likes=200, replies=5),
+        PostvComment(id="c3", text="Mở góc nhìn gần gũi cho câu chuyện.", likes=150, replies=8),
+    ]
+    res = auto_mod.select_comments_two_tier("Bài gốc về văn phòng", candidates, target_count=3)
+    assert calls[0]["model"] == "gemini-3.1-flash-lite"
+    assert res.plan.tier2_used is True
+    assert [c.id for c in res.selected] == ["c3", "c1"]
+    assert res.selected[0].lead_in == "Góc nhìn đầu tiên từ người trong cuộc:"
+    # K-33: loại sạch { } |
+    assert "{" not in res.selected[1].lead_in and "|" not in res.selected[1].lead_in
+
+
+def test_tier2_offline_fallback_on_missing_key_or_error(monkeypatch):
+    from hbt.postv import auto as auto_mod
+    from hbt.shared.llm import GeminiClientError
+
+    def raise_offline(*args, **kwargs):
+        raise GeminiClientError(
+            "Thiếu GEMINI_API_KEY", status_code=401, reason="invalid_or_missing_api_key"
+        )
+
+    monkeypatch.setattr(auto_mod, "generate_structured_json", raise_offline)
+    comments = [
+        PostvComment(
+            id="c1", text="Bình luận chất lượng top 1 rất đáng đọc.", likes=800, replies=30
+        ),
+        PostvComment(
+            id="c2", text="Bình luận chất lượng top 2 nhiều phản hồi.", likes=300, replies=12
+        ),
+        PostvComment(id="c3", text="Bình luận chất lượng top 3 ổn áp.", likes=50, replies=2),
+        PostvComment(id="j1", text="hóng", likes=9999),
+    ]
+    res = auto_mod.select_comments_two_tier("Bài gốc", comments, target_count=3, use_tier2=True)
+    assert res.plan.tier2_used is False
+    assert [c.id for c in res.selected] == ["c1", "c2", "c3"]
+    assert res.plan.fallback_reason
+
+
+def test_video_only_post_generates_voice_and_passes_render_problems():
+    project = PostvProject(slug="vid-only", title="Video Only")
+    project.post.text = ""
+    project.post.media = ["media/post_clip.mp4"]
+    project.voice.file = "voice.wav"
+    project.comments = [
+        PostvComment(
+            id="c1",
+            text="Pha xử lý quá mượt luôn á trời!",
+            likes=120,
+            lead_in="Cư dân mạng cũng phải trầm trồ:",
+        )
+    ]
+
+    build_auto_script(project, style_id="ke-chuyen", comments_count=1, seed=1)
+    assert project.render_problems() == []
+    post_segs = [s for s in project.segments if s.role == "post"]
+    assert all(s.voice.strip() for s in post_segs)
+    assert all("{" not in s.voice and "|" not in s.voice for s in project.segments)
+    assert any(s.voice == "Cư dân mạng cũng phải trầm trồ:" for s in project.segments)
