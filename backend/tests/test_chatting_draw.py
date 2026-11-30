@@ -124,7 +124,7 @@ def test_draw_message_with_image_and_video_media(tmp_path):
     media_dir = tmp_path / "media"
     media_dir.mkdir(parents=True)
     img_path = media_dir / "photo.png"
-    # Tạo ảnh ngang 1200x600 -> phải thu về rộng tối đa 560px, cao 280px (tỉ lệ 2:1)
+    # Tạo ảnh ngang 1200x600 -> phải thu về rộng tối đa 520px, cao 260px (tỉ lệ 2:1)
     Image.new("RGB", (1200, 600), (220, 40, 80)).save(img_path)
 
     vid_path = media_dir / "clip.mp4"
@@ -150,22 +150,43 @@ def test_draw_message_with_image_and_video_media(tmp_path):
     )
 
     img_size = renderer.resolve_message_media_size(msg_img)
-    assert img_size == (560, 280)
+    assert img_size == (520, 260)
 
     bw_img, bh_img, _ = renderer.measure_message(msg_img)
-    assert bw_img >= 560 + 32
-    assert bh_img > 280
+    assert bw_img >= 520 + 32
+    assert bh_img > 260
 
     rects = renderer.compute_video_media_rects([msg_img, msg_vid], scroll_offset=0.0)
     assert len(rects) == 1
     m_idx, m_p, cx, cy, mw, mh = rects[0]
     assert m_idx == 1
     assert m_p == vid_path
-    assert mw <= 560 and mh > 0 and cx >= 0 and cy >= 0
+    assert mw <= 520 and mh > 0 and cx >= 0 and cy >= 0
 
-    frame = renderer.render_chat_view([msg_img, msg_vid])
-    assert frame.size == (CANVAS_WIDTH, CANVAS_HEIGHT)
-    frame.close()
+    ov_red = Image.new("RGBA", (mw, mh), (235, 30, 45, 255))
+    ov_blue = Image.new("RGBA", (mw, mh), (20, 180, 95, 255))
+    try:
+        f_red = renderer.render_chat_view([msg_img, msg_vid], media_frame_overrides={1: ov_red})
+        f_green = renderer.render_chat_view([msg_img, msg_vid], media_frame_overrides={1: ov_blue})
+        assert f_red.size == (CANVAS_WIDTH, CANVAS_HEIGHT)
+        center_px = (cx + mw // 2, cy + mh // 2)
+        assert f_red.getpixel(center_px)[:3] == (235, 30, 45)
+        assert f_green.getpixel(center_px)[:3] == (20, 180, 95)
+
+        # Khi pop-in scale 0.82 neo góc dưới-phải, góc dưới-phải clip giữ nguyên khoảng lề phải
+        f_pop = renderer.render_chat_view(
+            [msg_img, msg_vid],
+            scale_last_msg=0.82,
+            media_frame_overrides={1: ov_red},
+        )
+        assert f_pop.size == (CANVAS_WIDTH, CANVAS_HEIGHT)
+        f_red.close()
+        f_green.close()
+        f_pop.close()
+    finally:
+        ov_red.close()
+        ov_blue.close()
+        renderer.close()
 
 
 def test_flat_ios_themes_zero_box_shadow_and_bubble_cache():

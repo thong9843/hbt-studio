@@ -18,7 +18,7 @@ import wave
 from collections.abc import Callable
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageSequence
 
 from hbt.chatting.audio import mix_voice_and_bgm_playlist
 from hbt.chatting.draw import ChatFrameRenderer, compute_meme_rect
@@ -88,6 +88,64 @@ def spring_scale_curve(num_frames: int = 16) -> list[float]:
                 break
         out.append(round(val, 4))
     return out
+
+
+def _predecode_media_bubble_frames(
+    mpath: Path,
+    mw: int,
+    mh: int,
+    out_dir: Path,
+    *,
+    max_duration_s: float = 3.0,
+    target_fps: int = 30,
+) -> list[Path]:
+    """Giải mã sẵn clip/GIF đính kèm trong bong bóng (<=3s @ 30fps, thu gọn theo khung)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    max_frames = max(1, int(round(max_duration_s * target_fps)))
+    ext = mpath.suffix.lower()
+
+    if ext in {".gif", ".webp"}:
+        paths: list[Path] = []
+        try:
+            with Image.open(mpath) as im:
+                for idx, raw_frame in enumerate(ImageSequence.Iterator(im)):
+                    if idx >= max_frames:
+                        break
+                    rgba = raw_frame.convert("RGBA")
+                    resized = rgba.resize((mw, mh), Image.Resampling.LANCZOS)
+                    rgba.close()
+                    fpath = out_dir / f"f_{idx:03d}.png"
+                    resized.save(fpath, format="PNG", compress_level=1)
+                    resized.close()
+                    paths.append(fpath)
+        except Exception as e:
+            logger.warning("Không giải mã được GIF/WebP %s: %s", mpath, e)
+            return []
+        return paths
+
+    try:
+        run_ffmpeg_low_prio(
+            [
+                "-threads",
+                "1",
+                "-t",
+                f"{max_duration_s:.2f}",
+                "-i",
+                str(mpath),
+                "-vf",
+                (
+                    f"fps={target_fps},scale={mw}:{mh}:force_original_aspect_ratio=increase,"
+                    f"crop={mw}:{mh}"
+                ),
+                "-q:v",
+                "3",
+                str(out_dir / "f_%03d.jpg"),
+            ]
+        )
+    except Exception as e:
+        logger.warning("Không giải mã được video media bubble %s: %s", mpath, e)
+        return []
+    return sorted(out_dir.glob("f_*.jpg"))
 
 
 def step_critically_damped_spring(
@@ -325,8 +383,8 @@ def render_chat_video(
                     pass
 
     renderer = ChatFrameRenderer(theme, doc.characters, avatar_images, project_dir=project_dir)
-    video_media_spans: dict[int, list[tuple[float, float, Path, int, int, int, int]]] = {}
     coord_scale = width / 1080.0
+    msg_appear_time: dict[int, float] = {}
 
     from hbt.app_settings import AppSettingsStore
     from hbt.shared.pipeline.watermark import render_watermark_png
@@ -381,6 +439,52 @@ def render_chat_video(
     chunk_pngs: list[Path] = []
     last_chunk_fname = ""
     chunk_snapped_dur: float = 0.0
+    chunk_vmedia_frames: dict[int, list[Path]] = {}
+    chunk_vmedia_dirs: list[Path] = []
+    active_chunk_tag = 0
+
+    def _visible_video_msg_indices(
+        v_msgs: list[Message], scroll_y: float | None, card_h: int | None
+    ) -> list[int]:
+        if not any(getattr(m, "media_type", None) == "video" for m in v_msgs):
+            return []
+        items, content_h, _ = renderer._compute_layout(v_msgs)
+        actual_h = (
+            card_h
+            if card_h is not None
+            else min(
+                renderer.theme.frame_max_height,
+                max(340, renderer.theme.header_height + content_h + renderer.theme.footer_height),
+            )
+        )
+        vp_h = renderer.viewport_height(actual_h)
+        sc_y = max(0.0, float(scroll_y if scroll_y is not None else (content_h - vp_h)))
+        vis: list[int] = []
+        for it in items:
+            if it.kind != "message":
+                continue
+            m = v_msgs[it.msg_idx]
+            if getattr(m, "media_type", None) != "video":
+                continue
+            vy = it.y_top - sc_y
+            if (vy + it.height) >= -40 and vy <= vp_h + 40:
+                vis.append(it.msg_idx)
+        return vis
+
+    def _get_vmedia_frames(msg_idx: int) -> list[Path]:
+        if msg_idx in chunk_vmedia_frames:
+            return chunk_vmedia_frames[msg_idx]
+        msg = doc.messages[msg_idx]
+        mpath = renderer._resolve_media_path(msg)
+        msize = renderer.resolve_message_media_size(msg)
+        if mpath is None or msize is None:
+            chunk_vmedia_frames[msg_idx] = []
+            return []
+        vdir = frames_dir / f"vmedia_{active_chunk_tag:03d}_{msg_idx:03d}"
+        chunk_vmedia_dirs.append(vdir)
+        frames = _predecode_media_bubble_frames(mpath, msize[0], msize[1], vdir)
+        chunk_vmedia_frames[msg_idx] = frames
+        return frames
 
     def snap_dur(raw_d: float) -> float:
         """Khóa mốc frame tích lũy `round(acc_t * fps)` để không rơi/lặp frame."""
@@ -408,29 +512,50 @@ def render_chat_video(
         meme_opacity: float = 1.0,
         meme_scale: float = 1.0,
         frame_h_override: int | None = None,
+        t_media_s: float | None = None,
     ) -> None:
         nonlocal frame_counter, last_chunk_fname, chunk_snapped_dur
         fname = f"frame_{frame_counter:05d}.png"
         fpath = frames_dir / fname
 
-        img = renderer.render_chat_view(
-            visible_messages=v_msgs,
-            show_typing=s_typing,
-            typing_char_id=t_char_id,
-            typing_pulse_step=t_pulse,
-            active_sticker_img=s_img,
-            sticker_from_right=s_right,
-            scale_last_msg=scale_msg,
-            show_seen=s_seen,
-            scroll_offset_override=s_scroll,
-            is_meme_cutin=is_cutin,
-            last_msg_opacity=msg_opacity,
-            last_msg_offset_y=msg_offset_y,
-            typing_opacity=typing_opacity,
-            meme_opacity=meme_opacity,
-            meme_scale=meme_scale,
-            frame_height_override=frame_h_override,
-        )
+        media_overrides: dict[int, Image.Image] = {}
+        if t_media_s is not None:
+            for midx in _visible_video_msg_indices(v_msgs, s_scroll, frame_h_override):
+                vpaths = _get_vmedia_frames(midx)
+                if not vpaths:
+                    continue
+                t0_m = msg_appear_time.get(midx, t_media_s)
+                local_t = max(0.0, t_media_s - t0_m)
+                fidx = int(local_t * 30.0) % len(vpaths)
+                try:
+                    with Image.open(vpaths[fidx]) as raw_v:
+                        media_overrides[midx] = raw_v.convert("RGBA")
+                except Exception:
+                    pass
+
+        try:
+            img = renderer.render_chat_view(
+                visible_messages=v_msgs,
+                show_typing=s_typing,
+                typing_char_id=t_char_id,
+                typing_pulse_step=t_pulse,
+                active_sticker_img=s_img,
+                sticker_from_right=s_right,
+                scale_last_msg=scale_msg,
+                show_seen=s_seen,
+                scroll_offset_override=s_scroll,
+                is_meme_cutin=is_cutin,
+                last_msg_opacity=msg_opacity,
+                last_msg_offset_y=msg_offset_y,
+                typing_opacity=typing_opacity,
+                meme_opacity=meme_opacity,
+                meme_scale=meme_scale,
+                frame_height_override=frame_h_override,
+                media_frame_overrides=media_overrides or None,
+            )
+        finally:
+            for ov in media_overrides.values():
+                ov.close()
         if wm_img is not None and not is_cutin:
             img.alpha_composite(wm_img)
         img.save(fpath, format="PNG", compress_level=1)
@@ -446,6 +571,9 @@ def render_chat_video(
 
     try:
         for chunk_idx in range(0, len(active_states), chunk_size):
+            active_chunk_tag = chunk_idx // chunk_size
+            chunk_vmedia_frames.clear()
+            chunk_vmedia_dirs.clear()
             chunk_states = active_states[chunk_idx : chunk_idx + chunk_size]
             chunk_concat_lines.clear()
             chunk_concat_lines.append("ffconcat version 1.0\n")
@@ -457,6 +585,7 @@ def render_chat_video(
 
             for local_i, state in enumerate(chunk_states):
                 global_i = chunk_idx + local_i
+                is_final_state = global_i == len(active_states) - 1
                 stk_img = None
                 stk_file = state_meme_files.get(global_i) if state.active_sticker else None
                 if stk_file and stk_file.is_file():
@@ -468,6 +597,10 @@ def render_chat_video(
                             pass
 
                 visible_msgs = doc.messages[: state.visible_count]
+                if not state.show_typing and state.visible_count > 0:
+                    for vis_i in range(state.visible_count):
+                        if vis_i not in msg_appear_time:
+                            msg_appear_time[vis_i] = state.start_time
                 frame_dur = min(state.duration, max(0.01, target_duration - state.start_time))
                 state_local_start = chunk_snapped_dur
 
@@ -509,18 +642,6 @@ def render_chat_video(
                         (stk_file, state_local_start, m_dur, ss_start, sx, sy, sw, sh)
                     )
 
-                if not state.show_typing:
-                    for m_idx, m_path, cx, cy, mw, mh in renderer.compute_video_media_rects(
-                        visible_msgs, target_scroll_y, card_height=target_card_h
-                    ):
-                        sx = int(round(cx * coord_scale))
-                        sy = int(round(cy * coord_scale))
-                        sw = max(16, (int(round(mw * coord_scale)) // 2) * 2)
-                        sh = max(16, (int(round(mh * coord_scale)) // 2) * 2)
-                        video_media_spans.setdefault(m_idx, []).append(
-                            (state.start_time, state.start_time + frame_dur, m_path, sx, sy, sw, sh)
-                        )
-
                 # 1. Typing 60fps: trượt cuộn lò xo mượt + sóng 3 chấm dịu
                 if state.show_typing:
                     num_sub = max(12, int(round(frame_dur * fps)))
@@ -557,6 +678,7 @@ def render_chat_video(
                             dur=sub_dur,
                             typing_opacity=t_op,
                             frame_h_override=cur_h,
+                            t_media_s=state.start_time + t_local,
                         )
                     current_card_h = target_card_h
 
@@ -594,6 +716,7 @@ def render_chat_video(
                             msg_opacity=op,
                             msg_offset_y=0.0,
                             frame_h_override=cur_h,
+                            t_media_s=state.start_time + (k + 0.5) * sub_dur,
                         )
                     current_card_h = target_card_h
 
@@ -621,23 +744,46 @@ def render_chat_video(
                             meme_opacity=ease,
                             meme_scale=0.94 + 0.06 * ease,
                             frame_h_override=target_card_h,
+                            t_media_s=state.start_time + (k + 0.5) * in_sub,
                         )
                     current_scroll_y = target_scroll_y
                     scroll_vel = 0.0
                     if hold_d > 0.01:
-                        save_subframe(
-                            v_msgs=visible_msgs,
-                            s_img=stk_img,
-                            s_right=state.sticker_from_right,
-                            s_seen=state.show_seen,
-                            s_scroll=current_scroll_y,
-                            is_cutin=True,
-                            dur=hold_d,
-                            meme_opacity=1.0,
-                            meme_scale=1.0,
-                            frame_h_override=target_card_h,
+                        vis_vid_hold = _visible_video_msg_indices(
+                            visible_msgs, current_scroll_y, target_card_h
                         )
+                        if vis_vid_hold:
+                            n_hold = max(1, int(round(hold_d * 30.0)))
+                            h_sub = hold_d / float(n_hold)
+                            for k in range(n_hold):
+                                save_subframe(
+                                    v_msgs=visible_msgs,
+                                    s_img=stk_img,
+                                    s_right=state.sticker_from_right,
+                                    s_seen=state.show_seen,
+                                    s_scroll=current_scroll_y,
+                                    is_cutin=True,
+                                    dur=h_sub,
+                                    meme_opacity=1.0,
+                                    meme_scale=1.0,
+                                    frame_h_override=target_card_h,
+                                    t_media_s=state.start_time + in_d + (k + 0.5) * h_sub,
+                                )
+                        else:
+                            save_subframe(
+                                v_msgs=visible_msgs,
+                                s_img=stk_img,
+                                s_right=state.sticker_from_right,
+                                s_seen=state.show_seen,
+                                s_scroll=current_scroll_y,
+                                is_cutin=True,
+                                dur=hold_d,
+                                meme_opacity=1.0,
+                                meme_scale=1.0,
+                                frame_h_override=target_card_h,
+                            )
                     n_out = max(6, int(round(out_d * fps)))
+                    out_sub = out_d / float(n_out)
                     for k in range(n_out):
                         ease_out = 1.0 - cubic_ease_out((k + 1) / float(n_out))
                         save_subframe(
@@ -647,15 +793,17 @@ def render_chat_video(
                             s_seen=state.show_seen,
                             s_scroll=current_scroll_y,
                             is_cutin=True,
-                            dur=out_d / float(n_out),
+                            dur=out_sub,
                             meme_opacity=max(0.0, ease_out),
                             meme_scale=1.0,
                             frame_h_override=target_card_h,
+                            t_media_s=state.start_time + in_d + hold_d + (k + 0.5) * out_sub,
                         )
 
-                # 4. Đọc thoại / đệm cuối +1.2s: hoàn tất cuộn lò xo rồi giữ 1 frame tĩnh
+                # 4. Đọc thoại / đệm cuối +1.2s: hoàn tất cuộn rồi giữ tĩnh (hoặc phát 30fps)
                 else:
                     remain_dur = frame_dur
+                    settle_elapsed = 0.0
                     need_settle = (
                         abs(target_scroll_y - current_scroll_y) > 0.5
                         or target_card_h > current_card_h
@@ -685,8 +833,10 @@ def render_chat_video(
                                 is_cutin=bool(state.is_meme_cutin and stk_img is not None),
                                 dur=s_sub,
                                 frame_h_override=cur_h,
+                                t_media_s=state.start_time + settle_elapsed + 0.5 * s_sub,
                             )
                             remain_dur -= s_sub
+                            settle_elapsed += s_sub
                             if (
                                 abs(target_scroll_y - current_scroll_y) <= 0.4
                                 and cur_h >= target_card_h
@@ -697,20 +847,50 @@ def render_chat_video(
                     scroll_vel = 0.0
                     current_card_h = target_card_h
                     if remain_dur > 1e-3:
-                        save_subframe(
-                            v_msgs=visible_msgs,
-                            s_typing=False,
-                            t_char_id=None,
-                            t_pulse=0,
-                            s_img=stk_img,
-                            s_right=state.sticker_from_right,
-                            scale_msg=1.0,
-                            s_seen=state.show_seen,
-                            s_scroll=current_scroll_y,
-                            is_cutin=bool(state.is_meme_cutin and stk_img is not None),
-                            dur=max(1.0 / float(fps), remain_dur),
-                            frame_h_override=current_card_h,
+                        has_vis_vid = not is_final_state and bool(
+                            _visible_video_msg_indices(
+                                visible_msgs, current_scroll_y, current_card_h
+                            )
                         )
+                        if has_vis_vid and remain_dur > (2.0 / 30.0):
+                            n_vsub = max(1, int(round(remain_dur * 30.0)))
+                            v_sub = remain_dur / float(n_vsub)
+                            for k in range(n_vsub):
+                                save_subframe(
+                                    v_msgs=visible_msgs,
+                                    s_typing=False,
+                                    t_char_id=None,
+                                    t_pulse=0,
+                                    s_img=stk_img,
+                                    s_right=state.sticker_from_right,
+                                    scale_msg=1.0,
+                                    s_seen=state.show_seen,
+                                    s_scroll=current_scroll_y,
+                                    is_cutin=bool(state.is_meme_cutin and stk_img is not None),
+                                    dur=v_sub,
+                                    frame_h_override=current_card_h,
+                                    t_media_s=state.start_time + settle_elapsed + (k + 0.5) * v_sub,
+                                )
+                        else:
+                            save_subframe(
+                                v_msgs=visible_msgs,
+                                s_typing=False,
+                                t_char_id=None,
+                                t_pulse=0,
+                                s_img=stk_img,
+                                s_right=state.sticker_from_right,
+                                scale_msg=1.0,
+                                s_seen=state.show_seen,
+                                s_scroll=current_scroll_y,
+                                is_cutin=bool(state.is_meme_cutin and stk_img is not None),
+                                dur=max(1.0 / float(fps), remain_dur),
+                                frame_h_override=current_card_h,
+                                t_media_s=(
+                                    state.start_time + settle_elapsed
+                                    if is_final_state
+                                    else state.start_time + settle_elapsed + 0.5 * remain_dur
+                                ),
+                            )
 
                 pct = 35 + int(25 * (global_i + 1) / total_states)
                 tick(pct, f"Vẽ & nén phân đoạn {global_i + 1}/{total_states}")
@@ -881,12 +1061,18 @@ def render_chat_video(
             for pm in pre_meme_files:
                 pm.unlink(missing_ok=True)
 
-            # Dọn dẹp ngay toàn bộ sub-frame PNG tạm thời và ffconcat của chunk vừa xử lý
+            # Dọn dẹp ngay toàn bộ PNG tạm, ffconcat và thư mục frame clip của chunk vừa xử lý
             for p in chunk_pngs:
                 p.unlink(missing_ok=True)
             chunk_concat_file.unlink(missing_ok=True)
+            for vdir in chunk_vmedia_dirs:
+                shutil.rmtree(vdir, ignore_errors=True)
+            chunk_vmedia_frames.clear()
+            chunk_vmedia_dirs.clear()
             gc.collect()
     finally:
+        for vdir in chunk_vmedia_dirs:
+            shutil.rmtree(vdir, ignore_errors=True)
         renderer.close()
 
     chunks_concat = frames_dir / "chunks.ffconcat"
@@ -957,7 +1143,7 @@ def render_chat_video(
         workdir=build_dir,
     )
 
-    # 5. Ghép các phân đoạn video + Audio (-c:v copy khi không có in-chat video media) (75-95%)
+    # 5. Nối thẳng stream video (-c:v copy) + Audio AAC 48kHz (75-95%)
     tick(75, "Ghép video FFmpeg theo phân đoạn")
     render_id = int(time.time())
     out_mp4 = renders_dir / f"render_{render_id}.mp4"
@@ -973,107 +1159,30 @@ def render_chat_video(
         str(chunks_concat),
         "-i",
         str(final_audio),
+        "-threads",
+        "2",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-b:a",
+        "192k",
+        "-max_muxing_queue_size",
+        "512",
+        "-movflags",
+        "+faststart",
+        "-t",
+        f"{target_duration:.3f}",
+        str(out_mp4),
     ]
-
-    if video_media_spans:
-        next_inp_idx = 2
-        filter_parts: list[str] = ["[0:v]null[v_base]"]
-        prev_v = "v_base"
-
-        for v_idx, (_msg_idx, spans) in enumerate(sorted(video_media_spans.items())):
-            first_t = spans[0][0]
-            last_t = spans[-1][1]
-            m_path = spans[0][2]
-            sx, sw, sh = spans[0][3], spans[0][5], spans[0][6]
-            vis_dur = max(0.2, last_t - first_t)
-            cmd.extend(
-                ["-threads", "1", "-stream_loop", "-1", "-t", f"{vis_dur:.3f}", "-i", str(m_path)]
-            )
-            inp_idx = next_inp_idx
-            next_inp_idx += 1
-            filter_parts.append(
-                f"[{inp_idx}:v]scale={sw}:{sh}:flags=lanczos,setsar=1,"
-                f"setpts=PTS-STARTPTS+{first_t:.4f}/TB[vm{v_idx}]"
-            )
-            distinct_ys = list(dict.fromkeys(sp[4] for sp in spans))
-            if len(distinct_ys) == 1:
-                y_expr = str(distinct_ys[0])
-            else:
-                y_expr = str(spans[-1][4])
-                for s_t, e_t, _p, _x, sy, _w, _h in reversed(spans[:-1]):
-                    y_expr = f"if(between(t,{s_t:.4f},{e_t:.4f}),{sy},{y_expr})"
-            enable_expr = "+".join(f"between(t,{s_t:.4f},{e_t:.4f})" for s_t, e_t, *_ in spans)
-            next_v = f"v_media{v_idx}"
-            filter_parts.append(
-                f"[{prev_v}][vm{v_idx}]overlay=x={sx}:y='{y_expr}':"
-                f"enable='{enable_expr}':eof_action=pass[{next_v}]"
-            )
-            prev_v = next_v
-
-        filter_complex = ";".join(filter_parts)
-        cmd.extend(
-            [
-                "-filter_threads",
-                "1",
-                "-filter_complex_threads",
-                "1",
-                "-filter_complex",
-                filter_complex,
-                "-map",
-                f"[{prev_v}]",
-                "-map",
-                "1:a",
-                *FFMPEG_ENCODE_CLAMP,
-                "-x264-params",
-                "threads=2:lookahead_threads=1:rc-lookahead=10:sync-lookahead=0",
-                "-pix_fmt",
-                "yuv420p",
-                "-r",
-                str(fps),
-                "-c:a",
-                "aac",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-b:a",
-                "192k",
-                "-movflags",
-                "+faststart",
-                "-t",
-                f"{target_duration:.3f}",
-                str(out_mp4),
-            ]
-        )
-    else:
-        # Không có video media overlay: nối thẳng stream video (-c:v copy) tiết kiệm tối đa CPU/RAM
-        cmd.extend(
-            [
-                "-threads",
-                "2",
-                "-map",
-                "0:v",
-                "-map",
-                "1:a",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-b:a",
-                "192k",
-                "-max_muxing_queue_size",
-                "512",
-                "-movflags",
-                "+faststart",
-                "-t",
-                f"{target_duration:.3f}",
-                str(out_mp4),
-            ]
-        )
 
     run_ffmpeg_low_prio(cmd)
 

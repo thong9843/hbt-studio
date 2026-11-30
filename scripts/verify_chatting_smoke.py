@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,7 @@ for p in (BACKEND_DIR, SCRIPTS_DIR):
         sys.path.insert(0, str(p))
 
 from benchmark_render_resources import ResourceMonitor
-from hbt.chatting.draw import CANVAS_WIDTH, ChatFrameRenderer
+from hbt.chatting.draw import CANVAS_HEIGHT, CANVAS_WIDTH, ChatFrameRenderer
 from hbt.chatting.models import Character, ChatDoc, Message
 from hbt.chatting.render import (
     cubic_ease_out,
@@ -376,11 +377,230 @@ def _render_with_monitor(slug: str, out_dir: Path) -> tuple[Path, dict[str, Any]
     return out_mp4, perf
 
 
+def _build_media_bubble_check_assets(proj_dir: Path) -> tuple[Path, Path]:
+    """Tạo ảnh tĩnh bo góc và clip MP4 chuyển động thật trong `proj_dir/media/`."""
+    media_dir = proj_dir / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    static_img = media_dir / "sample_photo.png"
+    img = Image.new("RGB", (960, 540), (28, 78, 216))
+    dr = ImageDraw.Draw(img)
+    dr.rectangle((40, 40, 920, 500), fill=(37, 99, 235), outline=(255, 255, 255), width=8)
+    dr.ellipse((360, 150, 600, 390), fill=(250, 204, 21))
+    img.save(static_img, format="PNG")
+    img.close()
+
+    vid_clip = media_dir / "sample_clip.mp4"
+    # Tạo clip 2.8s @ 30fps (84 frames) bằng Pillow để đảm bảo chuyển động thật giữa mọi khung
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        n_frames = 84
+        for idx in range(n_frames):
+            fr = Image.new("RGB", (520, 300), (22, 32, 52))
+            fdr = ImageDraw.Draw(fr)
+            bx = 24 + int((idx / float(n_frames - 1)) * 360)
+            fdr.rounded_rectangle([(bx, 55), (bx + 110, 215)], radius=18, fill=(34, 197, 94))
+            fdr.rectangle([(24, 248), (496, 266)], fill=(51, 65, 85))
+            fdr.rectangle([(24, 248), (24 + int((idx / float(n_frames - 1)) * 472), 266)], fill=(250, 204, 21))
+            fr.save(tdir / f"f_{idx:03d}.png", format="PNG")
+            fr.close()
+
+        subprocess.run(
+            [
+                ffmpeg_exe(),
+                "-hide_banner",
+                "-v",
+                "error",
+                "-y",
+                "-framerate",
+                "30",
+                "-i",
+                str(tdir / "f_%03d.png"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(vid_clip),
+            ],
+            check=True,
+        )
+    return static_img, vid_clip
+
+
+def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> dict[str, Any]:
+    """Dựng 1 video Chatting 60fps thật có bong bóng ảnh + video đang phát mượt & xuất strip."""
+    from hbt.chatting.timeline import build_timeline
+    from hbt.chatting.voice import synthesize_chat_voices
+
+    settings = load_settings()
+    ws_tmp = out_dir / "_media_gate_ws"
+    slug = "media-bubble-gate"
+    proj_dir = ws_tmp / "chatting" / slug
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    _build_media_bubble_check_assets(proj_dir)
+
+    chars = [
+        Character(id="me", name="Tôi", side="right"),
+        Character(id="a", name="Linh", side="left"),
+    ]
+    msgs = [
+        Message(from_="a", text="Alo bà ơi xem cái ảnh tui vừa chụp ngoài quán trà sữa nè!"),
+        Message(from_="me", text="Đâu gửi qua xem thử coi sao mà khen dữ vậy trời?"),
+        Message(
+            from_="a",
+            text="Đây nè nhìn màu nắng chiều xịn cực kỳ luôn á.",
+            media_type="image",
+            media_path="media/sample_photo.png",
+        ),
+        Message(from_="me", text="Ờ công nhận đẹp thật, mà nãy quay được clip chưa?"),
+        Message(
+            from_="a",
+            text="Có luôn clip quay trực tiếp ngay tại bàn nè bà coi đi!",
+            media_type="video",
+            media_path="media/sample_clip.mp4",
+        ),
+        Message(from_="me", text="Trời đất ơi nhìn mượt dữ vậy luôn hả!"),
+        Message(from_="a", text="Tất nhiên rồi tui canh góc mãi mới quay được đoạn này đó."),
+        Message(from_="me", text="Chiều mai rủ thêm cả nhóm ra đúng góc đó quay tiếp đi."),
+        Message(from_="a", text="Ok chốt kèo luôn nha, đúng năm giờ chiều có mặt trước cổng."),
+        Message(from_="me", text="Nhớ sạc đầy pin điện thoại đừng để hết pin giữa chừng nữa nha."),
+        Message(from_="a", text="Yên tâm đi tui mang luôn hai cục sạc dự phòng theo rồi nè!"),
+        Message(from_="me", text="Ok bạn tui, mai gặp ở quán đầu ngõ nhé!"),
+    ]
+    doc = ChatDoc(
+        title="Media Bubble 60fps Check",
+        platform="messenger",
+        characters=chars,
+        messages=msgs,
+    )
+    (proj_dir / "chat.json").write_text(doc.model_dump_json(indent=2), encoding="utf-8")
+
+    # Tính mốc thời gian để đo frame_diff ngay bên trong vùng bong bóng video
+    voice_durs = synthesize_chat_voices(ws_tmp, slug, doc, CachedOrSilentVoice())
+    tl = build_timeline(doc, voice_durs, library_dir=settings.library_dir)
+    # Tìm state khi tin nhắn #4 (clip video) bắt đầu pop-in, đứng giữ phát và khi cuộn lên
+    pop_vid_state = next(
+        (s for s in tl.states if s.visible_count == 5 and not s.show_typing and s.scale_last_msg < 1.0),
+        tl.states[3],
+    )
+    vid_state = next(
+        (s for s in tl.states if s.visible_count == 5 and not s.show_typing and s.scale_last_msg >= 1.0),
+        tl.states[4],
+    )
+    scroll_state = next(
+        (s for s in tl.states if s.visible_count == 7 and not s.show_typing and s.scale_last_msg >= 1.0),
+        tl.states[-2],
+    )
+
+    renderer = ChatFrameRenderer(get_theme("messenger"), chars, project_dir=proj_dir)
+    try:
+        vis_msgs = doc.messages[: vid_state.visible_count]
+        ch = renderer.compute_card_height(vis_msgs)
+        sy = renderer.compute_target_scroll_y(vis_msgs, card_height=ch)
+        vid_rects = renderer.compute_video_media_rects(vis_msgs, sy, card_height=ch)
+        assert vid_rects, "Không tìm thấy khung bong bóng video để kiểm tra pixel diff"
+        _, _, vx, vy, vw, vh = vid_rects[0]
+        video_box = (vx + 12, vy + 12, vx + vw - 12, vy + vh - 12)
+        fx = (CANVAS_WIDTH - renderer.theme.frame_width) // 2
+        max_bot = min(CANVAS_HEIGHT, renderer.theme.top_y + renderer.theme.frame_max_height + 16)
+        card_box_check = (fx - 24, renderer.theme.top_y - 16, fx + renderer.theme.frame_width + 24, max_bot)
+    finally:
+        renderer.close()
+
+    mon = ResourceMonitor(proj_dir / "build")
+    mon.start()
+    try:
+        out_mp4 = render_chat_video(
+            workspace_dir=ws_tmp,
+            slug=slug,
+            doc=doc,
+            voice_provider=CachedOrSilentVoice(),
+            library_dir=settings.library_dir,
+            brand_dir=BRAND_DIR,
+            preview=False,
+            progress=mon.record_phase,
+        )
+    finally:
+        perf = mon.stop()
+
+    stable_mp4 = out_dir / "media_bubble_60fps_check.mp4"
+    shutil.copyfile(out_mp4, stable_mp4)
+    mp4_check = verify_rendered_mp4(stable_mp4, "media_bubble")
+    errors = list(mp4_check["errors"])
+
+    # Đo frame_diff bên trong vùng video bubble & xuất strip 6 frame liên tiếp từ MP4 thật
+    t_v0 = vid_state.start_time + 0.35
+    t_v1 = vid_state.start_time + min(1.35, max(0.7, vid_state.duration - 0.15))
+    strip_png = out_dir / "chatting_media_bubble_check.png"
+    sample_timestamps = [
+        pop_vid_state.start_time + 0.08,
+        vid_state.start_time + 0.35,
+        vid_state.start_time + 0.85,
+        vid_state.start_time + 1.35,
+        scroll_state.start_time + 0.12,
+        scroll_state.start_time + 0.65,
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        va = _extract_frame(stable_mp4, t_v0, tdir / "va.png")
+        vb = _extract_frame(stable_mp4, t_v1, tdir / "vb.png")
+        v_diff = _mean_abs_diff(va, vb, video_box)
+        va.close()
+        vb.close()
+        if v_diff <= 0.5:
+            errors.append(
+                f"media_bubble: vùng bong bóng video đứng yên (diff={v_diff:.3f} <= 0.5)"
+            )
+
+        # Kiểm tra 0% box-shadow ngay ngoài viền card từ frame render thật
+        # Dùng 3x2 grid (6 frame liên tiếp) từ MP4 thật showing both image + video bubbles + scroll
+        tile_w, tile_h = 310, 440
+        pad_x, pad_y, label_h = 18, 18, 28
+        sheet = Image.new("RGB", (pad_x + 6 * (tile_w + pad_x), 70 + tile_h + label_h + pad_y), (18, 20, 28))
+        sd = ImageDraw.Draw(sheet)
+        sd.text(
+            (pad_x, 18),
+            f"P2.3 Media Bubbles 60fps (Image + Video Diff={v_diff:.2f}) | RSS={perf['metrics']['peak_rss_mb']}MB | CPU={perf['metrics']['peak_cpu_pct_machine']}%",
+            fill=(240, 244, 250),
+        )
+        for idx, ts in enumerate(sample_timestamps):
+            fr = _extract_frame(stable_mp4, ts, tdir / f"st_{idx}.png")
+            cropped = fr.crop(card_box_check).resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+            tx = pad_x + idx * (tile_w + pad_x)
+            ty = 56
+            sheet.paste(cropped, (tx, ty))
+            sd.text((tx + 6, ty + tile_h + 6), f"t={ts:.2f}s", fill=(255, 220, 120))
+            cropped.close()
+            fr.close()
+        sheet.save(strip_png, format="PNG")
+        sheet.close()
+
+    m = perf["metrics"]
+    if m["peak_rss_mb"] > rss_limit:
+        errors.append(f"media_bubble: peak_rss={m['peak_rss_mb']}MB > {rss_limit}MB")
+    if m["peak_cpu_pct_machine"] > cpu_limit:
+        errors.append(f"media_bubble: peak_cpu={m['peak_cpu_pct_machine']}% > {cpu_limit}%")
+
+    return {
+        "video": str(stable_mp4),
+        "strip": str(strip_png),
+        "video_bubble_diff": round(v_diff, 3),
+        "ffprobe_pixel": mp4_check,
+        "performance": {
+            **m,
+            "peak_single_process_mb_by_exe": perf.get("peak_single_process_mb_by_exe", {}),
+        },
+        "errors": errors,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Smoke & Resource Gate cho Chatting P2.1 (INV-15)"
     )
     parser.add_argument("--render-samples", action="store_true")
+    parser.add_argument("--render-media-bubble", action="store_true")
     parser.add_argument("--messenger-slug", default="chat-e27242")
     parser.add_argument("--instagram-slug", default="chat-b81df5")
     parser.add_argument("--messenger-video", type=Path, default=None)
@@ -450,6 +670,13 @@ def main() -> int:
             errors.extend(res["errors"])
             print(f"[FFPROBE/PIXEL {name}] {json.dumps(res, ensure_ascii=False)}")
 
+    media_gate_report: dict[str, Any] | None = None
+    if args.render_media_bubble:
+        gc.collect()
+        media_gate_report = run_media_bubble_gate(out_dir, args.rss_limit, args.cpu_limit)
+        errors.extend(media_gate_report["errors"])
+        print(f"[MEDIA BUBBLE GATE] {json.dumps(media_gate_report, ensure_ascii=False)}")
+
     for name, p in perf_reports.items():
         if p["peak_rss_mb"] > args.rss_limit:
             errors.append(f"{name}: peak_rss={p['peak_rss_mb']}MB > {args.rss_limit}MB")
@@ -463,6 +690,7 @@ def main() -> int:
         "strip_info": strip_info,
         "performance": perf_reports,
         "video_checks": video_checks,
+        "media_bubble_gate": media_gate_report,
         "errors": errors,
         "passed": len(errors) == 0,
     }

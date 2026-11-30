@@ -16,8 +16,8 @@ from hbt.chatting.themes.base import ChatTheme
 from hbt.pipeline.ffutil import probe
 from hbt.shared.pillow_utils import LayerCache, load_cached_font
 
-MEDIA_MAX_WIDTH = 560
-MEDIA_MAX_HEIGHT = 720
+MEDIA_MAX_WIDTH = 520
+MEDIA_MAX_HEIGHT = 480
 MEDIA_CORNER_RADIUS = 20
 
 FONTS_DIR = Path(__file__).resolve().parents[1] / "fonts"
@@ -412,6 +412,7 @@ class ChatFrameRenderer:
         self._bubble_cache = LayerCache(max_mb=12.0)
         self._avatar_cache = LayerCache(max_mb=4.0)
         self._card_mask_cache = LayerCache(max_mb=2.0)
+        self._media_mask_cache = LayerCache(max_mb=1.0)
         self._static_header: Image.Image | None = None
         self._static_header_key: str | None = None
         self._static_footer: Image.Image | None = None
@@ -436,6 +437,7 @@ class ChatFrameRenderer:
         self._bubble_cache.close()
         self._avatar_cache.close()
         self._card_mask_cache.close()
+        self._media_mask_cache.close()
         if self._static_header is not None:
             try:
                 self._static_header.close()
@@ -472,7 +474,7 @@ class ChatFrameRenderer:
         return p if p.is_file() else None
 
     def resolve_message_media_size(self, msg: Message) -> tuple[int, int] | None:
-        """Tính kích thước (w, h) của media đính kèm (rộng <= 560px, giữ tỷ lệ)."""
+        """Tính kích thước (w, h) của media đính kèm (rộng <= 520px, giữ tỷ lệ)."""
         mtype = getattr(msg, "media_type", None)
         mpath = self._resolve_media_path(msg)
         if mpath is None or mtype not in ("image", "video"):
@@ -481,8 +483,8 @@ class ChatFrameRenderer:
         if cache_key in self._media_size_cache:
             return self._media_size_cache[cache_key]
 
-        iw, ih = 560, 315
-        if mtype == "image":
+        iw, ih = 520, 292
+        if mtype == "image" or mpath.suffix.lower() in {".gif", ".webp"}:
             try:
                 with Image.open(mpath) as im:
                     iw, ih = im.size
@@ -499,7 +501,7 @@ class ChatFrameRenderer:
                 if vs and int(vs.get("width", 0)) > 0 and int(vs.get("height", 0)) > 0:
                     iw, ih = int(vs["width"]), int(vs["height"])
             except Exception:
-                iw, ih = 560, 315
+                iw, ih = 520, 292
 
         max_w = min(MEDIA_MAX_WIDTH, self.theme.bubble_max_width - 32)
         scale = min(max_w / max(1, iw), MEDIA_MAX_HEIGHT / max(1, ih), 1.0)
@@ -568,6 +570,12 @@ class ChatFrameRenderer:
         return self._card_mask_cache.get_or_bake(
             f"cm:{width}x{height}",
             lambda: draw_rounded_mask((width, height), self.theme.corner_radius),
+        )
+
+    def _get_media_mask(self, width: int, height: int) -> Image.Image:
+        return self._media_mask_cache.get_or_bake(
+            f"mm:{width}x{height}",
+            lambda: draw_rounded_mask((width, height), MEDIA_CORNER_RADIUS),
         )
 
     def _draw_story_ring_avatar(
@@ -937,10 +945,9 @@ class ChatFrameRenderer:
                         rgba_m = raw_m.convert("RGBA")
                         resized_m = rgba_m.resize((mw, mh), Image.Resampling.LANCZOS)
                         rgba_m.close()
-                        rmask = draw_rounded_mask((mw, mh), MEDIA_CORNER_RADIUS)
+                        rmask = self._get_media_mask(mw, mh)
                         b_img.paste(resized_m, (media_x, media_y), rmask)
                         resized_m.close()
-                        rmask.close()
                 except Exception:
                     pass
             elif mtype == "video":
@@ -1192,6 +1199,7 @@ class ChatFrameRenderer:
         meme_opacity: float = 1.0,
         meme_scale: float = 1.0,
         frame_height_override: int | None = None,
+        media_frame_overrides: dict[int, Image.Image] | None = None,
     ) -> Image.Image:
         """Dựng 1 frame 1080x1920 chuẩn iOS phẳng (Continuous Smooth Scroll + Bubble Cache)."""
         canvas = Image.new("RGBA", (CANVAS_WIDTH, CANVAS_HEIGHT), (0, 0, 0, 0))
@@ -1302,6 +1310,28 @@ class ChatFrameRenderer:
                 list(item.lines),
             )
 
+            bubble_src = cached_bubble
+            ov_frame = media_frame_overrides.get(item.msg_idx) if media_frame_overrides else None
+            if ov_frame is not None:
+                media_size = self.resolve_message_media_size(msg)
+                if media_size is not None:
+                    mw, mh = media_size
+                    media_x = (item.bubble_w - mw) // 2
+                    media_y = (
+                        16 + len(item.lines) * self.theme.line_spacing + (12 if item.lines else 0)
+                    )
+                    bubble_src = cached_bubble.copy()
+                    frame_rgba = ov_frame if ov_frame.mode == "RGBA" else ov_frame.convert("RGBA")
+                    if frame_rgba.size != (mw, mh):
+                        resized_ov = frame_rgba.resize((mw, mh), Image.Resampling.BILINEAR)
+                        if frame_rgba is not ov_frame:
+                            frame_rgba.close()
+                        frame_rgba = resized_ov
+                    rmask = self._get_media_mask(mw, mh)
+                    bubble_src.paste(frame_rgba, (media_x, media_y), rmask)
+                    if frame_rgba is not ov_frame:
+                        frame_rgba.close()
+
             is_last = (item.msg_idx == num_msgs - 1) and not show_typing
             scale = scale_last_msg if is_last else 1.0
             opacity = last_msg_opacity if is_last else 1.0
@@ -1330,9 +1360,9 @@ class ChatFrameRenderer:
                 sw = max(10, int(round(item.bubble_w * scale)))
                 sh = max(10, int(round(item.bubble_h * scale)))
                 if abs(scale - 1.0) > 0.001:
-                    tmp_b = cached_bubble.resize((sw, sh), Image.Resampling.BICUBIC)
+                    tmp_b = bubble_src.resize((sw, sh), Image.Resampling.BICUBIC)
                 else:
-                    tmp_b = cached_bubble.copy()
+                    tmp_b = bubble_src.copy()
 
                 if opacity < 0.999:
                     faded_b = _apply_opacity(tmp_b, opacity)
@@ -1348,7 +1378,10 @@ class ChatFrameRenderer:
                 visible_content.paste(tmp_b, (draw_x, draw_y), tmp_b)
                 tmp_b.close()
             else:
-                visible_content.paste(cached_bubble, (bx_full, by_full), cached_bubble)
+                visible_content.paste(bubble_src, (bx_full, by_full), bubble_src)
+
+            if bubble_src is not cached_bubble:
+                bubble_src.close()
 
         # Bong bóng "đang nhập" 3 chấm
         if show_typing:

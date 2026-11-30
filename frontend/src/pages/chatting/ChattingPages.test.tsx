@@ -236,4 +236,105 @@ describe('Chatting Pages (Vitest)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Đổi cái khác' }));
     expect(await screen.findByText('giphy-cat2')).toBeInTheDocument();
   });
+
+  it('ChattingEditor: tìm ảnh/GIF online, gắn 1 click vào tin nhắn và hiện thumbnail + nút gỡ', async () => {
+    const initialDoc = {
+      hbt_chat: 1,
+      title: 'Đoạn chat media online',
+      platform: 'messenger',
+      auto_fetch_online: true,
+      source: { kind: 'pasted' },
+      background: { name: 'minecraft4-1080p60', seed: 7 },
+      characters: [
+        { id: 'me', name: 'Tôi', side: 'right', voice: 'Adam bựa' },
+        { id: 'a', name: 'Linh', side: 'left', voice: 'Trúc Ly' },
+      ],
+      messages: [
+        {
+          from: 'a',
+          text: 'Nhìn ảnh này xem',
+          media_hint: 'funny cat',
+          media_type: 'none',
+          media_path: null,
+        },
+        { from: 'me', text: 'Đâu đâu', sticker: null },
+      ],
+    };
+
+    const attachedDoc = {
+      ...initialDoc,
+      messages: [
+        { ...initialDoc.messages[0], media_type: 'image', media_path: 'media/cat123.png' },
+        initialDoc.messages[1],
+      ],
+    };
+
+    let attached = false;
+    let cleared = false;
+    stubFetch({
+      'GET /api/chatting/media-slug': () =>
+        json({
+          slug: 'media-slug',
+          doc: cleared ? initialDoc : attached ? attachedDoc : initialDoc,
+          source: { title: 'Đoạn chat media online', body: '...' },
+          renders: [],
+          preview_url: null,
+        }),
+      'GET /api/chatting/media-slug/media-search': () =>
+        json({
+          query: 'funny cat',
+          kind: 'all',
+          items: [
+            {
+              id: 'px-1',
+              title: 'Funny Cat Photo',
+              thumb_url: 'https://example.com/cat_thumb.jpg',
+              download_url: 'https://example.com/cat_full.jpg',
+              media_type: 'image',
+              ext: '.jpg',
+              source: 'pixabay',
+            },
+          ],
+        }),
+      'POST /api/chatting/media-slug/messages/0/media-attach': () => {
+        attached = true;
+        return json({
+          ok: true,
+          msg_id: 0,
+          media_type: 'image',
+          media_path: 'media/cat123.png',
+          message: attachedDoc.messages[0],
+          doc: attachedDoc,
+        });
+      },
+      'PUT /api/chatting/media-slug': () => {
+        cleared = true;
+        return json({ ok: true, doc: initialDoc });
+      },
+    });
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/chatting/:slug" element={<ChattingEditor />} />
+      </Routes>,
+      '/chatting/media-slug',
+    );
+
+    const openPickerBtn = await screen.findByRole('button', { name: 'Tìm ảnh / GIF' });
+    fireEvent.click(openPickerBtn);
+
+    const searchInput = await screen.findByPlaceholderText('Nhập từ khóa ảnh, GIF hoặc clip ngắn…');
+    expect(searchInput).toHaveValue('funny cat');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tìm' }));
+    const resultBtn = await screen.findByText('Funny Cat Photo');
+    fireEvent.click(resultBtn.closest('button')!);
+
+    const thumb = await screen.findByAltText('media/cat123.png');
+    expect(thumb).toHaveAttribute('src', '/api/chatting/media-slug/media/cat123.png');
+
+    const removeBtn = screen.getByRole('button', { name: 'Gỡ media' });
+    fireEvent.click(removeBtn);
+    expect(await screen.findByText('Tải từ máy')).toBeInTheDocument();
+  });
 });

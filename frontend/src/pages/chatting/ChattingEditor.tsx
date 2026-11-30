@@ -6,7 +6,7 @@ import { useSafeZone } from '../../components/SafeZoneOverlay';
 import { PhonePreviewStage } from '../../components/studio/PhonePreviewStage';
 import { SceneTimelineStrip } from '../../components/studio/SceneTimelineStrip';
 import { StudioTopBar } from '../../components/studio/StudioTopBar';
-import type { ChatDoc, ChatCharacter, ChatMessage } from '../../api/types';
+import type { ChatDoc, ChatCharacter, ChatMediaSearchItem, ChatMessage } from '../../api/types';
 import { useRenderJobStatus } from '../../hooks/renderJob';
 import { useReleaseVideoOnUnmount } from '../../hooks/useReleaseVideoOnUnmount';
 import { vi } from '../../i18n/vi';
@@ -51,6 +51,14 @@ export function ChattingEditor() {
   const [renderJobId, setRenderJobId] = useState<string | null>(null);
   const [avatarVersion, setAvatarVersion] = useState(0);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const mediaPreviewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [mediaPickerOpen, setMediaPickerOpen] = useState(false);
+  const [mediaQuery, setMediaQuery] = useState('');
+  const [mediaKind, setMediaKind] = useState<'all' | 'image' | 'video'>('all');
+  const [mediaSearching, setMediaSearching] = useState(false);
+  const [mediaAttachingUrl, setMediaAttachingUrl] = useState<string | null>(null);
+  const [mediaSearchDone, setMediaSearchDone] = useState(false);
+  const [mediaResults, setMediaResults] = useState<ChatMediaSearchItem[]>([]);
   const [renderProgress, setRenderProgress] = useState<number | null>(null);
   const [autoProgress, setAutoProgress] = useState<{
     percent: number;
@@ -96,6 +104,10 @@ export function ChattingEditor() {
     ? `/api/chatting/${slug}/renders/${latestRender.video_file}`
     : data?.preview_url;
   useReleaseVideoOnUnmount(previewVideoRef, videoUrl);
+  const activeMediaPath = doc?.messages?.[selectedMsgIndex]?.media_path ?? null;
+  const activeMediaUrl =
+    slug && activeMediaPath ? api.chattingMediaUrl(slug, activeMediaPath) : undefined;
+  useReleaseVideoOnUnmount(mediaPreviewVideoRef, activeMediaUrl);
 
   // Đồng bộ job chatting_auto vào RenderJobProvider toàn cục (0 EventSource trùng)
   useEffect(() => {
@@ -354,6 +366,53 @@ export function ChattingEditor() {
       media_path: null,
     };
     saveDoc({ ...doc, messages: newMsgs });
+  };
+
+  const handleToggleMediaPicker = () => {
+    const nextOpen = !mediaPickerOpen;
+    setMediaPickerOpen(nextOpen);
+    if (nextOpen) {
+      const hint = (activeMsg.media_hint || activeMsg.meme_query || '').trim();
+      if (hint) setMediaQuery(hint);
+      setMediaSearchDone(false);
+    }
+  };
+
+  const handleSearchOnlineMedia = async (qOverride?: string) => {
+    if (!slug) return;
+    const q = (qOverride ?? mediaQuery).trim();
+    if (!q) return;
+    setMediaSearching(true);
+    setNotice(null);
+    try {
+      const res = await api.searchChattingMedia(slug, q, mediaKind, 12);
+      setMediaResults(res.items || []);
+      setMediaSearchDone(true);
+    } catch {
+      setMediaResults([]);
+      setMediaSearchDone(true);
+    } finally {
+      setMediaSearching(false);
+    }
+  };
+
+  const handleAttachOnlineMedia = async (item: ChatMediaSearchItem) => {
+    if (!slug) return;
+    setMediaAttachingUrl(item.download_url);
+    setNotice(null);
+    try {
+      await api.attachChattingOnlineMedia(slug, selectedMsgIndex, {
+        download_url: item.download_url,
+        media_type: item.media_type,
+      });
+      await refetchProject();
+      setMediaPickerOpen(false);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setNotice(msg || 'Không tải được media online.');
+    } finally {
+      setMediaAttachingUrl(null);
+    }
   };
 
   const handleAddMessage = () => {
@@ -680,13 +739,26 @@ export function ChattingEditor() {
             {/* Ảnh / Video minh họa trong luồng chat */}
             <div className="mt-4 rounded-xl border border-line bg-soft-2 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-tiny font-semibold text-muted">Ảnh / Video minh họa:</span>
-                <div className="flex items-center gap-2">
+                <span className="text-tiny font-semibold text-muted">
+                  {vi.chatting.mediaSectionLabel}:
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleMediaPicker}
+                    className={`rounded-full px-3 py-1 text-tiny font-bold transition-colors ${
+                      mediaPickerOpen
+                        ? 'bg-primary text-on-primary'
+                        : 'bg-soft text-text hover:bg-soft/80'
+                    }`}
+                  >
+                    {vi.chatting.searchMediaOnline}
+                  </button>
                   <label className="cursor-pointer rounded-full bg-soft px-3 py-1 text-tiny font-bold text-text hover:bg-soft/80">
-                    Đính kèm Ảnh / Video
+                    {vi.chatting.uploadMediaLocal}
                     <input
                       type="file"
-                      accept="image/*,video/mp4,video/quicktime,.gif"
+                      accept="image/*,video/mp4,video/quicktime,video/webm,.gif"
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
@@ -695,26 +767,133 @@ export function ChattingEditor() {
                       }}
                     />
                   </label>
-                  {activeMsg.media_path && (
-                    <button
-                      type="button"
-                      onClick={handleMediaClear}
-                      className="rounded-full bg-danger/15 px-3 py-1 text-tiny font-bold text-danger"
-                    >
-                      Xóa media
-                    </button>
-                  )}
                 </div>
               </div>
+
               {activeMsg.media_hint && (
                 <p className="mt-1.5 text-tiny text-muted">
                   💡 Gợi ý AI: <span className="text-text">{activeMsg.media_hint}</span>
                 </p>
               )}
-              {activeMsg.media_path && (
-                <p className="mt-1 text-tiny font-mono text-emerald-400">
-                  Đã đính kèm ({activeMsg.media_type}): {activeMsg.media_path}
-                </p>
+
+              {activeMediaUrl && activeMsg.media_path && (
+                <div className="mt-2.5 flex items-center justify-between gap-3 rounded-xl border border-line/70 bg-card p-2">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    {/\.(mp4|mov|webm)$/i.test(activeMsg.media_path) ? (
+                      <video
+                        key={activeMediaUrl}
+                        ref={mediaPreviewVideoRef}
+                        src={activeMediaUrl}
+                        preload="none"
+                        muted
+                        playsInline
+                        controls
+                        className="h-16 w-20 shrink-0 rounded-lg bg-black object-cover"
+                      />
+                    ) : (
+                      <img
+                        src={activeMediaUrl}
+                        alt={activeMsg.media_path}
+                        className="h-16 w-20 shrink-0 rounded-lg border border-line/50 object-cover"
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <span className="inline-block rounded bg-soft px-1.5 py-0.5 text-[10px] font-bold uppercase text-text">
+                        {activeMsg.media_type === 'video' ? 'GIF / Clip' : 'Ảnh'}
+                      </span>
+                      <p className="mt-0.5 truncate text-tiny font-mono text-muted">
+                        {activeMsg.media_path}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleMediaClear}
+                    aria-label={vi.chatting.removeMedia}
+                    title={vi.chatting.removeMedia}
+                    className="shrink-0 rounded-full bg-danger/15 px-2.5 py-1 text-tiny font-bold text-danger hover:bg-danger/25"
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+
+              {mediaPickerOpen && (
+                <div className="mt-3 space-y-2.5 rounded-xl border border-line bg-card p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={mediaQuery}
+                      onChange={(e) => setMediaQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSearchOnlineMedia();
+                        }
+                      }}
+                      placeholder={vi.chatting.searchMediaPlaceholder}
+                      className="min-w-0 flex-1 rounded-lg border border-line bg-soft-2 px-3 py-1.5 text-tiny text-text outline-none focus:border-text"
+                    />
+                    <StudioSelect
+                      aria-label="Loại media"
+                      variant="compact"
+                      autoWidth
+                      value={mediaKind}
+                      onChange={(val) => setMediaKind(val as 'all' | 'image' | 'video')}
+                      options={[
+                        { value: 'all', label: vi.chatting.mediaKindAll },
+                        { value: 'image', label: vi.chatting.mediaKindImage },
+                        { value: 'video', label: vi.chatting.mediaKindVideo },
+                      ]}
+                    />
+                    <Button
+                      tone="primary"
+                      size="sm"
+                      disabled={mediaSearching || !mediaQuery.trim()}
+                      onClick={() => void handleSearchOnlineMedia()}
+                    >
+                      {mediaSearching ? vi.chatting.searchingMedia : vi.chatting.searchMediaBtn}
+                    </Button>
+                  </div>
+
+                  {mediaSearchDone && mediaResults.length === 0 && (
+                    <p className="text-tiny text-muted">{vi.chatting.searchMediaEmpty}</p>
+                  )}
+
+                  {mediaResults.length > 0 && (
+                    <div className="grid max-h-56 grid-cols-3 gap-2 overflow-y-auto pr-1">
+                      {mediaResults.map((item) => {
+                        const isAttaching = mediaAttachingUrl === item.download_url;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            disabled={mediaAttachingUrl !== null}
+                            onClick={() => void handleAttachOnlineMedia(item)}
+                            className="group relative flex flex-col overflow-hidden rounded-lg border border-line bg-soft-2 text-left transition-colors hover:border-primary disabled:opacity-60"
+                          >
+                            <img
+                              src={item.thumb_url}
+                              alt={item.title}
+                              loading="lazy"
+                              className="h-20 w-full object-cover"
+                            />
+                            <span className="absolute right-1 top-1 rounded bg-black/70 px-1 py-0.5 text-[9px] font-bold uppercase text-white">
+                              {isAttaching
+                                ? vi.chatting.attachingMedia
+                                : item.media_type === 'video'
+                                  ? 'GIF'
+                                  : item.source}
+                            </span>
+                            <span className="truncate px-1.5 py-1 text-[10px] font-medium text-text">
+                              {item.title}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 

@@ -162,3 +162,112 @@ def test_reroll_asset_endpoint_updates_message_and_avoids_duplicates(tmp_path, m
     assert payload["ok"] is True
     assert payload["message"]["meme_id"] == "m2"
     assert payload["doc"]["messages"][4]["meme_id"] == "m2"
+
+
+def test_chatting_online_media_search_attach_and_serve(tmp_path, monkeypatch):
+    from hbt.chatting.models import Character, ChatDoc, Message
+    from hbt.chatting.store import save_chat
+
+    ws = tmp_path / "workspace"
+    monkeypatch.setenv("WORKSPACE_DIR", str(ws))
+    monkeypatch.setenv("CHATTING_FAKE_LLM", "1")
+    app = create_app()
+    c = TestClient(app)
+
+    slug = "chat-media-picker"
+    doc = ChatDoc(
+        title="Test Media Picker",
+        characters=[
+            Character(id="me", name="Tôi", side="right"),
+            Character(id="a", name="Linh", side="left"),
+        ],
+        messages=[
+            Message(from_="a", text=f"Tin {i}", media_hint="funny cat" if i == 2 else None)
+            for i in range(8)
+        ],
+    )
+    save_chat(ws, slug, doc)
+
+    # 1. Fail-safe search khi offline / không có mạng
+    async def _fake_search(q, *, kind="all", limit=12, workspace_dir=None):
+        if q == "offline":
+            return []
+        return [
+            {
+                "id": "gif-1",
+                "title": "Funny Cat GIF",
+                "thumb_url": "https://example.com/cat.gif",
+                "download_url": "https://example.com/cat.gif",
+                "media_type": "video",
+                "ext": ".gif",
+                "source": "giphy",
+            }
+        ]
+
+    monkeypatch.setattr("hbt.api.chatting.search_chat_media_online", _fake_search)
+
+    res_off = c.get(f"/api/chatting/{slug}/media-search?q=offline&kind=all")
+    assert res_off.status_code == 200
+    assert res_off.json()["items"] == []
+
+    res_ok = c.get(f"/api/chatting/{slug}/media-search?q=funny+cat&kind=video")
+    assert res_ok.status_code == 200
+    assert len(res_ok.json()["items"]) == 1
+    assert res_ok.json()["items"][0]["source"] == "giphy"
+
+    # 2. Tải GIF động 2-frame qua Upload endpoint -> nhận diện video
+    f0 = Image.new("RGB", (120, 80), (255, 0, 0))
+    f1 = Image.new("RGB", (120, 80), (0, 255, 0))
+    gif_buf = io.BytesIO()
+    f0.save(gif_buf, format="GIF", save_all=True, append_images=[f1], duration=100, loop=0)
+    gif_bytes = gif_buf.getvalue()
+
+    up_res = c.post(
+        f"/api/chatting/{slug}/media",
+        files={"file": ("anim.gif", io.BytesIO(gif_bytes), "image/gif")},
+    )
+    assert up_res.status_code == 200
+    up_data = up_res.json()
+    assert up_data["media_type"] == "video"
+    fname = up_data["media_path"].split("/")[-1]
+
+    # 3. Serve file media vừa upload & chặn path traversal
+    get_media = c.get(f"/api/chatting/{slug}/media/{fname}")
+    assert get_media.status_code == 200
+    assert get_media.content == gif_bytes
+
+    # 4. Đính kèm media từ kết quả online (mock download HTTP)
+    png_buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (30, 120, 240)).save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+
+    class _FakeResp:
+        headers = {"content-type": "image/png"}
+        content = png_bytes
+
+        def raise_for_status(self):
+            return None
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url):
+            return _FakeResp()
+
+    monkeypatch.setattr("hbt.chatting.service.httpx.Client", _FakeClient)
+    attach_res = c.post(
+        f"/api/chatting/{slug}/messages/2/media-attach",
+        json={"download_url": "https://example.com/photo.png", "media_type": "image"},
+    )
+    assert attach_res.status_code == 200
+    att = attach_res.json()
+    assert att["media_type"] == "image"
+    assert att["media_path"].startswith("media/")
+    assert att["doc"]["messages"][2]["media_path"] == att["media_path"]
