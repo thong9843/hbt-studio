@@ -574,6 +574,13 @@ def test_hbt_core_full_auto_render_pipeline(tmp_path: Path) -> None:
     assert res.video.is_file()
     assert res.video.stat().st_size > 1000
     assert res.publish.is_file()
+    assert res.publish_kit
+    assert len(res.publish_kit["titles"]) == 3
+    pub_txt = res.publish.read_text(encoding="utf-8")
+    assert "[Tiêu đề A/B/C High-CTR]" in pub_txt
+    assert "[Bình luận ghim]" in pub_txt
+    assert "[Thumbnail Hook]" in pub_txt
+    assert (res.job_dir / "publish_kit.json").is_file()
     assert len(res.timings) == 2
     assert len(res.bgm_tracks) >= 1
     assert len(res.sfx_used) == 2
@@ -954,3 +961,135 @@ def test_core_whisper_timeline_xfade_sync_number_weights_and_cream_card_bounds(
             assert draw.textlength(ln, font=fnt) <= 888
     finally:
         scratch.close()
+
+
+def test_core_bgm_freshness_no_repeat_and_single_track_rotation(tmp_path: Path) -> None:
+    from hbt.shared.asset_director.freshness import FreshnessMemory
+
+    lib_dir = tmp_path / "library"
+    music_dir = lib_dir / "music"
+    music_dir.mkdir(parents=True)
+    for name in ("drama-track-one.mp3", "drama-track-two.mp3"):
+        (music_dir / name).write_bytes(b"ID3")
+
+    mem = FreshnessMemory(tmp_path / "workspace" / "asset_usage.json")
+    p1 = build_topic_bgm_playlist(
+        lib_dir,
+        20.0,
+        topic="history",
+        seed="same-seed",
+        freshness_memory=mem,
+        record_usage=True,
+    )
+    p2 = build_topic_bgm_playlist(
+        lib_dir,
+        20.0,
+        topic="history",
+        seed="same-seed",
+        freshness_memory=mem,
+        record_usage=True,
+    )
+    assert len(p1) >= 1 and len(p2) >= 1
+    assert p1[0].name != p2[0].name
+
+    # Khi kho chỉ có 1 bài khớp mood, xoay vòng an toàn không lỗi
+    single_lib = tmp_path / "single_lib"
+    (single_lib / "music").mkdir(parents=True)
+    (single_lib / "music" / "only-drama.mp3").write_bytes(b"ID3")
+    mem_single = FreshnessMemory(tmp_path / "ws_single" / "asset_usage.json")
+    s1 = build_topic_bgm_playlist(
+        single_lib, 15.0, topic="history", freshness_memory=mem_single, record_usage=True
+    )
+    s2 = build_topic_bgm_playlist(
+        single_lib, 15.0, topic="history", freshness_memory=mem_single, record_usage=True
+    )
+    assert s1[0].name == "only-drama.mp3"
+    assert s2[0].name == "only-drama.mp3"
+
+
+def test_core_audio_director_silence_tightening_and_punch_ducking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wave
+
+    from hbt.core import render as core_render
+    from hbt.core.audio import compute_punch_duck_windows, tighten_core_voice_timings
+    from hbt.core.voice import LEAD_PAD_US, synthesize_core_segments
+
+    segs = [
+        HbtCoreSegment(
+            order=1,
+            text="Mở đầu nhanh về một hiện tượng thiên văn kỳ lạ.",
+            sfx="whoosh",
+        ),
+        HbtCoreSegment(
+            order=2,
+            text="Nhưng khoan đã, sự thật đằng sau hoàn toàn ngược lại!",
+            sticker="shock",
+            punch=True,
+            sfx="impact",
+        ),
+    ]
+    _, raw_timings = synthesize_core_segments(segs, tmp_path, voice_provider=None)
+    # Chèn thêm 0.6s khoảng lặng chết vào đầu/cuối seg 1 để kiểm chứng siết ranh giới
+    seg1_wav = Path(raw_timings[0].wav_path)
+    with wave.open(str(seg1_wav), "rb") as wf:
+        params = wf.getparams()
+        frames = wf.readframes(wf.getnframes())
+    pad = b"\x00\x00" * int(params.framerate * 0.6)
+    with wave.open(str(seg1_wav), "wb") as wf:
+        wf.setparams(params)
+        wf.writeframes(pad + frames + pad)
+
+    tightened = tighten_core_voice_timings(raw_timings, tmp_path / "trimmed")
+    assert len(tightened) == 2
+    assert tightened[0].start_us == LEAD_PAD_US
+    assert tightened[0].duration_s < (len(frames) / 2 + params.framerate * 1.2) / params.framerate
+    assert tightened[1].start_us > tightened[0].end_us
+
+    ducks = compute_punch_duck_windows(segs, [0.0, tightened[1].start_s])
+    assert len(ducks) == 1
+    assert 0.2 <= ducks[0][1] - ducks[0][0] <= 0.35
+
+    captured_cmd: list[Any] = []
+    monkeypatch.setattr(core_render, "run_ffmpeg", lambda args: captured_cmd.extend(args))
+    v_f = tmp_path / "v.wav"
+    b_f = tmp_path / "b.wav"
+    v_f.write_bytes(b"RIFF")
+    b_f.write_bytes(b"RIFF")
+    core_render.mix_core_audio_track(
+        v_f,
+        b_f,
+        [],
+        8.0,
+        tmp_path / "mixed.wav",
+        punch_duck_windows=ducks,
+    )
+    fc_str = str(captured_cmd[captured_cmd.index("-filter_complex") + 1])
+    assert "between(t," in fc_str
+    assert ",0.18,1.0)" in fc_str
+    assert "loudnorm=I=-14:TP=-1.5:LRA=11" in fc_str
+
+
+def test_core_publish_kit_api_endpoints(client: Any) -> None:  # noqa: F811
+    slug = client.app.state.hbt.storage.create(
+        title="Vì sao đại dương có muối?",
+        series="Vì Sao Khoa Học",
+        scene_count=3,
+    ).slug
+    get_res = client.get(f"/api/hbt-core/{slug}/publish-kit")
+    assert get_res.status_code == 200
+    get_data = get_res.json()
+    assert get_data["ok"] is True
+    assert len(get_data["publish_kit"]["titles"]) == 3
+    assert "[Tiêu đề A/B/C High-CTR]" in get_data["publish_text"]
+
+    post_res = client.post(
+        f"/api/hbt-core/{slug}/publish-kit",
+        json={"use_llm": False},
+    )
+    assert post_res.status_code == 200
+    post_data = post_res.json()
+    assert post_data["ok"] is True
+    assert 5 <= len(post_data["publish_kit"]["hashtags"]) <= 8
+    assert 4 <= len(post_data["publish_kit"]["thumbnail_hook"].split()) <= 6

@@ -30,12 +30,18 @@ from hbt.core.gemini_client import (
     is_valid_gemini_api_key,
     load_gemini_api_key,
 )
-from hbt.core.models import VALID_TOPICS, HbtCoreScript
+from hbt.core.models import VALID_TOPICS, HbtCoreScript, infer_music_topic
 from hbt.core.render import TOPIC_SERIES_LABELS, sync_script_to_project
 from hbt.shared.image_gen.cloudflare_flux import (
     CloudflareImageError,
     derive_project_seed,
     generate_scene_image,
+)
+from hbt.shared.publish_kit import (
+    PublishKit,
+    build_publish_kit,
+    format_publish_txt,
+    write_publish_kit,
 )
 from hbt.storage import BadRequest, StorageError, Unprocessable
 
@@ -607,3 +613,143 @@ def get_project_core_script(slug: str, state: State) -> Any:
             fallback_v1=True,
             status_code=400,
         )
+
+
+class CorePublishKitBody(BaseModel):
+    """Yêu cầu sinh hoặc làm mới gói Publish Kit Pro cho dự án HBT Core."""
+
+    use_llm: bool = True
+    script: str | dict[str, Any] | None = None
+
+
+def _latest_core_render_dir(project_dir: Path) -> Path | None:
+    renders_dir = project_dir / "renders"
+    if not renders_dir.is_dir():
+        return None
+    dirs = sorted(
+        (d for d in renders_dir.iterdir() if d.is_dir()),
+        key=lambda d: d.stat().st_mtime,
+        reverse=True,
+    )
+    return dirs[0] if dirs else None
+
+
+def _extract_kit_context(
+    project: Any,
+    project_dir: Path,
+    override_script: HbtCoreScript | None = None,
+) -> tuple[str, list[str], str, str, str]:
+    if override_script is not None:
+        topic = infer_music_topic(override_script.topic, override_script.title)
+        return (
+            override_script.title,
+            [s.text for s in override_script.segments],
+            topic,
+            project.series or TOPIC_SERIES_LABELS.get(topic, "Hay Biết Tuốt"),
+            project.music.credit if project.music else "",
+        )
+
+    core_path = project_dir / "core_script.json"
+    if core_path.is_file():
+        try:
+            script = HbtCoreScript.model_validate(json.loads(core_path.read_text(encoding="utf-8")))
+            topic = infer_music_topic(script.topic, script.title)
+            return (
+                script.title,
+                [s.text for s in script.segments],
+                topic,
+                project.series or TOPIC_SERIES_LABELS.get(topic, "Hay Biết Tuốt"),
+                project.music.credit if project.music else "",
+            )
+        except Exception:
+            pass
+
+    topic = infer_music_topic("", project.title)
+    return (
+        project.title,
+        [sc.voice for sc in project.scenes if getattr(sc, "voice", "").strip()],
+        topic,
+        project.series or TOPIC_SERIES_LABELS.get(topic, "Hay Biết Tuốt"),
+        project.music.credit if project.music else "",
+    )
+
+
+@router.get("/hbt-core/{slug}/publish-kit")
+def get_hbt_core_publish_kit(slug: str, state: State) -> Any:
+    """Trả về gói Publish Kit Pro của dự án HBT Core (ưu tiên file render mới nhất)."""
+    project = state.storage.load(slug)
+    project_dir = state.storage.project_dir(slug)
+    title, seg_texts, topic, series, music_credit = _extract_kit_context(project, project_dir)
+
+    latest_dir = _latest_core_render_dir(project_dir)
+    if latest_dir is not None:
+        kit_json = latest_dir / "publish_kit.json"
+        if kit_json.is_file():
+            try:
+                kit = PublishKit.from_dict(json.loads(kit_json.read_text(encoding="utf-8")))
+                pub_txt_path = latest_dir / "publish.txt"
+                pub_text = (
+                    pub_txt_path.read_text(encoding="utf-8")
+                    if pub_txt_path.is_file()
+                    else format_publish_txt(
+                        kit, title=title, series=series, music_credit=music_credit
+                    )
+                )
+                return {
+                    "ok": True,
+                    "slug": slug,
+                    "publish_kit": kit.to_dict(),
+                    "publish_text": pub_text,
+                }
+            except Exception:
+                pass
+
+    kit = build_publish_kit(title, seg_texts, topic=topic, series=series, use_llm=False)
+    pub_text = format_publish_txt(kit, title=title, series=series, music_credit=music_credit)
+    return {
+        "ok": True,
+        "slug": slug,
+        "publish_kit": kit.to_dict(),
+        "publish_text": pub_text,
+    }
+
+
+@router.post("/hbt-core/{slug}/publish-kit")
+def generate_hbt_core_publish_kit(
+    slug: str,
+    state: State,
+    body: CorePublishKitBody | None = None,
+) -> Any:
+    """Tạo/làm mới gói Publish Kit Pro bằng `gemini-3.1-flash-lite` (fallback offline an toàn)."""
+    body = body or CorePublishKitBody()
+    project = state.storage.load(slug)
+    project_dir = state.storage.project_dir(slug)
+    parsed = _parse_v1_script(body.script) if body.script is not None else None
+    title, seg_texts, topic, series, music_credit = _extract_kit_context(
+        project, project_dir, override_script=parsed
+    )
+
+    kit = build_publish_kit(
+        title,
+        seg_texts,
+        topic=topic,
+        series=series,
+        use_llm=body.use_llm,
+    )
+    pub_text = format_publish_txt(kit, title=title, series=series, music_credit=music_credit)
+    latest_dir = _latest_core_render_dir(project_dir)
+    if latest_dir is not None:
+        write_publish_kit(
+            latest_dir,
+            kit,
+            title=title,
+            series=series,
+            music_credit=music_credit,
+        )
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "publish_kit": kit.to_dict(),
+        "publish_text": pub_text,
+    }

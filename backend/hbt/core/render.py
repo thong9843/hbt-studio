@@ -18,6 +18,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import os
 import shutil
 import time
 from collections.abc import Callable
@@ -30,9 +31,12 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from hbt.config import BRAND_DIR, REPO_ROOT, load_settings
 from hbt.core.audio import (
     build_topic_bgm_playlist,
+    compute_punch_duck_windows,
+    measure_loudness_lufs,
     prepare_core_sfx_clip,
     render_smart_bgm_wav,
     resolve_sfx_file,
+    tighten_core_voice_timings,
 )
 from hbt.core.models import HbtCoreScript, HbtCoreSegment, SegmentVoiceTiming, infer_music_topic
 from hbt.core.tts_pipeline import sync_wavs_to_audio_folder
@@ -46,15 +50,21 @@ from hbt.models import Card, CardLine, Music, Project, Scene, Voice
 from hbt.pipeline import cache, cancel, captions
 from hbt.pipeline import whisper as _whisper
 from hbt.pipeline.audio import OUTRO_CROSSFADE, build_outro_audio, join_audio
-from hbt.pipeline.ffutil import media_duration, probe, run_ffmpeg
-from hbt.pipeline.publish import build_publish_text
+from hbt.pipeline.ffutil import media_duration, probe
 from hbt.pipeline.render import whisper_alignment
 from hbt.pipeline.text import parse_voice, weight
 from hbt.pipeline.visual import CARD_Y, CREAM, SIZES, H, W, color_of, font
 from hbt.pipeline.whisper import WhisperConfig, WhisperFailed
 from hbt.postv.voice import VoiceProvider
-from hbt.shared.ffmpeg_utils import FFMPEG_ENCODE_CLAMP, FFMPEG_RESOURCE_CLAMP
+from hbt.shared.ffmpeg_utils import (
+    FFMPEG_ENCODE_CLAMP,
+    FFMPEG_RESOURCE_CLAMP,
+)
+from hbt.shared.ffmpeg_utils import (
+    run_ffmpeg_low_prio as run_ffmpeg,
+)
 from hbt.shared.pipeline.aspect import AspectMode, build_aspect_filter
+from hbt.shared.publish_kit import build_publish_kit, write_publish_kit
 from hbt.shared.sse_manager import SSEProgressEmitter
 
 logger = logging.getLogger(__name__)
@@ -77,6 +87,7 @@ class CoreRenderResult:
     bgm_tracks: list[str] = field(default_factory=list)
     sfx_used: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    publish_kit: dict[str, Any] = field(default_factory=dict)
 
 
 TOPIC_SERIES_LABELS: dict[str, str] = {
@@ -778,8 +789,14 @@ def render_core_segment_clip(
     run_ffmpeg(
         [
             *FFMPEG_RESOURCE_CLAMP,
+            "-filter_complex_threads",
+            "1",
+            "-threads",
+            "1",
             "-i",
             base_png,
+            "-threads",
+            "1",
             "-framerate",
             str(fps),
             "-loop",
@@ -797,6 +814,8 @@ def render_core_segment_clip(
             "-r",
             str(fps),
             *FFMPEG_ENCODE_CLAMP,
+            "-x264-params",
+            "threads=2:lookahead_threads=1:sync-lookahead=0:rc-lookahead=10",
             tmp_mp4,
         ]
     )
@@ -811,9 +830,12 @@ def mix_core_audio_track(
     sfx_events: list[tuple[Path, int]],
     total_duration_s: float,
     out_wav: Path,
+    *,
+    punch_duck_windows: list[tuple[float, float]] | None = None,
+    sfx_volumes: list[float] | None = None,
 ) -> Path:
-    """Trộn giọng đọc VieNeu-TTS (-14 LUFS) + BGM (-27 LUFS + sidechaincompress ducking) + SFX
-    theo mốc thời gian, chuẩn hóa tổng đầu ra `-14 LUFS`, `TP=-1.5` (kẹp `-threads 2`).
+    """Trộn giọng đọc VieNeu-TTS (-14 LUFS) + BGM (-27 LUFS + sidechaincompress & punch ducking)
+    + SFX theo mốc thời gian, chuẩn hóa tổng đầu ra `-14 LUFS`, `TP=-1.5` (kẹp `-threads 2`).
     """
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     inputs: list[str | Path] = ["-i", voice_wav]
@@ -836,9 +858,23 @@ def mix_core_audio_track(
             f"apad=whole_dur={total_duration_s:.3f},atrim=0:{total_duration_s:.3f},"
             f"loudnorm=I=-27:TP=-6:LRA=11[bgm_raw]"
         )
-        filter_parts.append(
-            "[bgm_raw][sc]sidechaincompress=threshold=0.03:ratio=3:attack=40:release=350[bgm]"
-        )
+        valid_ducks = [
+            (max(0.0, float(a)), max(0.0, float(b)))
+            for a, b in (punch_duck_windows or [])
+            if b - a >= 0.05
+        ]
+        if valid_ducks:
+            between_expr = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in valid_ducks)
+            filter_parts.append(
+                "[bgm_raw][sc]sidechaincompress=threshold=0.03:ratio=3:attack=40:release=350[bgm_sc]"
+            )
+            filter_parts.append(
+                f"[bgm_sc]volume=volume='if({between_expr},0.18,1.0)':eval=frame[bgm]"
+            )
+        else:
+            filter_parts.append(
+                "[bgm_raw][sc]sidechaincompress=threshold=0.03:ratio=3:attack=40:release=350[bgm]"
+            )
         mix_labels.append("[bgm]")
         input_idx += 1
     else:
@@ -850,9 +886,14 @@ def mix_core_audio_track(
         inputs.extend(["-i", sfx_path])
         lbl = f"[sfx{sfx_i}]"
         delay_val = max(0, int(delay_ms))
+        vol = (
+            max(0.15, min(0.48, float(sfx_volumes[sfx_i])))
+            if sfx_volumes is not None and sfx_i < len(sfx_volumes)
+            else 0.36
+        )
         filter_parts.append(
             f"[{input_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"volume=0.42,adelay={delay_val}|{delay_val}{lbl}"
+            f"volume={vol:.2f},adelay={delay_val}|{delay_val}{lbl}"
         )
         mix_labels.append(lbl)
         input_idx += 1
@@ -887,6 +928,39 @@ def mix_core_audio_track(
             out_wav,
         ]
     )
+
+    # Pass 2 linear loudnorm nếu độ ồn thực tế lệch > 0.7 LU khỏi -14 LUFS
+    if out_wav.is_file() and out_wav.stat().st_size > 1000:
+        stats = measure_loudness_lufs(out_wav)
+        if stats is not None and abs(stats["input_i"] - (-14.0)) > 0.7:
+            tmp_norm = out_wav.with_name(out_wav.stem + ".norm.wav")
+            af_linear = (
+                f"loudnorm=I=-14:TP=-1.5:LRA=11:"
+                f"measured_I={stats['input_i']:.2f}:measured_TP={stats['input_tp']:.2f}:"
+                f"measured_LRA={stats['input_lra']:.2f}:measured_thresh={stats['input_thresh']:.2f}:"
+                f"offset={stats['target_offset']:.2f}:linear=true,alimiter=limit=0.95"
+            )
+            run_ffmpeg(
+                [
+                    *FFMPEG_RESOURCE_CLAMP,
+                    "-i",
+                    out_wav,
+                    "-af",
+                    af_linear,
+                    "-t",
+                    f"{total_duration_s:.3f}",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s16le",
+                    tmp_norm,
+                ]
+            )
+            if tmp_norm.is_file():
+                os.replace(tmp_norm, out_wav)
+
     return out_wav
 
 
@@ -973,8 +1047,6 @@ def _render_hbt_core_auto_impl(
         )
 
     # Tự vẽ ảnh 2D Cloudflare cho các cảnh chưa có ảnh thật (bỏ qua khi chạy pytest)
-    import os
-
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         from hbt.app_settings import resolve_cloudflare_config
         from hbt.shared.image_gen.cloudflare_flux import (
@@ -1082,28 +1154,46 @@ def _render_hbt_core_auto_impl(
         [(t.order, Path(t.wav_path)) for t in timings],
         project_dir,
     )
+    timings = tighten_core_voice_timings(timings, build_dir / "voice_trimmed")
     project.voice = Voice(file="voice.wav")
 
-    # Lưu bảng mốc thời gian micro-giây của các segment
+    # Lưu bảng mốc thời gian micro-giây của các segment (sau khi siết khoảng lặng chết)
     timings_path = build_dir / "segment_timings.json"
     timings_path.write_text(
         json.dumps([t.model_dump(mode="json") for t in timings], ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
-    total_duration_s = max(
-        float(media_duration(voice_wav) or 0.0),
-        (timings[-1].end_s + 1.0) if timings else 2.0,
+    total_duration_s = (
+        max(2.0, timings[-1].end_s + 1.0)
+        if timings
+        else max(2.0, float(media_duration(voice_wav) or 0.0))
+    )
+    total_segs = len(script.segments)
+    xfade_d = XFADE_DURATION_S if total_segs > 1 else 0.0
+    scene_starts, segment_durations, total_body_dur = compute_scene_timeline(
+        timings,
+        total_duration_s,
+        transition_s=xfade_d,
+    )
+    # Ghép lại trục giọng chuẩn khớp từng mili-giây với `scene_starts` sau khi trừ xfade
+    voice_full_wav = build_core_voice_full_wav(
+        timings,
+        scene_starts,
+        total_body_dur,
+        build_dir / "core_voice_full.wav",
     )
 
-    # 3. Nhạc nền BGM thông minh (theo topic + acrossfade=d=2.0)
+    # 3. Nhạc nền BGM thông minh (theo topic + FreshnessMemory + acrossfade=d=2.0)
     music_topic = infer_music_topic(script.topic, script.title)
     emit(38.0, "bgm", f"Chọn nhạc nền BGM theo chủ đề '{music_topic}' (acrossfade=d=2.0)")
     bgm_playlist = build_topic_bgm_playlist(
         lib_dir,
-        total_duration_s,
+        total_body_dur,
         topic=music_topic,
         seed=project.slug,
+        workspace_dir=settings.workspace_dir,
+        record_usage=True,
     )
     bgm_wav: Path | None = None
     bgm_names: list[str] = [p.name for p in bgm_playlist] if bgm_playlist else []
@@ -1111,7 +1201,7 @@ def _render_hbt_core_auto_impl(
     if existing_bgm:
         bgm_out = build_dir / "bgm_acrossfade.wav"
         try:
-            bgm_wav = render_smart_bgm_wav(existing_bgm, total_duration_s, bgm_out)
+            bgm_wav = render_smart_bgm_wav(existing_bgm, total_body_dur, bgm_out)
             if bgm_wav and bgm_wav.is_file():
                 shutil.copy2(bgm_wav, project_dir / "music.wav")
                 project.music = Music(file="music.wav", credit=", ".join(dict.fromkeys(bgm_names)))
@@ -1119,15 +1209,18 @@ def _render_hbt_core_auto_impl(
             logger.warning("Không nối được nhạc nền BGM: %s", exc)
             warnings.append(f"Bỏ qua BGM do lỗi FFmpeg: {exc}")
 
-    # 4. Quét & chuẩn bị SFX chuyển thẻ kem / chuyển ảnh từ library/sfx/
+    # 4. Quét & chuẩn bị SFX chuyển nhịp / punch từ library/sfx/ + ducking trước punchline
     emit(45.0, "sfx", "Quét thư viện library/sfx/ và chèn hiệu ứng âm thanh chuyển cảnh")
     sfx_events: list[tuple[Path, int]] = []
+    sfx_volumes: list[float] = []
     sfx_used: list[str] = []
     sfx_cache_dir = build_dir / "sfx"
     sfx_cache_dir.mkdir(parents=True, exist_ok=True)
 
     for idx, (seg, timing) in enumerate(zip(script.segments, timings, strict=False)):
-        sfx_src = resolve_sfx_file(lib_dir, seg.sfx, index=idx)
+        raw_sfx = (seg.sfx or "").strip().lower()
+        sfx_req = "impact" if (seg.punch and raw_sfx in ("", "whoosh")) else raw_sfx
+        sfx_src = resolve_sfx_file(lib_dir, sfx_req, index=idx)
         if sfx_src is not None:
             if sfx_src.is_file():
                 prepped_sfx = sfx_cache_dir / f"sfx_{idx + 1:02d}_{sfx_src.stem}.wav"
@@ -1137,16 +1230,19 @@ def _render_hbt_core_auto_impl(
                     except Exception as exc:
                         logger.warning("Không chuẩn bị được SFX %s: %s", sfx_src.name, exc)
                         continue
-                delay_ms = int(round(timing.start_us / 1000.0))
+                anchor_s = scene_starts[idx] if idx < len(scene_starts) else timing.start_s
+                delay_ms = int(round(max(0.0, anchor_s) * 1000.0))
                 sfx_events.append((prepped_sfx, delay_ms))
+                sfx_volumes.append(0.40 if (seg.punch or sfx_req == "impact") else 0.32)
             sfx_used.append(sfx_src.name)
+
+    punch_duck_windows = compute_punch_duck_windows(script.segments, scene_starts)
 
     # 5. Vẽ thẻ kem & dựng clip từng phân đoạn (Pillow .close() + gc.collect() + FFmpeg kẹp luồng)
     width, height = (540, 960) if preview else (1080, 1920)
     out_fps = 30 if preview else (fps or DEFAULT_CORE_FPS)
     theme_dict = project.theme.model_dump()
     segment_clips: list[Path] = []
-    total_segs = len(script.segments)
 
     from hbt.app_settings import AppSettingsStore
     from hbt.shared.pipeline.watermark import render_watermark_png
@@ -1163,20 +1259,6 @@ def _render_hbt_core_auto_impl(
             brand_dir=brand_dir or BRAND_DIR,
             assets_dir=getattr(settings, "assets_dir", None),
         )
-
-    xfade_d = XFADE_DURATION_S if total_segs > 1 else 0.0
-    scene_starts, segment_durations, total_body_dur = compute_scene_timeline(
-        timings,
-        total_duration_s,
-        transition_s=xfade_d,
-    )
-    # Ghép lại trục giọng chuẩn khớp từng mili-giây với `scene_starts` sau khi trừ xfade
-    voice_full_wav = build_core_voice_full_wav(
-        timings,
-        scene_starts,
-        total_body_dur,
-        build_dir / "core_voice_full.wav",
-    )
 
     for idx, (seg, seg_dur_s) in enumerate(
         zip(script.segments, segment_durations, strict=False), start=1
@@ -1293,7 +1375,15 @@ def _render_hbt_core_auto_impl(
     # 6. Trộn âm thanh tổng trên đúng trục `core_voice_full.wav` (-14 LUFS + ducking BGM + SFX)
     emit(84.0, "mix", "Trộn âm thanh (-14 LUFS, ducking BGM + SFX)")
     mixed_wav = build_dir / "final_mix.wav"
-    mix_core_audio_track(voice_full_wav, bgm_wav, sfx_events, total_body_dur, mixed_wav)
+    mix_core_audio_track(
+        voice_full_wav,
+        bgm_wav,
+        sfx_events,
+        total_body_dur,
+        mixed_wav,
+        punch_duck_windows=punch_duck_windows,
+        sfx_volumes=sfx_volumes,
+    )
 
     # 6b. Ghép Outro 4s chuẩn thương hiệu (nếu bật và không phải preview)
     active_brand_dir = Path(brand_dir or BRAND_DIR).resolve()
@@ -1324,85 +1414,269 @@ def _render_hbt_core_auto_impl(
 
     # 7. Ghép các clip phân đoạn (xfade) + phủ Karaoke + nối Outro (nếu có) thành video.mp4
     emit(90.0, "compose", "Ghép nối video hoàn chỉnh (xfade + Karaoke + kẹp CPU/RAM)")
-    compose_inputs: list[str | Path] = []
-    for cp in segment_clips:
-        compose_inputs.extend(["-i", cp])
 
-    xfade_fc, body_label, body_dur = build_xfade_filter(
-        segment_durations, transition_s=xfade_d, fps=out_fps
-    )
-    fc_parts: list[str] = [xfade_fc]
-    cur_v = body_label
-    next_in_idx = len(segment_clips)
+    def _encode_clamp_args() -> list[str]:
+        return [
+            *FFMPEG_ENCODE_CLAMP,
+            "-x264-params",
+            "threads=2:lookahead_threads=1:sync-lookahead=0:rc-lookahead=10",
+        ]
 
-    if cap_concat is not None and cap_concat.is_file():
-        compose_inputs.extend(["-f", "concat", "-safe", "0", "-i", cap_concat])
-        cap_idx = next_in_idx
-        next_in_idx += 1
-        scale_cap = f"scale={width}:{height}," if width != W or height != H else ""
-        fc_parts.append(
-            f"[{cap_idx}:v]fps={out_fps},{scale_cap}format=rgba[cap];"
-            f"{cur_v}[cap]overlay=0:0:eof_action=pass:format=auto,format=yuv420p[vcap]"
-        )
-        cur_v = "[vcap]"
+    temp_compose_files: list[Path] = []
+    # Bước 7a: Nếu > 2 phân đoạn, nối xfade từng cặp (O(1) RAM thay vì mở N luồng cùng lúc)
+    if len(segment_clips) > 2:
+        cur_clip = segment_clips[0]
+        acc_dur = float(segment_durations[0])
+        for idx in range(1, len(segment_clips)):
+            tr = XFADE_TRANSITIONS[(idx - 1) % len(XFADE_TRANSITIONS)]
+            dur_i = float(segment_durations[idx])
+            eff_t = min(xfade_d, max(0.05, dur_i * 0.4), max(0.05, acc_dur * 0.4))
+            offset = max(0.0, acc_dur - eff_t)
+            stitched = build_dir / f"stitch_{idx:02d}.mp4"
+            pair_fc = (
+                f"[0:v]fps={out_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[c0];"
+                f"[1:v]fps={out_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[c1];"
+                f"[c0][c1]xfade=transition={tr}:duration={eff_t:.3f}:offset={offset:.3f},"
+                f"format=yuv420p[v]"
+            )
+            run_ffmpeg(
+                [
+                    *FFMPEG_RESOURCE_CLAMP,
+                    "-filter_complex_threads",
+                    "1",
+                    "-threads",
+                    "1",
+                    "-i",
+                    cur_clip,
+                    "-threads",
+                    "1",
+                    "-i",
+                    segment_clips[idx],
+                    "-filter_complex",
+                    pair_fc,
+                    "-map",
+                    "[v]",
+                    "-r",
+                    str(out_fps),
+                    *_encode_clamp_args(),
+                    "-an",
+                    stitched,
+                ]
+            )
+            if cur_clip in temp_compose_files:
+                cur_clip.unlink(missing_ok=True)
+            temp_compose_files.append(stitched)
+            cur_clip = stitched
+            acc_dur = offset + dur_i
+        active_clips = [cur_clip]
+        active_durs = [round(acc_dur, 4)]
+        body_dur = round(acc_dur, 4)
+    else:
+        active_clips = list(segment_clips)
+        active_durs = list(segment_durations)
+        _, _, body_dur = build_xfade_filter(active_durs, transition_s=xfade_d, fps=out_fps)
+
+    # Bước 7b: Nếu bật Outro, dựng xong body (+ phụ đề Karaoke) trước rồi mới xfade Outro;
+    # luôn xuất video-only trước rồi mux audio `-c:v copy` (tránh backpressure FIFO tăng RAM).
+    has_caps = cap_concat is not None and cap_concat.is_file()
+    video_out = job_dir / "video.mp4"
+    partial_video = job_dir / "video.part.mp4"
+    video_only = build_dir / "video_only.mp4"
+    temp_compose_files.append(video_only)
 
     if use_outro:
-        compose_inputs.extend(["-i", outro_mp4])
-        outro_idx = next_in_idx
-        next_in_idx += 1
+        if len(active_clips) == 1 and not has_caps:
+            body_mp4 = active_clips[0]
+        else:
+            body_mp4 = build_dir / "body_with_cap.mp4"
+            temp_compose_files.append(body_mp4)
+            body_inputs: list[str | Path] = []
+            for cp in active_clips:
+                body_inputs.extend(["-threads", "1", "-i", cp])
+            xf_fc, xf_lbl, _ = build_xfade_filter(active_durs, transition_s=xfade_d, fps=out_fps)
+            b_parts: list[str] = [xf_fc]
+            b_cur = xf_lbl
+            if has_caps and cap_concat is not None:
+                body_inputs.extend(
+                    ["-threads", "1", "-f", "concat", "-safe", "0", "-i", cap_concat]
+                )
+                cap_idx = len(active_clips)
+                scale_cap = f"scale={width}:{height}," if width != W or height != H else ""
+                b_parts.append(
+                    f"[{cap_idx}:v]{scale_cap}format=rgba[cap];"
+                    f"{b_cur}[cap]overlay=0:0:eof_action=pass:repeatlast=1:format=auto,"
+                    f"format=yuv420p[vbody_cap]"
+                )
+                b_cur = "[vbody_cap]"
+            else:
+                b_parts.append(f"{b_cur}format=yuv420p[vbody_cap]")
+                b_cur = "[vbody_cap]"
+            run_ffmpeg(
+                [
+                    *FFMPEG_RESOURCE_CLAMP,
+                    "-filter_complex_threads",
+                    "1",
+                    *body_inputs,
+                    "-filter_complex",
+                    ";".join(b_parts),
+                    "-map",
+                    b_cur,
+                    "-r",
+                    str(out_fps),
+                    *_encode_clamp_args(),
+                    "-an",
+                    body_mp4,
+                ]
+            )
+
         outro_offset = max(0.0, round(body_dur - OUTRO_CROSSFADE, 3))
-        fc_parts.append(
-            f"[{outro_idx}:v]fps={out_fps},scale={width}:{height}:flags=lanczos,"
+        scale_outro = f"scale={width}:{height}:flags=lanczos," if width != W or height != H else ""
+        outro_fc = (
+            f"[0:v]fps={out_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[vbody_fmt];"
+            f"[1:v]fps={out_fps},{scale_outro}"
             f"format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[voutro];"
-            f"{cur_v}fps={out_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[vbody_fmt];"
             f"[vbody_fmt][voutro]xfade=transition=fade:duration={OUTRO_CROSSFADE:.3f}"
             f":offset={outro_offset:.3f},format=yuv420p[vfinal]"
         )
-        cur_v = "[vfinal]"
+        run_ffmpeg(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-filter_complex_threads",
+                "1",
+                "-threads",
+                "1",
+                "-i",
+                body_mp4,
+                "-threads",
+                "1",
+                "-i",
+                outro_mp4,
+                "-filter_complex",
+                outro_fc,
+                "-map",
+                "[vfinal]",
+                "-r",
+                str(out_fps),
+                *_encode_clamp_args(),
+                "-an",
+                video_only,
+            ]
+        )
     else:
-        fc_parts.append(f"{cur_v}format=yuv420p[vfinal]")
-        cur_v = "[vfinal]"
+        if len(active_clips) == 1 and not has_caps:
+            video_only = active_clips[0]
+        else:
+            compose_inputs: list[str | Path] = []
+            for cp in active_clips:
+                compose_inputs.extend(["-threads", "1", "-i", cp])
+            xfade_fc, body_label, body_dur = build_xfade_filter(
+                active_durs, transition_s=xfade_d, fps=out_fps
+            )
+            fc_parts: list[str] = [xfade_fc]
+            cur_v = body_label
+            next_in_idx = len(active_clips)
 
-    compose_inputs.extend(["-i", final_audio_wav])
-    audio_idx = next_in_idx
+            if has_caps and cap_concat is not None:
+                compose_inputs.extend(
+                    ["-threads", "1", "-f", "concat", "-safe", "0", "-i", cap_concat]
+                )
+                cap_idx = next_in_idx
+                scale_cap = f"scale={width}:{height}," if width != W or height != H else ""
+                fc_parts.append(
+                    f"[{cap_idx}:v]{scale_cap}format=rgba[cap];"
+                    f"{cur_v}[cap]overlay=0:0:eof_action=pass:repeatlast=1:format=auto,"
+                    f"format=yuv420p[vfinal]"
+                )
+                cur_v = "[vfinal]"
+            else:
+                fc_parts.append(f"{cur_v}format=yuv420p[vfinal]")
+                cur_v = "[vfinal]"
 
-    video_out = job_dir / "video.mp4"
-    partial_video = job_dir / "video.part.mp4"
+            run_ffmpeg(
+                [
+                    *FFMPEG_RESOURCE_CLAMP,
+                    "-filter_complex_threads",
+                    "1",
+                    *compose_inputs,
+                    "-filter_complex",
+                    ";".join(fc_parts),
+                    "-map",
+                    cur_v,
+                    "-r",
+                    str(out_fps),
+                    *_encode_clamp_args(),
+                    "-an",
+                    video_only,
+                ]
+            )
+
+    # Bước 7c: Mux video + audio `-c:v copy` + `aac 48000Hz` (0 re-encode, khóa đúng độ dài)
+    v_only_dur = float(media_duration(video_only) or 0.0) if video_only.is_file() else 0.0
+    mux_af = (
+        f"aresample=48000,apad,atrim=0:{v_only_dur:.6f}" if v_only_dur > 0.1 else "aresample=48000"
+    )
     run_ffmpeg(
         [
             *FFMPEG_RESOURCE_CLAMP,
-            *compose_inputs,
-            "-filter_complex",
-            ";".join(fc_parts),
+            "-threads",
+            "1",
+            "-i",
+            video_only,
+            "-threads",
+            "1",
+            "-i",
+            final_audio_wav,
             "-map",
-            cur_v,
+            "0:v:0",
             "-map",
-            f"{audio_idx}:a:0",
-            "-r",
-            str(out_fps),
-            *FFMPEG_ENCODE_CLAMP,
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-af",
+            mux_af,
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
             "-c:a",
             "aac",
             "-b:a",
             "192k",
-            "-shortest",
             "-movflags",
             "+faststart",
             partial_video,
         ]
     )
+
+    for tf in temp_compose_files:
+        tf.unlink(missing_ok=True)
     cache.publish_atomic(partial_video, video_out)
     gc.collect()
 
-    # 8. Ghi publish.txt và meta.json
-    publish_path = job_dir / "publish.txt"
-    publish_path.write_text(build_publish_text(project), encoding="utf-8")
+    # 8. Tạo Publish Kit Pro (gemini-3.1-flash-lite + offline fallback) và ghi meta.json
+    emit(96.0, "publish", "Sinh gói Publish Kit Pro (3 tiêu đề A/B/C, SEO, hashtag, pin, hook)")
+    kit = build_publish_kit(
+        script.title,
+        [s.text for s in script.segments],
+        topic=music_topic,
+        series=project.series,
+    )
+    publish_path, _ = write_publish_kit(
+        job_dir,
+        kit,
+        title=project.title,
+        series=project.series,
+        music_credit=(project.music.credit if project.music else ""),
+    )
 
     try:
         info = probe(video_out)
         actual_duration = float(info.get("format", {}).get("duration", total_duration_s))
     except Exception:
         actual_duration = total_duration_s
+
+    lufs_stats = measure_loudness_lufs(video_out) or measure_loudness_lufs(mixed_wav)
+    measured_lufs = round(lufs_stats["input_i"], 2) if lufs_stats else -14.0
 
     elapsed = round(time.time() - t0, 2)
     meta = {
@@ -1414,11 +1688,13 @@ def _render_hbt_core_auto_impl(
         "width": width,
         "height": height,
         "duration": round(actual_duration, 3),
-        "lufs": -14.0,
+        "lufs": measured_lufs,
         "aligner": "vieneu_microsecond",
         "render_seconds": elapsed,
         "bgm_tracks": bgm_names,
         "sfx_used": sfx_used,
+        "punch_duck_windows": [list(w) for w in punch_duck_windows],
+        "publish_kit": kit.to_dict(),
         "segments_count": len(script.segments),
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -1442,4 +1718,5 @@ def _render_hbt_core_auto_impl(
         bgm_tracks=bgm_names,
         sfx_used=sfx_used,
         warnings=warnings,
+        publish_kit=kit.to_dict(),
     )
