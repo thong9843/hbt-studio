@@ -7,13 +7,18 @@ import os
 import uuid
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from hbt.api.deps import State
 from hbt.chatting.llm import DEFAULT_MODEL, GeminiChatClient, sanitize_chat_raw
 from hbt.chatting.models import ChatDoc, Message
+from hbt.chatting.service import (
+    detect_chat_media_type,
+    download_and_attach_chat_media,
+    search_chat_media_online,
+)
 from hbt.chatting.stickers import count_stickers_per_tag
 from hbt.chatting.store import (
     delete_project,
@@ -38,11 +43,26 @@ class CreateChatBody(BaseModel):
     direct_script: bool = False
     target_duration_s: float | None = Field(default=None, ge=30.0, le=300.0)
     model: str | None = Field(default=None)
+    auto_fetch_online: bool = True
+
+
+class RegenChatBody(BaseModel):
+    auto_fetch_online: bool | None = None
+
+
+class RerollAssetBody(BaseModel):
+    kind: Literal["meme", "sticker", "sfx"]
+    auto_fetch_online: bool | None = None
 
 
 class RenderChatBody(BaseModel):
     preview: bool = False
     aspect_mode: Literal["fill", "fit"] | None = None
+
+
+class MediaAttachBody(BaseModel):
+    download_url: str = Field(min_length=8, max_length=2000)
+    media_type: Literal["image", "video"] | None = None
 
 
 @router.get("/chatting/status")
@@ -110,6 +130,8 @@ def create_chatting_project(body: CreateChatBody, state: State) -> dict[str, Any
         slug=slug,
         direct_script=body.direct_script,
         target_duration_s=body.target_duration_s,
+        auto_fetch_online=body.auto_fetch_online,
+        model=body.model,
     )
 
     # Cập nhật job_id vào job.json
@@ -252,8 +274,12 @@ async def upload_chat_avatar(
 
 
 @router.post("/chatting/{slug}/regen")
-def regen_chatting_project(slug: str, state: State) -> dict[str, Any]:
-    """Viết lại kịch bản bằng Ollama từ source.json gốc."""
+def regen_chatting_project(
+    slug: str,
+    state: State,
+    body: RegenChatBody | None = None,
+) -> dict[str, Any]:
+    """Viết lại kịch bản bằng Gemini từ source.json gốc và chạy Smart Asset Director."""
     project_dir = get_project_dir(state.settings.workspace_dir, slug)
     if not project_dir.is_dir():
         raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}")
@@ -315,23 +341,134 @@ def regen_chatting_project(slug: str, state: State) -> dict[str, Any]:
         sender = char_map.get(
             m["from"], default_old_right if m["from"] in new_rights else default_old_left
         )
-        messages.append(Message(from_=sender, text=m["text"], sticker=m.get("sticker")))
+        messages.append(
+            Message(
+                from_=sender,
+                text=m["text"],
+                sticker=m.get("sticker"),
+                meme_id=m.get("meme_id"),
+                beat_role=m.get("beat_role"),
+                intensity=int(m.get("intensity", 2)),
+                meme_query=m.get("meme_query"),
+                sfx_query=m.get("sfx_query"),
+                sfx_id=m.get("sfx_id"),
+                asset_origin=m.get("asset_origin"),
+            )
+        )
 
+    allow_online = (
+        body.auto_fetch_online
+        if (body is not None and body.auto_fetch_online is not None)
+        else doc.auto_fetch_online
+    )
     doc.title = chat_raw.get("title", doc.title)
+    doc.auto_fetch_online = allow_online
     doc.messages = messages
     doc.warnings = chat_raw.get("warnings", [])
+
+    from hbt.shared.asset_director import AssetDirector
+
+    director = AssetDirector(
+        state.settings.library_dir, state.settings.workspace_dir, engine="chatting"
+    )
+    doc, report = director.direct_chat_doc(doc, auto_fetch_online=allow_online)
+    director_summary = {
+        "memes_kept": report.memes_kept,
+        "memes_stripped": report.memes_stripped,
+        "sfx_kept": report.sfx_kept,
+        "fetched_online_count": report.fetched_online_count,
+    }
     save_chat(state.settings.workspace_dir, slug, doc)
 
     # Cập nhật timings
     timings = source.get("timings", {})
     timings.update(llm_timings)
+    timings["director_summary"] = director_summary
     source["timings"] = timings
+    source["director_summary"] = director_summary
     save_source(state.settings.workspace_dir, slug, source)
 
     return {
         "ok": True,
         "doc": doc.model_dump(by_alias=True),
         "timings": timings,
+        "director_summary": director_summary,
+    }
+
+
+@router.post("/chatting/{slug}/messages/{msg_id}/reroll-asset")
+def reroll_chatting_message_asset(
+    slug: str,
+    msg_id: int,
+    body: RerollAssetBody,
+    state: State,
+) -> dict[str, Any]:
+    """Đổi nhanh 1 chạm meme/sticker hoặc SFX cho 1 tin nhắn (không trùng trong video)."""
+    project_dir = get_project_dir(state.settings.workspace_dir, slug)
+    if not project_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}")
+
+    try:
+        doc = load_chat(state.settings.workspace_dir, slug)
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Không đọc được chat.json: {e}") from e
+
+    if msg_id < 0 or msg_id >= len(doc.messages):
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy tin nhắn chỉ số {msg_id}")
+
+    msg = doc.messages[msg_id]
+    allow_online = (
+        body.auto_fetch_online if body.auto_fetch_online is not None else doc.auto_fetch_online
+    )
+
+    exclude_ids: set[str] = set()
+    for m in doc.messages:
+        if body.kind == "sfx":
+            if m.sfx_id:
+                exclude_ids.add(m.sfx_id)
+        else:
+            if m.meme_id:
+                exclude_ids.add(m.meme_id)
+
+    from hbt.shared.asset_director import AssetDirector
+
+    director = AssetDirector(
+        state.settings.library_dir, state.settings.workspace_dir, engine="chatting"
+    )
+    query = (
+        (msg.sfx_query or msg.text)
+        if body.kind == "sfx"
+        else (msg.meme_query or msg.sticker or msg.text)
+    )
+    resolved = director.reroll_asset(
+        body.kind,
+        query,
+        exclude_ids=exclude_ids,
+        auto_fetch_online=allow_online,
+        prefer_greenmeme=(body.kind == "meme"),
+    )
+    if resolved is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Không còn tài nguyên mới phù hợp để đổi (hãy bật Tự tải online).",
+        )
+
+    if body.kind == "sfx":
+        msg.sfx_id = resolved.asset_id
+        msg.asset_origin = resolved.origin
+    else:
+        msg.meme_id = resolved.asset_id
+        if not msg.sticker:
+            msg.sticker = "soc"
+        msg.asset_origin = resolved.origin
+
+    save_chat(state.settings.workspace_dir, slug, doc)
+    return {
+        "ok": True,
+        "msg_id": msg_id,
+        "message": msg.model_dump(by_alias=True),
+        "asset": resolved.model_dump(),
+        "doc": doc.model_dump(by_alias=True),
     }
 
 
@@ -394,6 +531,66 @@ def serve_chatting_preview(slug: str, state: State):
     return FileResponse(str(p_path), media_type="video/mp4")
 
 
+@router.get("/chatting/{slug}/media-search")
+async def search_chatting_online_media(
+    slug: str,
+    state: State,
+    q: str = Query(default=""),
+    kind: Literal["all", "image", "video"] = Query(default="all"),
+    limit: int = Query(default=12, ge=1, le=24),
+) -> dict[str, Any]:
+    """Tìm ảnh tĩnh / GIF / clip ngắn online cho bong bóng chat (fail-safe khi offline)."""
+    project_dir = get_project_dir(state.settings.workspace_dir, slug)
+    if not project_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}")
+    items = await search_chat_media_online(
+        q,
+        kind=kind,
+        limit=limit,
+        workspace_dir=state.settings.workspace_dir,
+    )
+    return {"items": items, "query": q.strip(), "kind": kind}
+
+
+@router.post("/chatting/{slug}/messages/{msg_id}/media-attach")
+def attach_chatting_online_media(
+    slug: str,
+    msg_id: int,
+    body: MediaAttachBody,
+    state: State,
+) -> dict[str, Any]:
+    """Tải media online vào workspace/chatting/<slug>/media/ và gắn cho tin nhắn."""
+    try:
+        return download_and_attach_chat_media(
+            state.settings.workspace_dir,
+            slug,
+            msg_id,
+            download_url=body.download_url,
+            media_type_hint=body.media_type,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except IndexError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Không tải được media online: {e}") from e
+
+
+@router.get("/chatting/{slug}/media/{filename}")
+def serve_chatting_media(slug: str, filename: str, state: State):
+    """Phục vụ ảnh/GIF/video đính kèm trong bong bóng chat cho giao diện xem trước."""
+    from pathlib import Path
+
+    if Path(filename).name != filename:
+        raise HTTPException(status_code=400, detail="Tên tệp không hợp lệ")
+    media_path = get_project_dir(state.settings.workspace_dir, slug) / "media" / filename
+    if not media_path.is_file():
+        raise HTTPException(status_code=404, detail="Tệp media không tồn tại")
+    return FileResponse(str(media_path))
+
+
 @router.post("/chatting/{slug}/media")
 async def upload_chatting_media(
     slug: str,
@@ -408,18 +605,18 @@ async def upload_chatting_media(
         raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}")
 
     ext = Path(file.filename or "media.png").suffix.lower()
-    if ext in (".png", ".jpg", ".jpeg", ".webp"):
-        media_type = "image"
-    elif ext in (".mp4", ".mov", ".gif"):
-        media_type = "video"
-    else:
-        raise HTTPException(status_code=422, detail=f"Định dạng media không hỗ trợ: {ext}")
+    content = await file.read()
+    try:
+        media_type = detect_chat_media_type(content, ext)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Tệp ảnh không hợp lệ: {e}") from e
 
     media_dir = project_dir / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
     target_name = f"{uuid.uuid4().hex[:8]}{ext}"
     target_path = media_dir / target_name
-    content = await file.read()
     target_path.write_bytes(content)
 
     return {

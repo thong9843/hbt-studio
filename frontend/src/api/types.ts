@@ -209,10 +209,16 @@ export interface JobOutput {
   warnings: string[];
 }
 
+export type StudioEngine = 'core' | 'postv' | 'chatting' | 'stickv';
+
 export interface Job {
   id: string;
+  job_id?: string;
   project: string;
   slug?: string;
+  engine?: StudioEngine;
+  title?: string;
+  route?: string;
   kind?: string;
   mode?: 'preview' | 'final';
   status: JobStatus;
@@ -222,6 +228,7 @@ export interface Job {
   current_beat?: number | null;
   total_beats?: number | null;
   started_at?: number | null;
+  updated_at?: number | null;
   finished_at?: number | null;
   log_tail: string[];
   output: JobOutput | null;
@@ -236,16 +243,23 @@ export interface Job {
 /** Một dòng của `GET /jobs`: job đang chạy/chờ (hoặc vừa hoàn tất khi `include_recent=true`). */
 export interface ActiveJob {
   id: string;
+  job_id?: string;
   slug: string;
+  engine?: StudioEngine;
+  title?: string;
+  route?: string;
   kind:
     | 'preview'
     | 'final'
+    | 'render'
     | 'voice'
     | 'postv_quick'
     | 'postv_auto'
     | 'hbt_core_auto'
     | 'hbt_core_images'
     | 'hbt_core_prepare'
+    | 'chatting_auto'
+    | 'chatting_render'
     | 'stickv';
   mode?: 'preview' | 'final';
   status: JobStatus;
@@ -255,6 +269,7 @@ export interface ActiveJob {
   current_beat?: number | null;
   total_beats?: number | null;
   started_at?: number | null;
+  updated_at?: number | null;
   finished_at?: number | null;
   output?: Record<string, unknown> | null;
   error?: string | null;
@@ -765,13 +780,30 @@ export interface ChatCharacter {
 }
 
 export interface ChatMessage {
-  id: string;
+  id?: string;
   from: string;
   text: string;
   sticker?: string | null;
+  meme_id?: string | null;
+  beat_role?: string | null;
+  intensity?: number;
+  meme_query?: string | null;
+  sfx_query?: string | null;
+  sfx_id?: string | null;
+  asset_origin?: 'local' | 'online_fetched' | null;
   media_type?: 'none' | 'image' | 'video';
   media_path?: string | null;
   media_hint?: string | null;
+}
+
+export interface ChatMediaSearchItem {
+  id: string;
+  title: string;
+  thumb_url: string;
+  download_url: string;
+  media_type: 'image' | 'video';
+  ext: string;
+  source: string;
 }
 
 export interface ChatDoc {
@@ -780,6 +812,8 @@ export interface ChatDoc {
   title: string;
   platform: 'messenger' | 'instagram' | 'zalo';
   aspect_mode?: AspectMode;
+  auto_fetch_online?: boolean;
+  music_mood?: string | null;
   target_duration_s?: number | null;
   characters: ChatCharacter[];
   messages: ChatMessage[];
@@ -1010,6 +1044,8 @@ export type StickvEmotion =
   | 'sad'
   | 'happy'
   | 'excited';
+export type StickvFaceMood =
+  'explaining' | 'curious' | 'excited' | 'skeptical' | 'shocked' | 'warm_cta';
 export type StickvBoardType =
   | 'none'
   | 'bullets'
@@ -1024,7 +1060,8 @@ export type StickvBoardType =
   | 'timeline_era'
   | 'location_map'
   | 'myth_vs_fact'
-  | 'recap_card';
+  | 'recap_card'
+  | 'pinned_photo';
 export type StickvSfxTag = 'none' | 'whoosh' | 'pop' | 'vine_boom' | 'ding';
 
 export interface StickvBeat {
@@ -1034,11 +1071,13 @@ export interface StickvBeat {
   narration: string;
   pose: string;
   emotion?: StickvEmotion;
+  face_mood?: StickvFaceMood | null;
   anim_oneshot?: string | null;
   anim_loop?: string;
   interaction?: StickvInteraction;
   camera_shot?: StickvCameraShot;
   prop_query?: string | null;
+  image_prompt?: string | null;
   facing: 'left' | 'right';
   motion: StickvMotion;
   sfx_tag: StickvSfxTag;

@@ -90,3 +90,27 @@ def test_build_background_concats_to_size_fps_and_length(tmp_path):
     assert float(info["format"]["duration"]) == pytest.approx(3.0, abs=0.1)
     assert not any(s["codec_type"] == "audio" for s in info["streams"])
     assert not out.with_name("bg.part.mp4").exists()
+
+
+def test_build_background_uses_low_prio_and_encode_clamp(tmp_path, monkeypatch):
+    from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP
+
+    calls: list[list[str]] = []
+
+    def fake_low_prio(args, *, timeout=None):
+        calls.append([str(a) for a in args])
+        Path(args[-1]).write_bytes(b"mp4")
+
+    monkeypatch.setattr(bgbuild, "run_ffmpeg_low_prio", fake_low_prio)
+    a = tmp_path / "a.mp4"
+    a.write_bytes(b"x")
+    out = tmp_path / "bg.mp4"
+    build_background([Piece("a", a, 0.0, 2.0)], 540, 960, 60, "veryfast", 22, out)
+
+    assert len(calls) == 1
+    cmd = calls[0]
+    for tok in FFMPEG_RESOURCE_CLAMP:
+        assert tok in cmd
+    assert cmd[cmd.index("-filter_complex_threads") + 1] == "1"
+    assert "threads=2:lookahead_threads=1" in cmd[cmd.index("-x264-params") + 1]
+    assert out.is_file()

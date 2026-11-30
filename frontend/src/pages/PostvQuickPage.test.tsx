@@ -608,4 +608,59 @@ describe('PostvQuickPage', () => {
     await user.click(unlockBtn);
     await waitFor(() => expect(unlockedSlug).toBe('bai-cu'));
   });
+
+  it('shows smart comment filtering status and AI curated badge during pick stage', async () => {
+    const user = userEvent.setup();
+    stubFetch({
+      'GET /api/projects': defaultProjects,
+      'GET /api/voices': defaultVoices,
+      'GET /api/music': defaultMusic,
+      'GET /api/postv/settings': { voice_id: 'adam-bua' },
+      'GET /api/gd2/voice/preferences': { voice_id: 'adam-bua' },
+      'GET /api/jobs': [],
+      'POST /api/postv/auto': () =>
+        json({
+          project_slug: 'bai-cu',
+          job_id: 'job-smart-pick',
+          existing_slug: null,
+        }),
+    });
+
+    page();
+
+    const textarea = await screen.findByPlaceholderText('Dán link bài Threads hoặc dán chữ bài…');
+    await user.type(textarea, 'Bài viết test bộ lọc 2 tầng');
+    await user.click(screen.getByRole('button', { name: 'Tạo video' }));
+
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+    const es = FakeEventSource.instances[0];
+    act(() => {
+      es.emit('progress', {
+        stage: 'pick',
+        step: 'pick',
+        status: 'running',
+        progress: 20,
+        message: 'Đang lọc & chọn bình luận nổi bật…',
+      });
+    });
+    expect(await screen.findByText('Đang lọc & chọn bình luận nổi bật…')).toBeInTheDocument();
+
+    act(() => {
+      es.emit('progress', {
+        stage: 'pick',
+        step: 'pick',
+        status: 'done',
+        progress: 30,
+        message: 'Đã chọn 4/16 bình luận',
+        data: {
+          handle: 'tacgia',
+          snippet: 'Bài gốc ngắn gọn',
+          picked_count: 4,
+          total_comments: 16,
+          tier2_used: true,
+        },
+      });
+    });
+    expect(await screen.findByText('AI chọn lọc')).toBeInTheDocument();
+  });
 });

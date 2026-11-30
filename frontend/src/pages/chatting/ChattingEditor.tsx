@@ -1,12 +1,14 @@
 import { useQuery } from '@tanstack/react-query';
-import { useState, useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { api } from '../../api/endpoints';
 import { useSafeZone } from '../../components/SafeZoneOverlay';
 import { PhonePreviewStage } from '../../components/studio/PhonePreviewStage';
 import { SceneTimelineStrip } from '../../components/studio/SceneTimelineStrip';
 import { StudioTopBar } from '../../components/studio/StudioTopBar';
-import type { ChatDoc, ChatCharacter, ChatMessage } from '../../api/types';
+import type { ChatDoc, ChatCharacter, ChatMediaSearchItem, ChatMessage } from '../../api/types';
+import { useRenderJobStatus } from '../../hooks/renderJob';
+import { useReleaseVideoOnUnmount } from '../../hooks/useReleaseVideoOnUnmount';
 import { vi } from '../../i18n/vi';
 import { Button } from '../../components/ui/Button';
 import { Progress } from '../../components/ui/Progress';
@@ -41,10 +43,22 @@ const VOICE_OPTIONS = ['Adam bựa', 'Trúc Ly', 'Thiện Minh', 'Mai Anh', 'H�
 
 export function ChattingEditor() {
   const { slug } = useParams<{ slug: string }>();
+  const renderJob = useRenderJobStatus();
   const [selectedMsgIndex, setSelectedMsgIndex] = useState(0);
   const [isSaving, setIsSaving] = useState(false);
-  const [isRendering, setIsRendering] = useState(false);
+  const [isRerolling, setIsRerolling] = useState<'meme' | 'sfx' | null>(null);
+  const [startingRender, setStartingRender] = useState(false);
   const [renderJobId, setRenderJobId] = useState<string | null>(null);
+  const [avatarVersion, setAvatarVersion] = useState(0);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const mediaPreviewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [mediaPickerOpen, setMediaPickerOpen] = useState(false);
+  const [mediaQuery, setMediaQuery] = useState('');
+  const [mediaKind, setMediaKind] = useState<'all' | 'image' | 'video'>('all');
+  const [mediaSearching, setMediaSearching] = useState(false);
+  const [mediaAttachingUrl, setMediaAttachingUrl] = useState<string | null>(null);
+  const [mediaSearchDone, setMediaSearchDone] = useState(false);
+  const [mediaResults, setMediaResults] = useState<ChatMediaSearchItem[]>([]);
   const [renderProgress, setRenderProgress] = useState<number | null>(null);
   const [autoProgress, setAutoProgress] = useState<{
     percent: number;
@@ -54,6 +68,12 @@ export function ChattingEditor() {
   } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const { platform: safeZone, setPlatform: setSafeZone } = useSafeZone();
+
+  const isRendering =
+    startingRender ||
+    (renderJob.running &&
+      renderJob.kind === 'chatting_render' &&
+      (!slug || renderJob.slug === slug));
 
   // 1. Lấy dữ liệu dự án
   const { data, refetch: refetchProject } = useQuery({
@@ -79,95 +99,91 @@ export function ChattingEditor() {
 
   const doc = data?.doc;
   const activeRunningJob = jobInfo || data?.job;
+  const latestRender = data?.renders?.[0];
+  const videoUrl = latestRender
+    ? `/api/chatting/${slug}/renders/${latestRender.video_file}`
+    : data?.preview_url;
+  useReleaseVideoOnUnmount(previewVideoRef, videoUrl);
+  const activeMediaPath = doc?.messages?.[selectedMsgIndex]?.media_path ?? null;
+  const activeMediaUrl =
+    slug && activeMediaPath ? api.chattingMediaUrl(slug, activeMediaPath) : undefined;
+  useReleaseVideoOnUnmount(mediaPreviewVideoRef, activeMediaUrl);
 
-  // Lắng nghe tiến độ tạo video tự động (nếu có job đang running)
+  // Đồng bộ job chatting_auto vào RenderJobProvider toàn cục (0 EventSource trùng)
   useEffect(() => {
     const jId = activeRunningJob?.job_id;
-    if (!jId || activeRunningJob?.status !== 'running') return;
-    if (typeof EventSource === 'undefined') return;
-
-    const es = new EventSource(`/api/jobs/${jId}/events`);
-
-    es.addEventListener('progress', (e) => {
-      try {
-        const d = JSON.parse(e.data);
-        const timings = d.timings;
-        setAutoProgress({
-          percent: d.percent ?? d.progress ?? 0,
-          phase: d.phase ?? d.step ?? '',
-          text: d.text ?? d.message ?? '',
-          llmSeconds: timings?.llm_s,
-        });
-      } catch (err) {
-        console.error('SSE parse error:', err);
-      }
+    if (!jId || activeRunningJob?.status !== 'running' || !slug) return;
+    renderJob.attachJob({
+      jobId: jId,
+      slug,
+      kind: 'chatting_auto',
+      engine: 'chatting',
+      title: slug,
+      route: `/chatting/${encodeURIComponent(slug)}`,
+      progress: activeRunningJob.percent ?? 10,
+      step: 'fetch',
+      stage: activeRunningJob.text || 'Đang xử lý dự án...',
     });
+  }, [
+    activeRunningJob?.job_id,
+    activeRunningJob?.status,
+    activeRunningJob?.percent,
+    activeRunningJob?.text,
+    slug,
+    renderJob,
+  ]);
 
-    es.addEventListener('end', (e) => {
-      try {
-        const d = JSON.parse(e.data);
-        es.close();
-        refetchJob();
-        refetchProject();
-        if (d.status === 'failed') {
-          setNotice(`Lỗi tạo video: ${d.error || 'Thất bại'}`);
-        }
-      } catch {
-        es.close();
-      }
-    });
-
-    es.onerror = () => {
-      es.close();
-    };
-
-    return () => {
-      es.close();
-    };
-  }, [activeRunningJob?.job_id, activeRunningJob?.status, refetchJob, refetchProject]);
-
-  // Lắng nghe tiến độ dựng SSE khi render thủ công trong editor
+  // Lắng nghe tiến độ chatting_auto từ external store
   useEffect(() => {
-    if (!renderJobId) return;
-    if (typeof EventSource === 'undefined') return;
-    const es = new EventSource(`/api/jobs/${renderJobId}/events`);
-
-    es.addEventListener('progress', (e) => {
-      try {
-        const d = JSON.parse(e.data);
-        setRenderProgress(d.percent ?? d.progress ?? 0);
-      } catch {
-        // bỏ qua gói tin lỗi định dạng
-      }
-    });
-
-    es.addEventListener('end', (e) => {
-      try {
-        const d = JSON.parse(e.data);
-        es.close();
-        setIsRendering(false);
-        setRenderJobId(null);
-        setRenderProgress(null);
-        if (d.status === 'done') {
-          refetchProject();
-          setNotice('Dựng video hoàn tất!');
-        } else {
-          setNotice(`Lỗi dựng video: ${d.error || 'Thất bại'}`);
-        }
-      } catch {
-        es.close();
-      }
-    });
-
-    es.onerror = () => {
-      es.close();
-      setIsRendering(false);
+    const jId = activeRunningJob?.job_id;
+    if (!jId || renderJob.jobId !== jId) return;
+    const apply = () => {
+      const snap = renderJob.progressStore.getSnapshot();
+      const timings = snap.timings as { llm_s?: number } | undefined;
+      setAutoProgress({
+        percent: snap.percent,
+        phase: snap.phase || snap.step,
+        text: snap.message || snap.stage,
+        llmSeconds: timings?.llm_s,
+      });
     };
+    apply();
+    return renderJob.progressStore.subscribe(apply);
+  }, [activeRunningJob?.job_id, renderJob.jobId, renderJob.progressStore]);
 
-    return () => {
-      es.close();
+  // Lắng nghe tiến độ chatting_render từ external store
+  useEffect(() => {
+    if (!renderJobId || renderJob.jobId !== renderJobId) return;
+    const apply = () => {
+      const snap = renderJob.progressStore.getSnapshot();
+      setRenderProgress(Math.round(snap.percent));
     };
-  }, [renderJobId, refetchProject]);
+    apply();
+    return renderJob.progressStore.subscribe(apply);
+  }, [renderJobId, renderJob.jobId, renderJob.progressStore]);
+
+  // Xử lý khi job Chatting (auto hoặc render) kết thúc
+  useEffect(() => {
+    const fin = renderJob.finished;
+    if (!fin) return;
+    if (activeRunningJob?.job_id && fin.id === activeRunningJob.job_id) {
+      void refetchJob();
+      void refetchProject();
+      if (fin.status === 'failed') {
+        setNotice(`Lỗi tạo video: ${fin.error || 'Thất bại'}`);
+      }
+    }
+    if (renderJobId && fin.id === renderJobId) {
+      setRenderJobId(null);
+      setRenderProgress(null);
+      if (fin.status === 'done') {
+        void refetchProject();
+        setNotice('Dựng video hoàn tất!');
+      } else if (fin.status === 'failed') {
+        setNotice(`Lỗi dựng video: ${fin.error || 'Thất bại'}`);
+      }
+    }
+  }, [renderJob.finished, activeRunningJob?.job_id, renderJobId, refetchJob, refetchProject]);
 
   // Nếu đang trong quá trình tạo video tự động (chưa có doc hoặc job đang chạy)
   if (!doc && (activeRunningJob?.status === 'running' || autoProgress)) {
@@ -286,7 +302,35 @@ export function ChattingEditor() {
 
   const handleStickerChange = (sticker: string | null) => {
     const newMsgs = [...doc.messages];
-    newMsgs[selectedMsgIndex] = { ...activeMsg, sticker };
+    newMsgs[selectedMsgIndex] = {
+      ...activeMsg,
+      sticker,
+      ...(sticker === null ? { meme_id: null, meme_query: null, asset_origin: null } : {}),
+    };
+    saveDoc({ ...doc, messages: newMsgs });
+  };
+
+  const handleRerollAsset = async (kind: 'meme' | 'sticker' | 'sfx') => {
+    if (!slug) return;
+    setIsRerolling(kind === 'sfx' ? 'sfx' : 'meme');
+    setNotice(null);
+    try {
+      await api.rerollChattingAsset(slug, selectedMsgIndex, {
+        kind,
+        auto_fetch_online: doc.auto_fetch_online ?? true,
+      });
+      await refetchProject();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setNotice(msg || 'Không đổi được tài nguyên.');
+    } finally {
+      setIsRerolling(null);
+    }
+  };
+
+  const handleClearSfx = () => {
+    const newMsgs = [...doc.messages];
+    newMsgs[selectedMsgIndex] = { ...activeMsg, sfx_id: null, sfx_query: null };
     saveDoc({ ...doc, messages: newMsgs });
   };
 
@@ -322,6 +366,53 @@ export function ChattingEditor() {
       media_path: null,
     };
     saveDoc({ ...doc, messages: newMsgs });
+  };
+
+  const handleToggleMediaPicker = () => {
+    const nextOpen = !mediaPickerOpen;
+    setMediaPickerOpen(nextOpen);
+    if (nextOpen) {
+      const hint = (activeMsg.media_hint || activeMsg.meme_query || '').trim();
+      if (hint) setMediaQuery(hint);
+      setMediaSearchDone(false);
+    }
+  };
+
+  const handleSearchOnlineMedia = async (qOverride?: string) => {
+    if (!slug) return;
+    const q = (qOverride ?? mediaQuery).trim();
+    if (!q) return;
+    setMediaSearching(true);
+    setNotice(null);
+    try {
+      const res = await api.searchChattingMedia(slug, q, mediaKind, 12);
+      setMediaResults(res.items || []);
+      setMediaSearchDone(true);
+    } catch {
+      setMediaResults([]);
+      setMediaSearchDone(true);
+    } finally {
+      setMediaSearching(false);
+    }
+  };
+
+  const handleAttachOnlineMedia = async (item: ChatMediaSearchItem) => {
+    if (!slug) return;
+    setMediaAttachingUrl(item.download_url);
+    setNotice(null);
+    try {
+      await api.attachChattingOnlineMedia(slug, selectedMsgIndex, {
+        download_url: item.download_url,
+        media_type: item.media_type,
+      });
+      await refetchProject();
+      setMediaPickerOpen(false);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setNotice(msg || 'Không tải được media online.');
+    } finally {
+      setMediaAttachingUrl(null);
+    }
   };
 
   const handleAddMessage = () => {
@@ -369,15 +460,28 @@ export function ChattingEditor() {
 
   const handleRender = async (preview: boolean) => {
     if (!slug) return;
-    setIsRendering(true);
+    setStartingRender(true);
     setNotice(null);
     try {
       const res = await api.renderChattingProject(slug, preview);
       setRenderJobId(res.job_id);
+      renderJob.attachJob({
+        jobId: res.job_id,
+        slug,
+        kind: 'chatting_render',
+        engine: 'chatting',
+        title: doc?.title || slug,
+        route: `/chatting/${encodeURIComponent(slug)}`,
+        preview,
+        progress: 2,
+        step: 'render',
+        stage: 'Đang dựng video Chatting 60fps…',
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       alert(`Không thể bắt đầu dựng: ${msg}`);
-      setIsRendering(false);
+    } finally {
+      setStartingRender(false);
     }
   };
 
@@ -391,6 +495,7 @@ export function ChattingEditor() {
         body: formData,
       });
       if (res.ok) {
+        setAvatarVersion((v) => v + 1);
         refetchProject();
       } else {
         alert('Tải ảnh đại diện thất bại');
@@ -399,11 +504,6 @@ export function ChattingEditor() {
       console.error(err);
     }
   };
-
-  const latestRender = data?.renders?.[0];
-  const videoUrl = latestRender
-    ? `/api/chatting/${slug}/renders/${latestRender.video_file}`
-    : data?.preview_url;
 
   return (
     <div className="flex h-screen max-h-screen flex-col overflow-hidden bg-bg text-text">
@@ -419,6 +519,8 @@ export function ChattingEditor() {
           finalLabel: vi.chatting.exportFinal,
           disabled: isRendering,
           isRendering,
+          subscribeGlobalProgress: isRendering,
+          onCancelRender: isRendering ? () => void renderJob.cancel() : undefined,
           progressPct: renderProgress ?? 0,
           progressStage: isRendering ? 'Đang dựng video Chatting 60fps…' : '',
         }}
@@ -441,7 +543,11 @@ export function ChattingEditor() {
                   <label className="relative flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-full border border-line bg-soft">
                     {char.avatar ? (
                       <img
-                        src={`/api/chatting/${slug}/${char.avatar}?t=${Date.now()}`}
+                        src={
+                          avatarVersion > 0
+                            ? `/api/chatting/${slug}/${char.avatar}?v=${avatarVersion}`
+                            : `/api/chatting/${slug}/${char.avatar}`
+                        }
                         alt={char.name}
                         className="h-full w-full object-cover"
                       />
@@ -633,13 +739,26 @@ export function ChattingEditor() {
             {/* Ảnh / Video minh họa trong luồng chat */}
             <div className="mt-4 rounded-xl border border-line bg-soft-2 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-tiny font-semibold text-muted">Ảnh / Video minh họa:</span>
-                <div className="flex items-center gap-2">
+                <span className="text-tiny font-semibold text-muted">
+                  {vi.chatting.mediaSectionLabel}:
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleMediaPicker}
+                    className={`rounded-full px-3 py-1 text-tiny font-bold transition-colors ${
+                      mediaPickerOpen
+                        ? 'bg-primary text-on-primary'
+                        : 'bg-soft text-text hover:bg-soft/80'
+                    }`}
+                  >
+                    {vi.chatting.searchMediaOnline}
+                  </button>
                   <label className="cursor-pointer rounded-full bg-soft px-3 py-1 text-tiny font-bold text-text hover:bg-soft/80">
-                    Đính kèm Ảnh / Video
+                    {vi.chatting.uploadMediaLocal}
                     <input
                       type="file"
-                      accept="image/*,video/mp4,video/quicktime,.gif"
+                      accept="image/*,video/mp4,video/quicktime,video/webm,.gif"
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
@@ -648,28 +767,211 @@ export function ChattingEditor() {
                       }}
                     />
                   </label>
-                  {activeMsg.media_path && (
-                    <button
-                      type="button"
-                      onClick={handleMediaClear}
-                      className="rounded-full bg-danger/15 px-3 py-1 text-tiny font-bold text-danger"
-                    >
-                      Xóa media
-                    </button>
-                  )}
                 </div>
               </div>
+
               {activeMsg.media_hint && (
                 <p className="mt-1.5 text-tiny text-muted">
                   💡 Gợi ý AI: <span className="text-text">{activeMsg.media_hint}</span>
                 </p>
               )}
-              {activeMsg.media_path && (
-                <p className="mt-1 text-tiny font-mono text-emerald-400">
-                  Đã đính kèm ({activeMsg.media_type}): {activeMsg.media_path}
-                </p>
+
+              {activeMediaUrl && activeMsg.media_path && (
+                <div className="mt-2.5 flex items-center justify-between gap-3 rounded-xl border border-line/70 bg-card p-2">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    {/\.(mp4|mov|webm)$/i.test(activeMsg.media_path) ? (
+                      <video
+                        key={activeMediaUrl}
+                        ref={mediaPreviewVideoRef}
+                        src={activeMediaUrl}
+                        preload="none"
+                        muted
+                        playsInline
+                        controls
+                        className="h-16 w-20 shrink-0 rounded-lg bg-black object-cover"
+                      />
+                    ) : (
+                      <img
+                        src={activeMediaUrl}
+                        alt={activeMsg.media_path}
+                        className="h-16 w-20 shrink-0 rounded-lg border border-line/50 object-cover"
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <span className="inline-block rounded bg-soft px-1.5 py-0.5 text-[10px] font-bold uppercase text-text">
+                        {activeMsg.media_type === 'video' ? 'GIF / Clip' : 'Ảnh'}
+                      </span>
+                      <p className="mt-0.5 truncate text-tiny font-mono text-muted">
+                        {activeMsg.media_path}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleMediaClear}
+                    aria-label={vi.chatting.removeMedia}
+                    title={vi.chatting.removeMedia}
+                    className="shrink-0 rounded-full bg-danger/15 px-2.5 py-1 text-tiny font-bold text-danger hover:bg-danger/25"
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+
+              {mediaPickerOpen && (
+                <div className="mt-3 space-y-2.5 rounded-xl border border-line bg-card p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={mediaQuery}
+                      onChange={(e) => setMediaQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSearchOnlineMedia();
+                        }
+                      }}
+                      placeholder={vi.chatting.searchMediaPlaceholder}
+                      className="min-w-0 flex-1 rounded-lg border border-line bg-soft-2 px-3 py-1.5 text-tiny text-text outline-none focus:border-text"
+                    />
+                    <StudioSelect
+                      aria-label="Loại media"
+                      variant="compact"
+                      autoWidth
+                      value={mediaKind}
+                      onChange={(val) => setMediaKind(val as 'all' | 'image' | 'video')}
+                      options={[
+                        { value: 'all', label: vi.chatting.mediaKindAll },
+                        { value: 'image', label: vi.chatting.mediaKindImage },
+                        { value: 'video', label: vi.chatting.mediaKindVideo },
+                      ]}
+                    />
+                    <Button
+                      tone="primary"
+                      size="sm"
+                      disabled={mediaSearching || !mediaQuery.trim()}
+                      onClick={() => void handleSearchOnlineMedia()}
+                    >
+                      {mediaSearching ? vi.chatting.searchingMedia : vi.chatting.searchMediaBtn}
+                    </Button>
+                  </div>
+
+                  {mediaSearchDone && mediaResults.length === 0 && (
+                    <p className="text-tiny text-muted">{vi.chatting.searchMediaEmpty}</p>
+                  )}
+
+                  {mediaResults.length > 0 && (
+                    <div className="grid max-h-56 grid-cols-3 gap-2 overflow-y-auto pr-1">
+                      {mediaResults.map((item) => {
+                        const isAttaching = mediaAttachingUrl === item.download_url;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            disabled={mediaAttachingUrl !== null}
+                            onClick={() => void handleAttachOnlineMedia(item)}
+                            className="group relative flex flex-col overflow-hidden rounded-lg border border-line bg-soft-2 text-left transition-colors hover:border-primary disabled:opacity-60"
+                          >
+                            <img
+                              src={item.thumb_url}
+                              alt={item.title}
+                              loading="lazy"
+                              className="h-20 w-full object-cover"
+                            />
+                            <span className="absolute right-1 top-1 rounded bg-black/70 px-1 py-0.5 text-[9px] font-bold uppercase text-white">
+                              {isAttaching
+                                ? vi.chatting.attachingMedia
+                                : item.media_type === 'video'
+                                  ? 'GIF'
+                                  : item.source}
+                            </span>
+                            <span className="truncate px-1.5 py-1 text-[10px] font-medium text-text">
+                              {item.title}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
+
+            {/* Thẻ tài nguyên Smart Asset Director (chỉ hiện khi tin nhắn có meme/sticker hoặc SFX) */}
+            {(activeMsg.meme_id || activeMsg.sticker || activeMsg.sfx_id) && (
+              <div className="mt-4 space-y-2 rounded-xl border border-line bg-soft-2 p-3">
+                {(activeMsg.meme_id || activeMsg.sticker) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2 text-tiny">
+                      <span className="font-semibold text-muted">
+                        {vi.chatting.assetMemeLabel}:
+                      </span>
+                      <span className="truncate font-mono font-bold text-text">
+                        {activeMsg.meme_id || activeMsg.sticker}
+                      </span>
+                      {activeMsg.asset_origin === 'online_fetched' && (
+                        <span className="rounded-full bg-tint-yel px-2 py-0.5 text-[10px] font-bold text-on-tint-yel">
+                          {vi.chatting.badgeNewlyFetched}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isRerolling !== null}
+                        onClick={() =>
+                          void handleRerollAsset(activeMsg.meme_id ? 'meme' : 'sticker')
+                        }
+                        className="rounded-full bg-soft px-3 py-1 text-tiny font-bold text-text hover:bg-soft/80 disabled:opacity-50"
+                      >
+                        {isRerolling === 'meme'
+                          ? vi.chatting.rerollingAsset
+                          : vi.chatting.rerollAsset}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleStickerChange(null)}
+                        title={vi.chatting.clearAsset}
+                        className="rounded-full bg-danger/15 px-2.5 py-1 text-tiny font-bold text-danger hover:bg-danger/25"
+                      >
+                        × {vi.chatting.clearAsset}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {activeMsg.sfx_id && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/50 pt-2">
+                    <div className="flex min-w-0 items-center gap-2 text-tiny">
+                      <span className="font-semibold text-muted">{vi.chatting.assetSfxLabel}:</span>
+                      <span className="truncate font-mono font-bold text-text">
+                        {activeMsg.sfx_id}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isRerolling !== null}
+                        onClick={() => void handleRerollAsset('sfx')}
+                        className="rounded-full bg-soft px-3 py-1 text-tiny font-bold text-text hover:bg-soft/80 disabled:opacity-50"
+                      >
+                        {isRerolling === 'sfx'
+                          ? vi.chatting.rerollingAsset
+                          : vi.chatting.rerollAsset}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleClearSfx}
+                        title={vi.chatting.clearAsset}
+                        className="rounded-full bg-danger/15 px-2.5 py-1 text-tiny font-bold text-danger hover:bg-danger/25"
+                      >
+                        × {vi.chatting.clearAsset}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Chọn Sticker */}
             <div className="mt-4">
@@ -746,9 +1048,11 @@ export function ChattingEditor() {
             {videoUrl ? (
               <video
                 key={videoUrl}
+                ref={previewVideoRef}
                 src={videoUrl}
                 controls
                 autoPlay={false}
+                preload="metadata"
                 className="h-full w-full object-cover"
               />
             ) : (

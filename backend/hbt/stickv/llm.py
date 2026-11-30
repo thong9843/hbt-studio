@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
@@ -9,7 +10,7 @@ from typing import Any
 
 from hbt.shared.llm import GEMINI_MODEL, generate_structured_json
 from hbt.stickv.backdrops import normalize_domain
-from hbt.stickv.models import StickvAspect, StickvBeat
+from hbt.stickv.models import StickvAspect, StickvBeat, StickvVisualMode
 from hbt.stickv.poses_init import DEFAULT_POSES
 
 POSES_V9: tuple[str, ...] = (
@@ -31,10 +32,17 @@ POSES_V9: tuple[str, ...] = (
     "facepalm_light",
     "nod_yes",
     "shake_no",
+    "guide_sweep_board",
+    "guide_two_sides",
+    "guide_step_count",
+    "guide_zoom_focus",
+    "welcome_open",
+    "lean_curious",
 )
 POSES_V8: tuple[str, ...] = POSES_V9
 VALID_MOTIONS = {"bounce", "slide_left", "slide_right", "float", "static"}
 VALID_CAMERA_SHOTS = {"wide_stage", "focus_board", "closeup_react"}
+VALID_FACE_MOODS = {"explaining", "curious", "excited", "skeptical", "shocked", "warm_cta"}
 VALID_BOARD_TYPES = {
     "none",
     "bullets",
@@ -50,6 +58,7 @@ VALID_BOARD_TYPES = {
     "location_map",
     "myth_vs_fact",
     "recap_card",
+    "pinned_photo",
 }
 VALID_INTERACTIONS = {"none", "hold_prop", "point_chart", "versus_split"}
 VALID_SFX = {"none", "whoosh", "pop", "vine_boom", "ding"}
@@ -59,44 +68,47 @@ def _build_system_prompt(available_poses: list[str] | None = None) -> str:
     extra = [p for p in (available_poses or []) if p not in POSES_V9]
     pose_str = "|".join([*POSES_V9, *extra[:16]])
     return (
-        "Biên kịch video Người que (Stickman 2D/2.5D) kênh Hay Biết Tuốt. "
+        "Biên kịch video Người que (Stickman 2D Visual-First) kênh Hay Biết Tuốt. "
         "Cấu trúc 5 chặng: 1.Hook nghịch lý -> 2.Phá vỡ lầm tưởng -> 3.Hé lộ sự thật -> "
         "4.Bài học cốt lõi -> 5.Tóm tắt & CTA. Trả về JSON thuần, không markdown.\n"
         "Mỗi beat chỉ dài 1-2 câu ngắn (12-22 từ), dùng dấu chấm/phẩy rõ ràng "
-        "để tạo nhịp ngắt tự nhiên cho VieNeu-TTS, không viết câu ghép dài.\n"
-        "LUẬT CẤM CHÉP LỜI THOẠI (ANTI-PARROT <= 55%): Cấm tuyệt đối chép lại nguyên văn "
-        "narration lên `board_title` hay `items` (trùng từ <= 55%)! "
-        "`board_data` là Tấm Bảng Bằng Chứng & Ghi Chú Khoa Học giàu thông tin:\n"
-        "- `myth_vs_fact` / `comparison`: mỗi ô (LẦM TƯỞNG / SỰ THẬT) BẮT BUỘC có Tiêu đề ngắn "
-        "(4-7 từ) + 1 câu giải thích cơ chế/số liệu cụ thể (10-18 từ), không viết 3 chữ cụt lủn.\n"
-        "- `bullets` / `flow_steps`: đủ 3 ý (8-15 từ/ý) dạng `**Thuật ngữ/Con số:** cơ chế "
-        "hoặc tác động cụ thể`, kèm `takeaway` ở đáy thẻ.\n"
-        "- Cấm cụm sáo rỗng: '100% Mức độ cảnh báo', 'Thông tin quan trọng', 'Lưu ý đặc biệt'.\n"
-        "THẺ TÓM TẮT CUỐI VIDEO (DUY NHẤT 1 RECAP): Nếu 2 beat cuối là tổng kết + CTA "
-        "(bình luận / đăng ký kênh), BẮT BUỘC giữ CHUNG DUY NHẤT 1 `recap_card` giống hệt nhau "
-        "(`board_title='TÓM TẮT 3 Ý CỐT LÕI'`, đúng 3 ý đúc kết giá trị nhất, không đổi bảng "
-        "tóm tắt thứ hai và không ghi câu đăng ký kênh lên bảng).\n"
+        "để tạo nhịp ngắt tự nhiên cho VieNeu-TTS, không viết câu ghép dài. "
+        "THÂN THIỆN VIENEU-TTS: Tránh chèn từ tiếng Anh khó đọc giữa câu tiếng Việt "
+        "(vd dùng 'vận động viên chạy đường dài' thay cho 'marathoner').\n"
+        "CHẾ ĐỘ VISUAL-FIRST (CẤM BẢNG CHỮ ĐỌC DÀI DÒNG): "
+        "Dẹp hoàn toàn bảng nhiều chữ (`bullets`, `myth_vs_fact`, `flow_steps`, `comparison`, "
+        "`big_number`, `recap_card`). Ép 100% beat dùng `board_type='pinned_photo'`!\n"
+        "- `board_title`: BẮT BUỘC là cụm danh từ/ý nhấn cực ngắn đúng 3-6 từ tiếng Việt "
+        "(vd 'Bí ẩn nền móng yếu', 'Cáp thép giữ thẳng tháp'), tuyệt đối không viết cả câu,\n"
+        "không chép nguyên văn narration (<= 55%), cấm văn mẫu ('Mở đầu video', "
+        "'Phân tích cơ chế', 'Tóm tắt 3 ý cốt lõi', 'Kết luận', 'Thông tin quan trọng', "
+        "'100% Mức độ cảnh báo').\n"
+        "- ẢNH MINH HỌA SÁT TỪNG BEAT (100% BEAT): Trả về `primary_entity_en` (thực thể trung tâm "
+        "nếu là 1 chủ thể, vd 'Leaning Tower of Pisa'). Trên MỌI beat, BẮT BUỘC ghi "
+        "`beat_entity_en` (tên địa danh/sự vật thật cụ thể của beat bằng tiếng Anh), "
+        "`prop_query` (2-5 từ tiếng Anh neo đúng thực thể + bối cảnh từng beat để ưu tiên tìm ảnh "
+        "thật Wikimedia Commons -> Pixabay, cấm từ chung chung như 'ruler', 'blueprint', "
+        "'old building'), `image_prompt` (1 câu tiếng Anh mô tả tranh minh họa editorial 2D "
+        "trực quan, không chữ, không nhãn chú thích, không mũi tên sơ đồ, không watermark) và "
+        "`visual_mode` (`real_photo` CHỈ cho địa danh/công trình/máy móc/vật thể/nhân vật có ảnh "
+        "chụp thật rõ ràng; `editorial_illustration` BẮT BUỘC cho khái niệm trừu tượng, tâm lý, "
+        "giả thuyết bí ẩn, cảm xúc, ẩn dụ, tài liệu văn bản hoặc beat CTA cuối video).\n"
         "LUẬT ĐA DẠNG: Không dùng cùng 1 `pose` hoặc 1 `emotion` cho 2 beat đứng liền kề.\n"
         "domain: paper_classic|physics_science|history_geo|psychology_story|cosmos_mystery.\n"
         "music_mood: curious_science|history_epic|funny_quirky|mysterious_tense|calm_lofi.\n"
-        f"pose (18 hành động 2-đoạn): {pose_str}.\n"
+        f"pose (cử chỉ hướng dẫn 2-đoạn, không lặp liền kề): {pose_str}.\n"
         "emotion (10 biểu cảm): neutral|confident|curious|idea|shock|skeptical|"
         "serious|sad|happy|excited.\n"
+        "face_mood (6 sắc thái khuôn mặt): explaining|curious|excited|skeptical|shocked|warm_cta.\n"
         "anim_oneshot: null|shock_jump|idea_bulb|point_board|facepalm|nod_agree|celebrate. "
         "anim_loop: talk_explain|talk_excited|think_loop|idle_breathe|walk_loop. "
-        "interaction: none|hold_prop|point_chart|versus_split "
-        "(nếu hold_prop hoặc bullets thêm prop_query 1-2 từ tiếng Anh). "
-        "camera_shot: wide_stage|focus_board|closeup_react. "
+        "interaction: none|point_chart (ưu tiên `none` hoặc `point_chart`). "
+        "camera_shot: wide_stage|focus_board (không dùng `closeup_react` che mất ảnh minh họa). "
         "motion: bounce|slide_left|slide_right|float|static. "
         "sfx_tag: none|whoosh|pop|vine_boom|ding. "
-        "board_type: bullets|big_number|comparison|flow_steps|bar_compare|counter_grow|"
-        "timeline_era|location_map|myth_vs_fact|recap_card|card|quote|list|none.\n"
-        "board_data: bullets/recap_card={items:['...**từ khóa**...'],takeaway:'...'}, "
-        "big_number={value,label,sub,takeaway}, bar_compare={values:[{label,value}],takeaway}, "
-        "counter_grow={target,unit,label}, timeline_era={events:[{year,title}],takeaway}, "
-        "location_map={location,coordinates,takeaway}, myth_vs_fact={myth,fact,takeaway}, "
-        "comparison={left_title,left_items,right_title,right_items,takeaway}, "
-        "flow_steps={steps:[...],takeaway}."
+        "board_type: pinned_photo.\n"
+        'SCHEMA `board_data`: {"caption":"<tiêu đề ngắn 3-6 từ khớp board_title>",'
+        '"pin_style":"pin"|"tape"}'
     )
 
 
@@ -128,8 +140,8 @@ def build_director_prompt(
         f"{sys_p}\n\n"
         f"Chủ đề: {idea}\n"
         f"Nhóm: {topic} | Khung: {aspect} | Số beat: {beat_count}\n"
-        'Schema JSON:\n{"title":"Tiêu đề","domain":"physics_science",'
-        '"music_mood":"curious_science",'
+        'Schema JSON:\n{"title":"Tiêu đề","primary_entity_en":"Leaning Tower of Pisa",'
+        '"domain":"physics_science","music_mood":"curious_science",'
         '"beats":[{"narration":"1-2 câu tiếng Việt","pose":"point_up","emotion":"curious",'
         '"camera_shot":"wide_stage","anim_oneshot":"idea_bulb","anim_loop":"talk_explain",'
         '"interaction":"hold_prop","prop_query":"brain","facing":"right","motion":"bounce",'
@@ -139,63 +151,219 @@ def build_director_prompt(
     )
 
 
+def unwrap_board_text(value: Any) -> tuple[str, str]:
+    """Tách sạch `(title, body)` từ dict hoặc chuỗi bị `str(dict)` hóa; cấm lọt `{`/`'title':`."""
+    if value is None:
+        return "", ""
+    obj: Any = value
+    if isinstance(obj, str):
+        s = obj.strip()
+        is_dict_str = s.startswith("{") and any(
+            k in s for k in ("'title'", '"title"', "'text'", '"text"')
+        )
+        if is_dict_str:
+            for parser in (json.loads, ast.literal_eval):
+                try:
+                    parsed = parser(s)
+                    if isinstance(parsed, dict):
+                        obj = parsed
+                        break
+                except Exception:
+                    continue
+        if isinstance(obj, str):
+            return "", obj.strip()
+    if isinstance(obj, dict):
+        title = str(obj.get("title") or obj.get("heading") or obj.get("label") or "").strip()
+        body = str(
+            obj.get("text")
+            or obj.get("body")
+            or obj.get("desc")
+            or obj.get("description")
+            or obj.get("content")
+            or obj.get("value")
+            or ""
+        ).strip()
+        if not title and not body:
+            parts = [str(v).strip() for v in obj.values() if str(v).strip()]
+            return "", " — ".join(parts[:2])
+        return title, body
+    return "", str(obj).strip()
+
+
+def format_unwrapped_text(value: Any) -> str:
+    """Chuyển giá trị bảng (dict/str) thành 1 chuỗi sạch giàu định dạng `**Tiêu đề:** nội dung`."""
+    title, body = unwrap_board_text(value)
+    if title and body:
+        t_clean = title.replace("**", "").rstrip(": ")
+        return f"**{t_clean}:** {body}"
+    return (title or body).strip()
+
+
+def _trim_at_word_boundary(text: str, max_chars: int) -> str:
+    """Cắt chuỗi gọn tại ranh giới từ (tuyệt đối không cắt cụt giữa từ như '...và c')."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[:max_chars].rsplit(" ", 1)[0].rstrip(",;:-–— ")
+    return cut if cut else clean[:max_chars].rstrip(",;:-–— ")
+
+
+def _trim_takeaway_words(text: str, max_words: int = 13) -> str:
+    clean = format_unwrapped_text(text).replace("**", "").strip()
+    words = clean.split()
+    if len(words) <= max_words:
+        return clean
+    return " ".join(words[:max_words]).rstrip(",;:-–— ")
+
+
+def _normalize_side_items(raw_val: Any) -> list[str]:
+    if isinstance(raw_val, list):
+        return [
+            _trim_at_word_boundary(format_unwrapped_text(x), 130)
+            for x in raw_val
+            if format_unwrapped_text(x)
+        ][:4]
+    txt = format_unwrapped_text(raw_val)
+    return [_trim_at_word_boundary(txt, 130)] if txt else []
+
+
 def _sanitize_board_data(board_type: str, raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raw = {}
-    takeaway = str(raw.get("takeaway") or "").strip()[:90]
-    if board_type == "bullets":
-        items = [str(x).strip()[:130] for x in (raw.get("items") or []) if str(x).strip()][:5]
-        res: dict[str, Any] = {"items": items or ["Điểm chính cần nhớ"]}
+    takeaway = _trim_takeaway_words(raw.get("takeaway") or "", max_words=13)
+    if board_type in ("bullets", "list", "card"):
+        items = [
+            _trim_at_word_boundary(format_unwrapped_text(x), 140)
+            for x in (raw.get("items") or [])
+            if format_unwrapped_text(x)
+        ][:5]
+        res: dict[str, Any] = {"items": items}
         if takeaway:
             res["takeaway"] = takeaway
         return res
     if board_type == "big_number":
+        raw_val = raw.get("value")
+        if raw_val is None or str(raw_val).strip() == "":
+            raw_val = raw.get("number")
+        val_txt = format_unwrapped_text(raw_val or "").replace("**", "").strip()
+        unit_txt = format_unwrapped_text(raw.get("unit") or "").replace("**", "").strip()
+        if val_txt and unit_txt and unit_txt.lower() not in val_txt.lower():
+            val_txt = f"{val_txt} {unit_txt}".strip()
         res = {
-            "value": str(raw.get("value") or "100%").strip()[:24],
-            "label": str(raw.get("label") or "").strip()[:80],
-            "sub": str(raw.get("sub") or "").strip()[:120],
+            "value": _trim_at_word_boundary(val_txt, 28),
+            "label": _trim_at_word_boundary(format_unwrapped_text(raw.get("label") or ""), 90),
+            "sub": _trim_at_word_boundary(
+                format_unwrapped_text(raw.get("sub") or raw.get("detail") or ""), 120
+            ),
         }
+        if unit_txt:
+            res["unit"] = _trim_at_word_boundary(unit_txt, 24)
         if takeaway:
             res["takeaway"] = takeaway
         return res
     if board_type == "comparison":
+        lt_clean = _trim_at_word_boundary(
+            format_unwrapped_text(raw.get("left_title") or "").replace("**", ""), 40
+        )
+        rt_clean = _trim_at_word_boundary(
+            format_unwrapped_text(raw.get("right_title") or "").replace("**", ""), 40
+        )
+        left_items = _normalize_side_items(raw.get("left_items") or raw.get("left"))
+        right_items = _normalize_side_items(raw.get("right_items") or raw.get("right"))
         res = {
-            "left_title": str(raw.get("left_title") or "Trước").strip()[:40],
-            "left_items": [
-                str(x).strip()[:120] for x in (raw.get("left_items") or []) if str(x).strip()
-            ][:4],
-            "right_title": str(raw.get("right_title") or "Sau").strip()[:40],
-            "right_items": [
-                str(x).strip()[:120] for x in (raw.get("right_items") or []) if str(x).strip()
-            ][:4],
+            "left_title": lt_clean,
+            "left_items": left_items,
+            "right_title": rt_clean,
+            "right_items": right_items,
         }
         if takeaway:
             res["takeaway"] = takeaway
         return res
     if board_type == "flow_steps":
-        steps = [str(x).strip()[:120] for x in (raw.get("steps") or []) if str(x).strip()][:4]
-        res = {"steps": steps or ["Bước 1", "Bước 2"]}
+        steps = [
+            _trim_at_word_boundary(format_unwrapped_text(x), 130)
+            for x in (raw.get("steps") or raw.get("items") or [])
+            if format_unwrapped_text(x)
+        ][:4]
+        res = {"steps": steps}
         if takeaway:
             res["takeaway"] = takeaway
         return res
     if board_type == "recap_card":
         raw_items = raw.get("items") or raw.get("bullets") or []
-        items = [str(x).strip()[:120] for x in raw_items if str(x).strip()][:3]
-        res = {"items": items or ["Ghi nhớ cơ chế cốt lõi"]}
+        items = [
+            _trim_at_word_boundary(format_unwrapped_text(x), 120)
+            for x in raw_items
+            if format_unwrapped_text(x)
+        ][:3]
+        res = {"items": items}
         if takeaway:
             res["takeaway"] = takeaway
         return res
-    if board_type in (
-        "bar_compare",
-        "counter_grow",
-        "card",
-        "quote",
-        "list",
-        "timeline_era",
-        "location_map",
-        "myth_vs_fact",
-    ):
-        return dict(raw)
+    if board_type == "myth_vs_fact":
+        myth_t, myth_b = unwrap_board_text(raw.get("myth") or raw.get("left") or "")
+        fact_t, fact_b = unwrap_board_text(raw.get("fact") or raw.get("right") or "")
+        res = {
+            "myth": f"**{myth_t}:** {myth_b}" if (myth_t and myth_b) else (myth_t or myth_b),
+            "fact": f"**{fact_t}:** {fact_b}" if (fact_t and fact_b) else (fact_t or fact_b),
+        }
+        if raw.get("myth_title"):
+            res["myth_title"] = _trim_at_word_boundary(
+                format_unwrapped_text(raw.get("myth_title")).replace("**", ""), 60
+            )
+        if raw.get("fact_title"):
+            res["fact_title"] = _trim_at_word_boundary(
+                format_unwrapped_text(raw.get("fact_title")).replace("**", ""), 60
+            )
+        if takeaway:
+            res["takeaway"] = takeaway
+        return res
+    if board_type == "timeline_era":
+        clean_events: list[dict[str, str]] = []
+        for idx, ev in enumerate((raw.get("events") or raw.get("items") or [])[:4]):
+            if isinstance(ev, dict):
+                raw_yr = ev.get("year") or ev.get("era") or f"Mốc {idx + 1}"
+                yr = format_unwrapped_text(raw_yr).replace("**", "")
+                raw_tt = ev.get("title") or ev.get("label") or ev.get("text") or ""
+                tt = format_unwrapped_text(raw_tt)
+                clean_events.append(
+                    {
+                        "year": _trim_at_word_boundary(yr, 30),
+                        "title": _trim_at_word_boundary(tt, 120),
+                    }
+                )
+            else:
+                ev_t = _trim_at_word_boundary(format_unwrapped_text(ev), 120)
+                clean_events.append({"year": f"Mốc {idx + 1}", "title": ev_t})
+        res = {"events": clean_events}
+        if takeaway:
+            res["takeaway"] = takeaway
+        return res
+    if board_type == "quote":
+        res = {
+            "quote": _trim_at_word_boundary(
+                format_unwrapped_text(raw.get("quote") or raw.get("text") or ""), 180
+            )
+        }
+        if takeaway:
+            res["takeaway"] = takeaway
+        return res
+    if board_type == "pinned_photo":
+        pin_raw = str(raw.get("pin_style") or "").strip().lower()
+        res = {
+            "caption": _trim_at_word_boundary(
+                format_unwrapped_text(raw.get("caption") or "").replace("**", ""), 80
+            ),
+            "pin_style": "tape" if pin_raw == "tape" else "pin",
+        }
+        if takeaway:
+            res["takeaway"] = takeaway
+        return res
+    if board_type in ("bar_compare", "counter_grow", "location_map"):
+        out_d = dict(raw)
+        if takeaway:
+            out_d["takeaway"] = takeaway
+        return out_d
     return {}
 
 
@@ -209,6 +377,16 @@ _CLICHE_PATTERNS = (
     "điểm chính cần nhớ",
     "mở đầu video",
     "hãy tìm hiểu",
+    "phân tích cơ chế",
+    "hồ sơ phân tích",
+    "bản đồ ý chính",
+    "góc nhìn thực nghiệm",
+    "dữ kiện định lượng",
+    "ngộ nhận phổ biến",
+    "chu kỳ phục hồi",
+    "quy luật tự nhiên",
+    "phản ứng sinh học chuẩn xác",
+    "lưu lại 3 nguyên tắc cốt lõi để áp dụng ngay hôm nay",
 )
 _CTA_KEYWORDS = (
     "đăng ký",
@@ -230,6 +408,215 @@ _SUMMARY_KEYWORDS = (
     "chốt lại",
     "nhớ kỹ",
 )
+_GENERIC_BOARD_TITLES = frozenset(
+    {
+        "phân tích cơ chế",
+        "dữ kiện định lượng",
+        "bản đồ ý chính",
+        "góc nhìn thực nghiệm",
+        "hồ sơ phân tích",
+        "tổng hợp khoa học",
+        "thông tin quan trọng",
+        "ảnh tư liệu minh họa",
+        "mở đầu video",
+        "tóm tắt 3 ý cốt lõi",
+        "kết luận",
+        "tổng kết",
+        "tổng kết nhanh",
+    }
+)
+
+_DANGLING_VI_ENDINGS = frozenset(
+    {
+        "và",
+        "của",
+        "để",
+        "khi",
+        "với",
+        "là",
+        "bị",
+        "do",
+        "từ",
+        "trong",
+        "ở",
+        "nhưng",
+        "vì",
+        "cho",
+        "về",
+        "hay",
+        "hoặc",
+        "nên",
+        "mà",
+        "thì",
+        "tại",
+        "đã",
+        "đang",
+        "sẽ",
+        "những",
+        "các",
+    }
+)
+
+_NO_TEXT_IMAGE_DIRECTIVE = "no text, no labels, no arrows, no watermark"
+
+_EDITORIAL_CTA_PHRASES = (
+    "audience engagement",
+    "speech bubble",
+    "comment below",
+    "subscribe",
+    "call to action",
+    "cta",
+    "community group",
+)
+_EDITORIAL_ABSTRACT_PHRASES = (
+    "curiosity",
+    "human curiosity",
+    "mystery",
+    "hidden mystery",
+    "conspiracy",
+    "hypothesis",
+    "psychology",
+    "mindset",
+    "emotion",
+    "metaphor",
+    "illusion",
+    "paradox",
+    "concept",
+    "abstract",
+    "philosophy",
+    "imagination",
+    "dopamine",
+    "stress",
+    "anxiety",
+    "motivation",
+    "padlock",
+    "magnifying glass",
+    "lightbulb",
+    "silhouette",
+    "cartoon",
+    "stickman",
+    "cross section",
+    "microscopic",
+    "molecular",
+    "muscle fiber",
+    "ufo",
+    "alien",
+    "extraterrestrial",
+    "flying saucer",
+    "supernatural",
+    "unexplained",
+    "modern military technology",
+    "future technology",
+    "secret weapon",
+    "declassified document",
+    "secret document",
+    "official government document",
+    "classified document",
+    "classified file",
+)
+_EDITORIAL_VI_PHRASES = (
+    "sự tò mò",
+    "bí mật còn bỏ ngỏ",
+    "chia sẻ ý kiến",
+    "để lại bình luận",
+    "đăng ký kênh",
+    "giả thuyết",
+    "thuyết âm mưu",
+    "tâm lý",
+    "ẩn dụ",
+    "công nghệ bay kỳ lạ",
+    "tài liệu giải mật",
+)
+
+
+def classify_beat_visual_mode(beat: StickvBeat, *, primary_entity_en: str = "") -> StickvVisualMode:
+    """Phân luồng beat sang `real_photo` (vật thể/địa danh thật) hay `editorial_illustration`."""
+    explicit = str(getattr(beat, "visual_mode", "") or "").strip().lower()
+    if explicit in {"editorial_illustration", "illustration", "editorial", "2d", "ai"}:
+        return "editorial_illustration"
+
+    if (
+        getattr(beat, "face_mood", None) == "warm_cta"
+        or getattr(beat, "board_type", "") == "recap_card"
+        or str(getattr(beat, "pose", "") or "").strip().lower() == "welcome_open"
+        or _is_tail_recap_or_cta(beat)
+    ):
+        return "editorial_illustration"
+
+    en_blob = re.sub(
+        r"\s+",
+        " ",
+        f"{getattr(beat, 'beat_entity_en', '')} {getattr(beat, 'prop_query', '') or ''}".lower(),
+    ).strip()
+    if any(p in en_blob for p in (*_EDITORIAL_CTA_PHRASES, *_EDITORIAL_ABSTRACT_PHRASES)):
+        return "editorial_illustration"
+
+    cap_val = ""
+    if isinstance(getattr(beat, "board_data", None), dict):
+        cap_val = str(beat.board_data.get("caption") or "")
+    vi_blob = re.sub(
+        r"\s+",
+        " ",
+        f"{getattr(beat, 'board_title', '')} {cap_val}".lower(),
+    ).strip()
+    if any(p in vi_blob for p in _EDITORIAL_VI_PHRASES):
+        return "editorial_illustration"
+
+    ent = (getattr(beat, "beat_entity_en", "") or "").strip()
+    proj_ent = (primary_entity_en or "").strip()
+    if (
+        (not ent or _is_generic_umbrella_entity(ent))
+        and (not proj_ent or _is_generic_umbrella_entity(proj_ent))
+        and len(_core_en_tokens(en_blob)) < 2
+    ):
+        return "editorial_illustration"
+    return "real_photo"
+
+
+def shorten_visual_title(
+    raw_title: str,
+    *,
+    fallback_narration: str = "",
+    min_words: int = 3,
+    max_words: int = 6,
+) -> str:
+    """Rút gọn tiêu đề Visual-First về 3-6 từ sạch sẽ, không câu dài, không '...' hay văn mẫu."""
+
+    def _clean_text(s: str) -> str:
+        t = format_unwrapped_text(s or "").replace("**", "").replace("__", "")
+        t = t.replace("...", "").replace("…", "")
+        return re.sub(r"\s+", " ", t).strip(" .,:;!?\"'“”–—-")
+
+    def _is_usable(s: str) -> bool:
+        low = s.lower()
+        if not s or re.fullmatch(r"điểm\s*#?\d+", low):
+            return False
+        if low in _GENERIC_BOARD_TITLES:
+            return False
+        return not any(cl in low for cl in _CLICHE_PATTERNS)
+
+    def _trim_words(s: str) -> list[str]:
+        words = [w.strip(".,;:!?\"'“”") for w in s.split() if w.strip(".,;:!?\"'“”")]
+        if len(words) > max_words:
+            words = words[:max_words]
+        while len(words) > min_words and words[-1].lower() in _DANGLING_VI_ENDINGS:
+            words.pop()
+        return words
+
+    cand = _clean_text(raw_title)
+    words = _trim_words(cand) if _is_usable(cand) else []
+
+    if len(words) < min_words and fallback_narration:
+        sub_phrase = _clean_text(_extract_subject_phrase(fallback_narration, max_words=max_words))
+        nar_clean = _clean_text(fallback_narration)
+        src = sub_phrase if len(sub_phrase.split()) >= min_words else nar_clean
+        alt_words = _trim_words(src)
+        if len(alt_words) > len(words):
+            words = alt_words
+
+    if len(words) < min_words:
+        words = ["Điểm", "nhấn", "trực", "quan"]
+    return " ".join(words[:max_words])
 
 
 def _word_overlap_ratio(a: str, b: str) -> float:
@@ -240,124 +627,82 @@ def _word_overlap_ratio(a: str, b: str) -> float:
     return len(wa & wb) / max(1, min(len(wa), len(wb)))
 
 
-def _rewrite_non_parrot_title(narration: str) -> str:
-    has_num = bool(re.search(r"\d", narration or ""))
-    candidates = (
-        ("DỮ KIỆN ĐỊNH LƯỢNG", "PHÂN TÍCH CƠ CHẾ", "BẢN ĐỒ Ý CHÍNH", "GÓC NHÌN THỰC NGHIỆM")
-        if has_num
-        else ("PHÂN TÍCH CƠ CHẾ", "BẢN ĐỒ Ý CHÍNH", "GÓC NHÌN THỰC NGHIỆM", "TỔNG HỢP KHOA HỌC")
-    )
-    for cand in candidates:
-        if _word_overlap_ratio(narration, cand) <= ANTI_PARROT_THRESHOLD:
-            return cand
-    return "HỒ SƠ PHÂN TÍCH"
-
-
-def _condense_to_keyword_bullets(narration: str, takeaway: str) -> list[str]:
-    """Rút gọn bảng Anti-Parrot thành 3 ý cấu trúc `**Thuật ngữ:** cơ chế` (overlap <= 0.55)."""
-    clean = (narration or "").strip()
-    num_hits = re.findall(
-        r"\d[\d.,]*\s*(?:%|ms|giây|phút|năm|tcn|triệu|tỷ|nghìn|lần|km|°)?",
+def _extract_subject_phrase(text: str, max_words: int = 5) -> str:
+    """Trích cụm danh từ/tên riêng/số liệu trực tiếp từ lời thoại (không bịa chữ mẫu)."""
+    clean = re.sub(r"\s+", " ", (text or "").replace("**", "").strip(" .,:;!?…\"'“”"))
+    if not clean:
+        return ""
+    # Ưu tiên cụm viết hoa (tên địa danh / thực thể riêng) trong câu
+    proper = re.findall(
+        r"\b[A-ZÀ-Ỹ][a-zà-ỹA-ZÀ-Ỹ0-9\-]+(?:\s+[A-ZÀ-Ỹ][a-zà-ỹA-ZÀ-Ỹ0-9\-]+){1,4}\b",
         clean,
-        re.I,
     )
-    out: list[str] = []
-    if num_hits:
-        hl = num_hits[0].strip()
-        cand1 = f"**Mốc {hl}:** Thông số kiểm chứng phản ánh cơ chế gốc."
-        if _word_overlap_ratio(clean, cand1) <= ANTI_PARROT_THRESHOLD:
-            out.append(cand1)
-    if not out:
-        cand1 = "**Cơ chế gốc:** Phản ứng vận hành theo quy luật tự nhiên."
-        if _word_overlap_ratio(clean, cand1) <= ANTI_PARROT_THRESHOLD:
-            out.append(cand1)
-        else:
-            out.append("**Quy luật gốc:** Chuỗi nhân quả kiểm chứng thực nghiệm.")
-
-    tk_clean = (takeaway or "").strip().replace("**", "")
-    if tk_clean and _word_overlap_ratio(clean, tk_clean) <= ANTI_PARROT_THRESHOLD:
-        out.append(f"**Điểm chốt:** {tk_clean[:54]}")
-    else:
-        cand2 = "**Hệ quả trực tiếp:** Quyết định tốc độ thích nghi và phục hồi dài hạn."
-        if _word_overlap_ratio(clean, cand2) <= ANTI_PARROT_THRESHOLD:
-            out.append(cand2)
-        else:
-            out.append("**Tác động chính:** Biến đổi cấu trúc bền vững qua từng chu kỳ.")
-
-    cand3 = "**Ứng dụng thực tiễn:** Đối chiếu dữ kiện đo lường thay vì đoán cảm tính."
-    if _word_overlap_ratio(clean, cand3) <= ANTI_PARROT_THRESHOLD:
-        out.append(cand3)
-    else:
-        out.append("**Ghi nhớ nhanh:** Nắm trục nguyên lý cốt lõi để áp dụng chuẩn.")
-
-    # Bảo đảm độ dài gọn gàng & tỷ lệ trùng từ từng mục và tổng thể <= ANTI_PARROT_THRESHOLD
-    safe_out: list[str] = []
-    for item in out[:3]:
-        if _word_overlap_ratio(clean, item) <= ANTI_PARROT_THRESHOLD:
-            safe_out.append(item)
-    if len(safe_out) < 3:
-        fallbacks = (
-            "**Trục định lượng:** Bằng chứng đo lường khách quan.",
-            "**Chuỗi cơ chế:** Nguyên nhân trực tiếp dẫn tới hệ quả.",
-            "**Áp dụng chuẩn:** Tối ưu hành động dựa trên thực nghiệm.",
-        )
-        for fb in fallbacks:
-            if len(safe_out) >= 3:
-                break
-            if fb not in safe_out:
-                safe_out.append(fb)
-    return safe_out[:3]
+    if proper:
+        return " ".join(proper[0].split()[:max_words])
+    clauses = [c.strip() for c in re.split(r"[.;:!?…,—–]", clean) if len(c.strip().split()) >= 2]
+    chosen = clauses[0] if clauses else clean
+    return " ".join(chosen.split()[:max_words]).rstrip(",;:-–— ")
 
 
-def _enrich_myth_vs_fact(
-    bdata: dict[str, Any],
+def _extract_topic_points_from_beat(
     narration: str,
-    takeaway: str,
-) -> dict[str, Any]:
-    """Đảm bảo thẻ `myth_vs_fact` có tiêu đề ngắn + giải thích cơ chế cụ thể (không cụt 3 chữ)."""
-    updated = dict(bdata)
-    myth = str(updated.get("myth") or updated.get("left") or "").strip()
-    fact = str(updated.get("fact") or updated.get("right") or "").strip()
+    board_title: str = "",
+    takeaway: str = "",
+) -> list[str]:
+    """Trích rút các ý chính trực tiếp từ chính lời thoại & takeaway của beat (0% văn mẫu)."""
+    points: list[str] = []
+    seen_low: set[str] = set()
 
-    myth_plain = myth.replace("**", "").strip(" .,:;")
-    if not myth_plain:
-        myth = "**Ngộ nhận phổ biến:** Nhiều người đánh giá hiệu quả chỉ qua cảm giác tức thời."
-    elif len(myth_plain.split()) < 7:
-        myth = (
-            f"**{myth_plain}:** Quan niệm truyền miệng thiếu căn cứ đo lường, "
-            "dễ dẫn tới cách làm phản tác dụng."
-        )
-    elif _word_overlap_ratio(narration, myth) > ANTI_PARROT_THRESHOLD:
-        head = " ".join(myth_plain.split()[:5])
-        myth = f"**Ngộ nhận '{head}':** Cách nhìn cảm tính không phản ánh đúng bản chất cơ chế."
+    def _add(raw_pt: str) -> None:
+        pt = _trim_at_word_boundary(raw_pt.strip(" .,:;!?…"), 110)
+        low = pt.lower().replace("**", "")
+        if len(low.split()) < 3 or low in seen_low:
+            return
+        if any(cl in low for cl in _CLICHE_PATTERNS):
+            return
+        seen_low.add(low)
+        points.append(pt)
 
-    fact_plain = fact.replace("**", "").strip(" .,:;")
-    tk_plain = (takeaway or "").replace("**", "").strip(" .,:;")
-    if not fact_plain:
-        detail = (
-            tk_plain
-            if (tk_plain and len(tk_plain.split()) >= 5)
-            else "Quá trình thích nghi chỉ hiệu quả khi đủ cơ chế nền tảng và chu kỳ phục hồi."
-        )
-        fact = f"**Bản chất khoa học:** {detail}"
-    elif len(fact_plain.split()) < 7:
-        extra = (
-            tk_plain
-            if (tk_plain and _word_overlap_ratio(narration, tk_plain) <= ANTI_PARROT_THRESHOLD)
-            else "Cơ chế thực tế vận hành nhờ kích thích đúng ngưỡng kết hợp tái tạo bền vững."
-        )
-        fact = f"**{fact_plain}:** {extra}"
-    elif _word_overlap_ratio(narration, fact) > ANTI_PARROT_THRESHOLD:
-        detail = (
-            tk_plain
-            if (tk_plain and _word_overlap_ratio(narration, tk_plain) <= ANTI_PARROT_THRESHOLD)
-            else "Bằng chứng thực nghiệm chỉ ra hệ quả đến từ chuỗi phản ứng sinh học chuẩn xác."
-        )
-        fact = f"**Cơ chế kiểm chứng:** {detail}"
+    tk = (takeaway or "").replace("**", "").strip()
+    if tk:
+        _add(f"**Điểm chốt:** {tk}")
 
-    updated["myth"] = myth[:175]
-    updated["fact"] = fact[:175]
-    return updated
+    clauses = [
+        c.strip()
+        for c in re.split(r"[.;:!?…—–]+", (narration or "").strip())
+        if len(c.strip().split()) >= 3
+    ]
+    if len(clauses) == 1 and "," in clauses[0]:
+        sub = [s.strip() for s in clauses[0].split(",") if len(s.strip().split()) >= 3]
+        if len(sub) >= 2:
+            clauses = sub
+
+    for cl in clauses[:3]:
+        words = cl.split()
+        if len(words) >= 6:
+            head = " ".join(words[:3]).rstrip(",;:- ")
+            body = " ".join(words[3:])
+            _add(f"**{head}:** {body}")
+        else:
+            _add(cl)
+
+    if not points and board_title:
+        _add(board_title)
+    return points[:3]
+
+
+def _has_real_quantitative_value(val: str, narration: str) -> bool:
+    """Kiểm tra `big_number`/`counter_grow` có con số thật gắn với chủ đề (cấm '100%' mặc định)."""
+    clean = (val or "").replace("**", "").strip()
+    if not clean or not re.search(r"\d", clean):
+        return False
+    if (
+        clean == "100%"
+        and "100%" not in (narration or "")
+        and "100 phần trăm" not in (narration or "").lower()
+    ):
+        return False
+    return True
 
 
 def _is_tail_recap_or_cta(beat: StickvBeat) -> bool:
@@ -371,142 +716,56 @@ def _is_tail_recap_or_cta(beat: StickvBeat) -> bool:
 
 
 def _enforce_meaningful_boards(beats: list[StickvBeat]) -> list[StickvBeat]:
-    """Hậu kiểm bảng tri thức GĐ9: Anti-Parrot <= 55%, bảng đủ mật độ & duy nhất 1 recap_card."""
+    """Chuẩn hóa 100% beat sang chế độ Visual-First: `pinned_photo` + tiêu đề ngắn 3-6 từ."""
     if not beats:
         return beats
 
     out: list[StickvBeat] = []
-    collected_insights: list[str] = []
-    n_total = len(beats)
-    tail_start = max(0, n_total - 2)
-    tail_recap_indices = {
-        idx for idx in range(tail_start, n_total) if _is_tail_recap_or_cta(beats[idx])
-    }
-    canonical_recap: tuple[list[str], str] | None = None
-
     for idx, beat in enumerate(beats):
         bdata = dict(beat.board_data or {})
-        items = [
-            str(x).strip() for x in (bdata.get("items") or beat.board_items or []) if str(x).strip()
-        ]
-        takeaway = str(beat.takeaway or bdata.get("takeaway") or "").strip()
-        btitle = (beat.board_title or "").strip()
-        btype = beat.board_type
+        raw_title = str(beat.board_title or "").replace("**", "").strip()
+        raw_cap = format_unwrapped_text(bdata.get("caption") or "").replace("**", "").strip()
 
-        # 1. Loại bỏ cụm sáo rỗng vô nghĩa
-        items = [it for it in items if not any(cl in it.lower() for cl in _CLICHE_PATTERNS)]
-        if any(cl in btitle.lower() for cl in _CLICHE_PATTERNS):
-            btitle = ""
+        clean_raw_title = re.sub(r"\s+", " ", raw_title).strip(" .,:;!?\"'“”")
+        clean_raw_cap = re.sub(r"\s+", " ", raw_cap).strip(" .,:;!?\"'“”")
+        title_is_bad = (
+            not clean_raw_title
+            or clean_raw_title.lower() in _GENERIC_BOARD_TITLES
+            or any(cl in clean_raw_title.lower() for cl in _CLICHE_PATTERNS)
+        )
+        cap_is_good = bool(clean_raw_cap) and (
+            clean_raw_cap.lower() not in _GENERIC_BOARD_TITLES
+            and not any(cl in clean_raw_cap.lower() for cl in _CLICHE_PATTERNS)
+        )
+        seed_title = clean_raw_cap if (title_is_bad and cap_is_good) else raw_title
+        short_title = shorten_visual_title(seed_title, fallback_narration=beat.narration)
 
-        # 2. Vùng tổng kết / CTA ở 1-2 beat cuối -> dùng CHUNG DUY NHẤT 1 recap_card nhất quán
-        if idx in tail_recap_indices:
-            if canonical_recap is None:
-                seed_pts = [
-                    it
-                    for it in items
-                    if beat.board_type == "recap_card"
-                    and not any(k in it.lower() for k in _CTA_KEYWORDS)
-                ]
-                recap_pts = list(dict.fromkeys([*seed_pts, *collected_insights]))[-3:]
-                if len(recap_pts) < 3:
-                    for prev_b in out:
-                        pt = str(prev_b.board_title or "").strip().replace("**", "")
-                        if (
-                            pt
-                            and pt not in recap_pts
-                            and not any(k in pt.lower() for k in _CTA_KEYWORDS)
-                            and not any(cl in pt.lower() for cl in _CLICHE_PATTERNS)
-                        ):
-                            recap_pts.append(f"**{pt}:** Điểm mấu chốt cần ghi nhớ xuyên suốt.")
-                        if len(recap_pts) >= 3:
-                            break
-                defaults = [
-                    "**Nguyên lý gốc:** Hiểu đúng cơ chế vận hành thay vì cảm tính.",
-                    "**Phá bỏ ngộ nhận:** Đối chiếu bằng dữ kiện khoa học kiểm chứng.",
-                    "**Ứng dụng thực tiễn:** Áp dụng đều đặn để tạo kết quả bền vững.",
-                ]
-                for d_pt in defaults:
-                    if len(recap_pts) >= 3:
-                        break
-                    recap_pts.append(d_pt)
-                recap_pts = recap_pts[:3]
-                recap_tk = (
-                    takeaway
-                    if (takeaway and not any(k in takeaway.lower() for k in _CTA_KEYWORDS))
-                    else "Lưu lại 3 nguyên tắc cốt lõi để áp dụng ngay hôm nay"
-                )
-                canonical_recap = (recap_pts, recap_tk)
+        pin_style = str(bdata.get("pin_style") or "").strip().lower()
+        if pin_style not in ("pin", "tape"):
+            pin_style = "pin" if idx % 2 == 0 else "tape"
 
-            recap_pts, recap_tk = canonical_recap
-            recap_data = {**bdata, "items": list(recap_pts), "takeaway": recap_tk}
-            out.append(
-                beat.model_copy(
-                    update={
-                        "board_type": "recap_card",
-                        "board_title": "TÓM TẮT 3 Ý CỐT LÕI",
-                        "board_items": list(recap_pts),
-                        "takeaway": recap_tk,
-                        "board_data": recap_data,
-                    }
-                )
-            )
-            continue
+        raw_prompt = re.sub(r"\s+", " ", (beat.image_prompt or "").strip())
+        if raw_prompt and "no text" not in raw_prompt.lower():
+            raw_prompt = f"{raw_prompt.rstrip('.')}, {_NO_TEXT_IMAGE_DIRECTIVE}"
 
-        # 3. Kiểm tra Anti-Parrot (<= 55%) trên `board_title`
-        if btitle and _word_overlap_ratio(beat.narration, btitle) > ANTI_PARROT_THRESHOLD:
-            btitle = _rewrite_non_parrot_title(beat.narration)
+        eff_shot = beat.camera_shot
+        if _is_tail_recap_or_cta(beat) and eff_shot == "closeup_react":
+            eff_shot = "wide_stage"
 
-        # 4. Nâng mật độ & Anti-Parrot theo từng loại bảng
-        if btype == "myth_vs_fact":
-            bdata = _enrich_myth_vs_fact(bdata, beat.narration, takeaway)
-        elif btype == "flow_steps":
-            steps = [
-                str(s).strip()
-                for s in (bdata.get("steps") or items or [])
-                if str(s).strip() and not any(cl in str(s).lower() for cl in _CLICHE_PATTERNS)
-            ]
-            too_similar = not steps or any(
-                _word_overlap_ratio(beat.narration, st) > ANTI_PARROT_THRESHOLD for st in steps
-            )
-            if too_similar or len(steps) < 3:
-                steps = _condense_to_keyword_bullets(beat.narration, takeaway)
-            bdata["steps"] = steps[:3]
-        elif btype in ("bullets", "list", "card"):
-            joined = f"{btitle} {' '.join(items)}".strip()
-            item_parrots = any(
-                _word_overlap_ratio(beat.narration, it) > ANTI_PARROT_THRESHOLD for it in items
-            )
-            if (
-                not items
-                or item_parrots
-                or _word_overlap_ratio(beat.narration, joined) > ANTI_PARROT_THRESHOLD
-            ):
-                items = _condense_to_keyword_bullets(beat.narration, takeaway)
-                bdata["items"] = items
-            else:
-                bdata["items"] = items
-
-        # Thu thập ý giá trị để nạp cho recap_card cuối video
-        if takeaway and not any(k in takeaway.lower() for k in _CTA_KEYWORDS):
-            collected_insights.append(takeaway[:84])
-        elif btype == "myth_vs_fact" and bdata.get("fact"):
-            collected_insights.append(str(bdata["fact"])[:84])
-        elif items and not any(k in items[0].lower() for k in _CTA_KEYWORDS):
-            collected_insights.append(items[0][:84])
-
-        if takeaway:
-            bdata["takeaway"] = takeaway
         out.append(
             beat.model_copy(
                 update={
-                    "board_title": btitle[:120],
-                    "board_items": items if items else list(beat.board_items),
-                    "takeaway": takeaway[:160],
-                    "board_data": bdata,
+                    "board_type": "pinned_photo",
+                    "board_title": short_title,
+                    "board_items": [],
+                    "takeaway": "",
+                    "board_data": {"caption": short_title, "pin_style": pin_style},
+                    "image_prompt": raw_prompt or None,
+                    "visual_mode": classify_beat_visual_mode(beat),
+                    "camera_shot": eff_shot,
                 }
             )
         )
-
     return out
 
 
@@ -547,6 +806,249 @@ def enforce_pose_diversity(beats: list[StickvBeat]) -> list[StickvBeat]:
     return out
 
 
+_ENTITY_STOPWORDS = frozenset(
+    {"the", "a", "an", "of", "in", "on", "at", "for", "with", "and", "to", "by", "from"}
+)
+_GENERIC_BAD_QUERY_TOKENS = frozenset(
+    {
+        "old",
+        "building",
+        "measurement",
+        "scale",
+        "ancient",
+        "history",
+        "soft",
+        "ground",
+        "ruler",
+        "blueprint",
+        "floorplan",
+        "coin",
+        "medal",
+        "stamp",
+        "shutter",
+        "warehouse",
+        "diagram",
+        "chart",
+        "icon",
+        "logo",
+    }
+)
+
+
+def _core_en_tokens(text: str) -> list[str]:
+    return [
+        w
+        for w in re.findall(r"[a-zA-Z0-9]+", (text or "").lower())
+        if len(w) >= 2 and w not in _ENTITY_STOPWORDS
+    ]
+
+
+_GENERIC_UMBRELLA_ENTITIES = frozenset(
+    {
+        "mysterious places",
+        "strange places",
+        "weird places",
+        "unknown places",
+        "places on earth",
+        "world mysteries",
+        "unexplained mysteries",
+        "natural wonders",
+        "science facts",
+        "historical facts",
+        "weird facts",
+        "earth mysteries",
+        "top places",
+    }
+)
+_GENERIC_BEAT_CONTEXT_WORDS = frozenset(
+    {
+        "construction",
+        "site",
+        "foundation",
+        "clay",
+        "soil",
+        "ground",
+        "building",
+        "tower",
+        "wall",
+        "scaffolding",
+        "cables",
+        "shield",
+        "sword",
+        "medieval",
+        "modern",
+        "architect",
+        "worker",
+        "map",
+        "ocean",
+        "mystery",
+    }
+)
+
+
+def _is_generic_umbrella_entity(entity: str) -> bool:
+    norm = re.sub(r"\s+", " ", (entity or "").strip().lower())
+    if not norm:
+        return True
+    if norm in _GENERIC_UMBRELLA_ENTITIES:
+        return True
+    toks = _core_en_tokens(norm)
+    return len(toks) <= 2 and any(
+        w in toks for w in ("places", "mysteries", "facts", "wonders", "things", "secrets")
+    )
+
+
+def _ensure_balanced_pinned_photos(
+    beats: list[StickvBeat], primary_entity_en: str = ""
+) -> list[StickvBeat]:
+    """Bảo đảm 100% beat ở chế độ Visual-First có `pinned_photo`, thực thể và truy vấn ảnh."""
+    if not beats:
+        return beats
+
+    out: list[StickvBeat] = []
+    for idx, b in enumerate(beats):
+        cap = shorten_visual_title(b.board_title, fallback_narration=b.narration)
+        ent = (b.beat_entity_en or "").strip()
+        if not ent and primary_entity_en and not _is_generic_umbrella_entity(primary_entity_en):
+            ent = primary_entity_en.strip()
+        pq = (
+            (b.prop_query or "").strip() or ent or _extract_subject_phrase(b.narration, max_words=4)
+        )
+        pin_style = str((b.board_data or {}).get("pin_style") or "").strip().lower()
+        if pin_style not in ("pin", "tape"):
+            pin_style = "pin" if idx % 2 == 0 else "tape"
+        raw_prompt = re.sub(r"\s+", " ", (b.image_prompt or "").strip())
+        if raw_prompt and "no text" not in raw_prompt.lower():
+            raw_prompt = f"{raw_prompt.rstrip('.')}, {_NO_TEXT_IMAGE_DIRECTIVE}"
+        out.append(
+            b.model_copy(
+                update={
+                    "board_type": "pinned_photo",
+                    "board_title": cap,
+                    "beat_entity_en": ent[:100],
+                    "prop_query": pq[:80] if pq else None,
+                    "image_prompt": raw_prompt or b.image_prompt,
+                    "visual_mode": classify_beat_visual_mode(
+                        b, primary_entity_en=primary_entity_en
+                    ),
+                    "board_data": {"caption": cap, "pin_style": pin_style},
+                }
+            )
+        )
+    return out
+
+
+def anchor_beat_image_queries(
+    beats: list[StickvBeat], primary_entity_en: str = ""
+) -> list[StickvBeat]:
+    """Neo thực thể theo từng beat (`beat_entity_en` ưu tiên trước `primary_entity_en`)."""
+    proj_entity = re.sub(r"\s+", " ", (primary_entity_en or "").strip())[:60]
+    proj_is_umbrella = _is_generic_umbrella_entity(proj_entity)
+    if not beats:
+        return beats
+
+    out: list[StickvBeat] = []
+    for beat in beats:
+        if beat.board_type != "pinned_photo":
+            out.append(beat)
+            continue
+
+        raw_q = re.sub(r"\s+", " ", (beat.prop_query or "").strip())
+        beat_ent = re.sub(r"\s+", " ", (beat.beat_entity_en or "").strip())[:80]
+        if _is_generic_umbrella_entity(beat_ent):
+            beat_ent = ""
+
+        q_tokens = _core_en_tokens(raw_q)
+        # Kiểm tra prop_query đã mang thực thể riêng (vd Racetrack Playa) hay đang chung chung
+        specific_q_tokens = [
+            t
+            for t in q_tokens
+            if t not in _GENERIC_BAD_QUERY_TOKENS and t not in _GENERIC_BEAT_CONTEXT_WORDS
+        ]
+        if beat_ent:
+            eff_entity = beat_ent
+        elif proj_entity and not proj_is_umbrella:
+            # Video 1 chủ thể (vd Pisa): nếu beat query chỉ là ngữ cảnh chung -> neo proj_entity
+            proj_toks = _core_en_tokens(proj_entity)
+            has_proj = all(tok in q_tokens for tok in proj_toks)
+            if has_proj or len(specific_q_tokens) < 2:
+                eff_entity = proj_entity
+            else:
+                eff_entity = " ".join(
+                    w
+                    for w in raw_q.split()
+                    if re.sub(r"[^a-zA-Z0-9]", "", w).lower() not in _GENERIC_BAD_QUERY_TOKENS
+                )[:60].strip()
+        else:
+            # Video đa địa điểm (primary_entity_en chung như "Mysterious Places"): KHÔNG ghép đè
+            eff_entity = " ".join(
+                w
+                for w in raw_q.split()
+                if re.sub(r"[^a-zA-Z0-9]", "", w).lower() not in _GENERIC_BAD_QUERY_TOKENS
+            )[:60].strip()
+
+        entity_tokens = _core_en_tokens(eff_entity)
+        if not entity_tokens:
+            out.append(beat)
+            continue
+
+        has_entity_in_q = all(tok in q_tokens for tok in entity_tokens)
+        if has_entity_in_q:
+            clean_words = [
+                w
+                for w in raw_q.split()
+                if re.sub(r"[^a-zA-Z0-9]", "", w).lower() not in _GENERIC_BAD_QUERY_TOKENS
+                or re.sub(r"[^a-zA-Z0-9]", "", w).lower() in entity_tokens
+            ]
+            new_q = " ".join(clean_words).strip() or eff_entity
+        else:
+            extra_words: list[str] = []
+            seen_low = set(entity_tokens)
+            for w in raw_q.split():
+                wl = re.sub(r"[^a-zA-Z0-9]", "", w).lower()
+                if not wl or wl in seen_low or wl in _ENTITY_STOPWORDS:
+                    continue
+                if wl in _GENERIC_BAD_QUERY_TOKENS:
+                    continue
+                extra_words.append(w)
+                seen_low.add(wl)
+                if len(extra_words) >= 3:
+                    break
+            new_q = f"{eff_entity} {' '.join(extra_words)}".strip() if extra_words else eff_entity
+
+        new_q = new_q[:80].strip()
+
+        raw_prompt = re.sub(r"\s+", " ", (beat.image_prompt or "").strip())
+        p_tokens = _core_en_tokens(raw_prompt)
+        if not raw_prompt:
+            ctx = (beat.board_data or {}).get("caption") or beat.board_title or new_q
+            new_prompt = (
+                f"2D editorial illustration of {eff_entity}, scene context: {ctx}, "
+                f"{_NO_TEXT_IMAGE_DIRECTIVE}"
+            )[:320]
+        elif not all(tok in p_tokens for tok in entity_tokens):
+            base_p = f"{eff_entity} — {raw_prompt}"
+            if "no text" not in base_p.lower():
+                base_p = f"{base_p.rstrip('.')}, {_NO_TEXT_IMAGE_DIRECTIVE}"
+            new_prompt = base_p[:320]
+        else:
+            if "no text" not in raw_prompt.lower():
+                raw_prompt = f"{raw_prompt.rstrip('.')}, {_NO_TEXT_IMAGE_DIRECTIVE}"
+            new_prompt = raw_prompt[:320]
+
+        updates: dict[str, Any] = {}
+        if new_q != (beat.prop_query or ""):
+            updates["prop_query"] = new_q
+        if new_prompt != (beat.image_prompt or ""):
+            updates["image_prompt"] = new_prompt
+        if eff_entity != (beat.beat_entity_en or ""):
+            updates["beat_entity_en"] = eff_entity[:100]
+        if updates:
+            beat = beat.model_copy(update=updates)
+        out.append(beat)
+    return out
+
+
 def sanitize_beats(
     raw_beats: Any,
     *,
@@ -554,6 +1056,7 @@ def sanitize_beats(
     chapter_title: str = "",
     start_idx: int = 1,
     allowed_poses: set[str] | None = None,
+    primary_entity_en: str = "",
 ) -> list[StickvBeat]:
     """Chuẩn hóa danh sách beat từ Gemini JSON thành StickvBeat hợp lệ."""
     if not isinstance(raw_beats, list):
@@ -573,6 +1076,8 @@ def sanitize_beats(
             pose = "explain"
         raw_emo = str(item.get("emotion") or "auto").strip().lower()
         emotion = raw_emo if (raw_emo == "auto" or raw_emo in VALID_EMOTIONS) else "auto"
+        raw_mood = str(item.get("face_mood") or "").strip().lower()
+        face_mood = raw_mood if raw_mood in VALID_FACE_MOODS else None
         motion = str(item.get("motion") or "bounce").strip().lower()
         if motion == "shake":
             motion = "float"
@@ -592,7 +1097,11 @@ def sanitize_beats(
             camera_shot = "wide_stage"
         anim_oneshot = str(item.get("anim_oneshot") or "").strip() or None
         anim_loop = str(item.get("anim_loop") or "talk_explain").strip() or "talk_explain"
-        prop_query = str(item.get("prop_query") or "").strip()[:80] or None
+        raw_pq = item.get("prop_query") or item.get("image_query") or ""
+        prop_query = str(raw_pq).strip()[:80] or None
+        beat_entity_en = str(item.get("beat_entity_en") or "").strip()[:100]
+        raw_ip = item.get("image_prompt") or item.get("illustration_prompt_en") or ""
+        image_prompt = str(raw_ip).strip()[:320] or None
         raw_vdata = item.get("visual_data")
         vdata = dict(raw_vdata) if isinstance(raw_vdata, dict) else {}
 
@@ -612,33 +1121,45 @@ def sanitize_beats(
             else []
         )
         facing = "left" if str(item.get("facing") or "right").strip().lower() == "left" else "right"
+        raw_vm = str(item.get("visual_mode") or "real_photo").strip().lower()
+        visual_mode: StickvVisualMode = (
+            "editorial_illustration"
+            if raw_vm in {"editorial_illustration", "illustration", "editorial", "2d", "ai"}
+            else "real_photo"
+        )
         idx = start_idx + len(out)
         c_title = str(item.get("chapter_title") or (chapter_title if len(out) == 0 else "")).strip()
-        out.append(
-            StickvBeat(
-                id=f"b{idx:03d}",
-                chapter=chapter,
-                chapter_title=c_title[:120],
-                narration=narration[:750],
-                pose=pose,
-                emotion=emotion,  # type: ignore[arg-type]
-                anim_oneshot=anim_oneshot,
-                anim_loop=anim_loop,
-                interaction=interaction,  # type: ignore[arg-type]
-                camera_shot=camera_shot,  # type: ignore[arg-type]
-                prop_query=prop_query,
-                facing=facing,
-                motion=motion,  # type: ignore[arg-type]
-                sfx_tag=sfx,  # type: ignore[arg-type]
-                board_type=btype,  # type: ignore[arg-type]
-                board_title=str(item.get("board_title") or "").strip()[:80],
-                board_items=bitems,
-                takeaway=takeaway,
-                board_data=_sanitize_board_data(btype, raw_bdata),
-                visual_data=vdata,
-            )
+        beat_obj = StickvBeat(
+            id=f"b{idx:03d}",
+            chapter=chapter,
+            chapter_title=c_title[:120],
+            narration=narration[:750],
+            pose=pose,
+            emotion=emotion,  # type: ignore[arg-type]
+            face_mood=face_mood,  # type: ignore[arg-type]
+            anim_oneshot=anim_oneshot,
+            anim_loop=anim_loop,
+            interaction=interaction,  # type: ignore[arg-type]
+            camera_shot=camera_shot,  # type: ignore[arg-type]
+            prop_query=prop_query,
+            beat_entity_en=beat_entity_en,
+            image_prompt=image_prompt,
+            visual_mode=visual_mode,
+            facing=facing,
+            motion=motion,  # type: ignore[arg-type]
+            sfx_tag=sfx,  # type: ignore[arg-type]
+            board_type=btype,  # type: ignore[arg-type]
+            board_title=str(item.get("board_title") or "").strip()[:80],
+            board_items=bitems,
+            takeaway=takeaway,
+            board_data=_sanitize_board_data(btype, raw_bdata),
+            visual_data=vdata,
         )
-    return out
+        eff_vm = classify_beat_visual_mode(beat_obj, primary_entity_en=primary_entity_en)
+        if eff_vm != beat_obj.visual_mode:
+            beat_obj = beat_obj.model_copy(update={"visual_mode": eff_vm})
+        out.append(beat_obj)
+    return anchor_beat_image_queries(out, primary_entity_en=primary_entity_en)
 
 
 def parse_stickv_json_payload(
@@ -652,17 +1173,25 @@ def parse_stickv_json_payload(
     if not clean:
         raise ValueError("Vui lòng dán nội dung JSON kịch bản")
     parsed = json.loads(clean)
+    primary_entity_en = ""
     if isinstance(parsed, list):
         title = "Kịch bản StickV (JSON)"
         beats = sanitize_beats(parsed, allowed_poses=allowed_poses)
     elif isinstance(parsed, dict):
         title = str(parsed.get("title") or "Kịch bản StickV (JSON)").strip()[:160]
-        beats = sanitize_beats(parsed.get("beats"), allowed_poses=allowed_poses)
+        primary_entity_en = str(parsed.get("primary_entity_en") or "").strip()[:60]
+        beats = sanitize_beats(
+            parsed.get("beats"),
+            allowed_poses=allowed_poses,
+            primary_entity_en=primary_entity_en,
+        )
     else:
         raise ValueError("JSON phải là object {title, beats} hoặc mảng beats")
     if not beats:
         raise ValueError("Không tìm thấy beat hợp lệ trong JSON")
     beats = enforce_pose_diversity(_enforce_meaningful_boards(beats))
+    beats = _ensure_balanced_pinned_photos(beats, primary_entity_en=primary_entity_en)
+    beats = anchor_beat_image_queries(beats, primary_entity_en=primary_entity_en)
     return title, beats
 
 
@@ -695,7 +1224,6 @@ def split_raw_narration_to_beats(raw_text: str, *, title: str = "") -> tuple[str
     total = len(chunks)
     for idx, line in enumerate(chunks, start=1):
         low = line.lower()
-        num_match = re.search(r"\b(\d+(?:[.,]\d+)?%|\d+\s*(?:triệu|tỷ|nghìn|năm|ngày|lần))\b", low)
         if idx == 1:
             pose, motion, sfx = "shock", "slide_left", "vine_boom"
         elif idx == total:
@@ -709,17 +1237,7 @@ def split_raw_narration_to_beats(raw_text: str, *, title: str = "") -> tuple[str
         else:
             pose, motion, sfx = "explain", "bounce", "whoosh"
 
-        if num_match:
-            btype = "big_number"
-            bdata: dict[str, Any] = {
-                "value": num_match.group(1).upper(),
-                "label": line[:60],
-                "takeaway": "Con số đáng chú ý",
-            }
-        else:
-            btype = "bullets"
-            bdata = {"items": [line[:88]]}
-
+        short_t = shorten_visual_title("", fallback_narration=line)
         beats.append(
             StickvBeat(
                 id=f"b{idx:03d}",
@@ -729,9 +1247,12 @@ def split_raw_narration_to_beats(raw_text: str, *, title: str = "") -> tuple[str
                 facing="right" if idx % 2 == 1 else "left",
                 motion=motion,  # type: ignore[arg-type]
                 sfx_tag=sfx,  # type: ignore[arg-type]
-                board_type=btype,  # type: ignore[arg-type]
-                board_title=f"Điểm #{idx}",
-                board_data=bdata,
+                board_type="pinned_photo",
+                board_title=short_t,
+                board_data={
+                    "caption": short_t,
+                    "pin_style": "pin" if idx % 2 == 1 else "tape",
+                },
             )
         )
 
@@ -761,28 +1282,40 @@ def generate_stickv_script(
         beat_count = _target_beat_count(target_minutes)
         user_prompt = (
             f"Chủ đề: {clean_idea} | Nhóm: {topic} | Khung: {aspect} | {beat_count} beat.\n"
-            'JSON: {"title":"...","domain":"history_geo","music_mood":"history_epic",'
+            'JSON: {"title":"...","primary_entity_en":"English primary entity",'
+            '"domain":"history_geo","music_mood":"history_epic",'
             '"beats":[{"narration":"...","pose":"point_up","camera_shot":"wide_stage",'
-            '"facing":"right","motion":"bounce","sfx_tag":"whoosh","board_type":"bullets",'
-            '"board_title":"...","board_data":{"items":["..."],"takeaway":"..."}}]}'
+            '"facing":"right","motion":"bounce","sfx_tag":"whoosh","board_type":"pinned_photo",'
+            '"board_title":"Tiêu đề ngắn 3-6 từ","beat_entity_en":"English entity",'
+            '"visual_mode":"real_photo","prop_query":"English search query",'
+            '"image_prompt":"2D editorial scene, no text",'
+            '"board_data":{"caption":"Tiêu đề ngắn 3-6 từ","pin_style":"pin"}}]}'
         )
         parsed, timings = generate_structured_json(
             sys_prompt, user_prompt, model=chosen_model, timeout=60.0
         )
         title = str(parsed.get("title") or clean_idea[:80]).strip()
+        primary_entity_en = str(parsed.get("primary_entity_en") or "").strip()[:60]
         beats = enforce_pose_diversity(
             _enforce_meaningful_boards(
                 sanitize_beats(
-                    parsed.get("beats"), chapter=1, start_idx=1, allowed_poses=allowed_set
+                    parsed.get("beats"),
+                    chapter=1,
+                    start_idx=1,
+                    allowed_poses=allowed_set,
+                    primary_entity_en=primary_entity_en,
                 )
             )
         )
+        beats = _ensure_balanced_pinned_photos(beats, primary_entity_en=primary_entity_en)
+        beats = anchor_beat_image_queries(beats, primary_entity_en=primary_entity_en)
         return (
             title,
             beats,
             {
                 "chapters": 1,
                 "chapter_list": [],
+                "primary_entity_en": primary_entity_en,
                 "domain": normalize_domain(parsed.get("domain")),
                 "music_mood": str(parsed.get("music_mood") or "curious_science").strip(),
                 **timings,
@@ -794,13 +1327,15 @@ def generate_stickv_script(
     outline_prompt = (
         f"Video khám phá {target_minutes:.0f}p ({aspect}, {topic}): {clean_idea}. "
         f"Lập dàn ý {num_chapters} chương hấp dẫn.\n"
-        'JSON: {"title":"...","domain":"history_geo","music_mood":"history_epic",'
+        'JSON: {"title":"...","primary_entity_en":"English primary entity",'
+        '"domain":"history_geo","music_mood":"history_epic",'
         '"chapters":[{"chapter":1,"heading":"...","summary":"..."}]}'
     )
     outline, t0 = generate_structured_json(
         sys_prompt, outline_prompt, model=chosen_model, timeout=60.0
     )
     title = str(outline.get("title") or clean_idea[:80]).strip()
+    primary_entity_en = str(outline.get("primary_entity_en") or "").strip()[:60]
     raw_chapters = outline.get("chapters") or []
     if not isinstance(raw_chapters, list) or not raw_chapters:
         raw_chapters = [
@@ -815,12 +1350,16 @@ def generate_stickv_script(
         heading = str((ch or {}).get("heading") or f"Chương {ch_idx}")
         summary = str((ch or {}).get("summary") or clean_idea)
         chapter_list.append({"chapter": ch_idx, "heading": heading, "summary": summary})
+        entity_hint = f" | Thực thể chính: {primary_entity_en}" if primary_entity_en else ""
         ch_prompt = (
-            f"Video: {title} | Chương {ch_idx}/{len(raw_chapters[:num_chapters])}: "
+            f"Video: {title}{entity_hint} | Chương {ch_idx}/{len(raw_chapters[:num_chapters])}: "
             f"{heading} ({summary}). Viết {beats_per_ch} beat chi tiết, chuyển góc máy linh hoạt.\n"
             'JSON: {"beats":[{"narration":"...","pose":"point_up","camera_shot":"focus_board",'
-            '"facing":"right","motion":"bounce","sfx_tag":"whoosh","board_type":"bullets",'
-            '"board_title":"...","board_data":{}}]}'
+            '"facing":"right","motion":"bounce","sfx_tag":"whoosh","board_type":"pinned_photo",'
+            '"board_title":"Tiêu đề ngắn 3-6 từ","beat_entity_en":"English entity",'
+            '"visual_mode":"real_photo","prop_query":"English search query",'
+            '"image_prompt":"2D editorial scene, no text",'
+            '"board_data":{"caption":"Tiêu đề ngắn 3-6 từ","pin_style":"tape"}}]}'
         )
         ch_parsed, ch_t = generate_structured_json(
             sys_prompt, ch_prompt, model=chosen_model, timeout=60.0
@@ -832,16 +1371,20 @@ def generate_stickv_script(
             chapter_title=heading,
             start_idx=len(all_beats) + 1,
             allowed_poses=allowed_set,
+            primary_entity_en=primary_entity_en,
         )
         all_beats.extend(ch_beats)
 
     all_beats = enforce_pose_diversity(_enforce_meaningful_boards(all_beats))
+    all_beats = _ensure_balanced_pinned_photos(all_beats, primary_entity_en=primary_entity_en)
+    all_beats = anchor_beat_image_queries(all_beats, primary_entity_en=primary_entity_en)
     return (
         title,
         all_beats,
         {
             "chapters": len(raw_chapters[:num_chapters]),
             "chapter_list": chapter_list,
+            "primary_entity_en": primary_entity_en,
             "domain": normalize_domain(outline.get("domain")),
             "music_mood": str(outline.get("music_mood") or "curious_science").strip(),
             "llm_s": round(total_llm_s, 3),

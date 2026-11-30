@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
 import wave
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,14 +18,20 @@ import numpy as np
 
 from hbt.app_settings import resolve_online_api_key
 from hbt.core.audio import build_topic_bgm_playlist
-from hbt.pipeline.align import align_silence
 from hbt.pipeline.ffutil import run_ffmpeg
+from hbt.pipeline.render import whisper_alignment
+from hbt.pipeline.text import parse_voice
+from hbt.pipeline.whisper import WhisperConfig, WhisperFailed
 from hbt.postv.voice import SynthItem, VoiceProvider
+from hbt.shared.audio_utils import extract_wav_rms_frames, write_fallback_speech_wav_atomic
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_RESOURCE_CLAMP,
     build_acrossfade_filter_graph,
     measure_audio_duration,
+    resolve_filter_complex_script_flag,
 )
+from hbt.shared.fs_utils import atomic_write_bytes as _atomic_write_bytes
+from hbt.shared.fs_utils import atomic_write_text as _atomic_write_text
 from hbt.shared.online_sources.freesound_audio import (
     import_freesound_audio,
     search_freesound_audio,
@@ -33,16 +41,34 @@ from hbt.stickv.models import StickvBeat
 
 logger = logging.getLogger(__name__)
 
-# Chuẩn nhịp thở & chống AAC priming nuốt chữ đầu video (GĐ9)
+# Chuẩn nhịp thở & chống AAC priming nuốt chữ đầu video (GĐ9-v10)
+MASTER_SAMPLE_RATE = 48000
+KARAOKE_LEAD_OFFSET_S = -0.025
 GLOBAL_LEAD_SILENCE_S = 0.18
 LEAD_IN_SILENCE_S = 0.04
 SENTENCE_GAP_S = 0.20
 PAUSE_END_SENTENCE_S = 0.24
 PAUSE_MID_CLAUSE_S = 0.20
 
+
+@dataclass(frozen=True)
+class BeatTimelineEntry:
+    """Mốc thời gian tuyệt đối theo mẫu PCM của từng beat trên `stickv_voice_full.wav`."""
+
+    beat_idx: int
+    beat_start_s: float
+    beat_end_s: float
+    speech_start_s: float
+    speech_end_s: float
+
+    @property
+    def duration_s(self) -> float:
+        return max(0.0, self.beat_end_s - self.beat_start_s)
+
+
 DEFAULT_PRE_ROLL_MS = 35
 DEFAULT_POST_ROLL_MS = 75
-DEFAULT_GHOST_MAX_MS = 80
+DEFAULT_GHOST_MAX_MS = 140
 DEFAULT_GHOST_GAP_MS = 220
 DEFAULT_FADE_IN_MS = 18
 DEFAULT_FADE_OUT_MS = 25
@@ -63,28 +89,6 @@ _MD_SYNTAX_RE = re.compile(r"\*\*|__|~~|`|#")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?…])")
 _DUP_PUNCT_RE = re.compile(r"([.!?])\1+")
-
-
-def _atomic_write_bytes(dest: Path, data: bytes) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f"{dest.name}.tmp")
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, dest)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-
-
-def _atomic_write_text(dest: Path, text: str) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f"{dest.name}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, dest)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
 
 
 def _atomic_write_pcm_wav(dest: Path, pcm: np.ndarray, *, sr: int, ch: int = 1) -> None:
@@ -376,15 +380,7 @@ def clean_tts_wav(
 
 def _write_fallback_wav(dest: Path, text: str) -> None:
     """Tạo file WAV ước lượng theo độ dài chữ khi chạy unit test không có VieNeuProvider."""
-    dur_s = max(1.0, min(12.0, len(text.split()) * 0.36))
-    sr = 24000
-    n_frames = int(dur_s * sr)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(dest), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(b"\x00\x00" * n_frames)
+    write_fallback_speech_wav_atomic(dest, text, sample_rate=24000, audible=False)
 
 
 def _assemble_padded_beat_wav(
@@ -533,35 +529,7 @@ def resolve_sfx_file(
 
 def extract_wav_rms_envelope(wav_path: Path, fps: int, duration_sec: float) -> list[float]:
     """Trích biên độ RMS theo từng khung hình (0.0..1.0) để đồng bộ nhép miệng (Lip-sync)."""
-    n_frames = max(1, int(round(duration_sec * fps)))
-    if not wav_path.is_file():
-        return [0.0] * n_frames
-    try:
-        with wave.open(str(wav_path), "rb") as wf:
-            sr = wf.getframerate()
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            raw = wf.readframes(wf.getnframes())
-        if not raw or sw != 2:
-            return [0.0] * n_frames
-        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
-        if ch > 1:
-            samples = samples.reshape(-1, ch).mean(axis=1)
-        samples /= 32768.0
-        win = max(1, int(sr / fps))
-        out: list[float] = []
-        peak_ref = max(0.05, float(np.percentile(np.abs(samples), 95))) if len(samples) else 0.1
-        for f_idx in range(n_frames):
-            s0 = f_idx * win
-            s1 = s0 + win
-            if s0 >= len(samples):
-                out.append(0.0)
-            else:
-                rms = float(np.sqrt(np.mean(samples[s0:s1] ** 2)))
-                out.append(min(1.0, round(rms / peak_ref, 3)))
-        return out
-    except Exception:
-        return [0.0] * n_frames
+    return extract_wav_rms_frames(wav_path, fps, duration_sec, norm_mode="sample_p95")
 
 
 def compute_word_timings(
@@ -586,6 +554,56 @@ def compute_word_timings(
     return timings
 
 
+def _active_speech_bounds(
+    wav_path: Path,
+    start_s: float,
+    end_s: float,
+    *,
+    rms_thresh: float = 0.012,
+) -> tuple[float, float]:
+    """Thu hẹp `[start_s, end_s]` về đúng vùng có năng lượng giọng nói thật trong WAV."""
+    lo = max(0.0, float(start_s))
+    hi = max(lo, float(end_s))
+    if hi - lo <= 0.12 or not wav_path.is_file():
+        return lo, hi
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            n_total = wf.getnframes()
+            if sw != 2 or sr <= 0 or n_total <= 0:
+                return lo, hi
+            s0 = min(n_total, max(0, int(round(lo * sr))))
+            s1 = min(n_total, max(s0, int(round(hi * sr))))
+            if s1 - s0 < int(sr * 0.05):
+                return lo, hi
+            wf.setpos(s0)
+            raw = wf.readframes(s1 - s0)
+        pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if ch > 1:
+            pcm = pcm.reshape(-1, ch).mean(axis=1)
+        win = max(1, int(round(sr * 0.01)))  # 10ms
+        n_win = len(pcm) // win
+        if n_win < 2:
+            return lo, hi
+        frames = pcm[: n_win * win].reshape(n_win, win)
+        rms = np.sqrt(np.mean(frames * frames, axis=1))
+        peak = float(np.max(rms)) if len(rms) else 0.0
+        if peak < 1e-4:
+            return lo, hi
+        active_idx = np.flatnonzero(rms >= max(rms_thresh, peak * 0.08))
+        if len(active_idx) == 0:
+            return lo, hi
+        act_lo = lo + (int(active_idx[0]) * win) / sr
+        act_hi = lo + ((int(active_idx[-1]) + 1) * win) / sr
+        if act_hi - act_lo < 0.12:
+            return lo, hi
+        return round(max(lo, act_lo), 4), round(min(hi, act_hi), 4)
+    except Exception:
+        return lo, hi
+
+
 def align_beat_karaoke(
     narration: str,
     wav_path: Path,
@@ -595,13 +613,14 @@ def align_beat_karaoke(
     pause_after_s: float = PAUSE_END_SENTENCE_S,
     spoken_segments: list[tuple[float, float, str]] | None = None,
 ) -> list[tuple[str, float, float]]:
-    """Khóa mốc Karaoke chặt vào từng câu trong `spoken_segments` (không lấn khoảng lặng)."""
+    """Khóa mốc Karaoke chặt vào tiếng nói thật trong `spoken_segments` (không lấn khoảng lặng)."""
     segs = spoken_segments if spoken_segments is not None else load_beat_spoken_segments(wav_path)
     if segs:
         timings: list[tuple[str, float, float]] = []
         for seg_start, seg_end, seg_text in segs:
-            seg_dur = max(0.15, float(seg_end) - float(seg_start))
-            timings.extend(compute_word_timings(seg_text, seg_dur, start_offset_s=float(seg_start)))
+            act_st, act_en = _active_speech_bounds(wav_path, float(seg_start), float(seg_end))
+            seg_dur = max(0.15, act_en - act_st)
+            timings.extend(compute_word_timings(seg_text, seg_dur, start_offset_s=act_st))
         if timings:
             return timings
 
@@ -609,18 +628,32 @@ def align_beat_karaoke(
     if not words:
         return []
     max_speech_end = max(lead_in_s + 0.3, float(total_dur) - max(0.0, pause_after_s))
-    if wav_path.is_file():
-        try:
-            spans = align_silence(words, wav_path, total_dur)
-            if spans and len(spans) == len(words) and all(s is not None for s in spans):
-                return [
-                    (w, round(float(s[0]), 3), round(min(max_speech_end, float(s[1])), 3))
-                    for w, s in zip(words, spans, strict=True)
-                ]
-        except Exception:
-            pass
-    speech_span = max(0.3, max_speech_end - lead_in_s)
-    return compute_word_timings(narration, speech_span, start_offset_s=lead_in_s)
+    act_st, act_en = _active_speech_bounds(wav_path, lead_in_s, max_speech_end)
+    speech_span = max(0.3, act_en - act_st)
+    return compute_word_timings(narration, speech_span, start_offset_s=act_st)
+
+
+def _beat_tts_cache_sig(
+    *,
+    narration: str,
+    voice_id: str,
+    scale: float,
+    lead_s: float,
+    gap_s: float,
+    tail_s: float,
+) -> str:
+    raw = json.dumps(
+        [
+            narration or "",
+            voice_id,
+            round(scale, 4),
+            round(lead_s, 4),
+            round(gap_s, 4),
+            round(tail_s, 4),
+        ],
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
 
 
 def synth_stickv_beats_audio(
@@ -644,6 +677,8 @@ def synth_stickv_beats_audio(
 
     beat_sub_wavs: list[tuple[list[Path], list[str]]] = []
     synth_items: list[SynthItem] = []
+    cached_beats: dict[int, Path] = {}
+    beat_sigs: dict[int, str] = {}
 
     if voice_provider is not None:
         status = voice_provider.status()
@@ -660,7 +695,31 @@ def synth_stickv_beats_audio(
         chosen_voice = resolve_voice_id(
             voice_id, default_voice, available_voices=available_ids or None
         )
-        for beat in beats:
+        for beat_idx, beat in enumerate(beats):
+            cur_lead_s = first_lead_s if beat_idx == 0 else lead_s
+            tail_s = compute_pause_after(beat.narration, pause_scale=scale)
+            sig = _beat_tts_cache_sig(
+                narration=beat.narration,
+                voice_id=chosen_voice,
+                scale=scale,
+                lead_s=cur_lead_s,
+                gap_s=gap_s,
+                tail_s=tail_s,
+            )
+            beat_sigs[beat_idx] = sig
+            wav_p = audio_dir / f"{beat.id}.wav"
+            seg_p = _segments_sidecar_path(wav_p)
+            sig_p = audio_dir / f"{beat.id}.tts.sha256"
+            if (
+                wav_p.is_file()
+                and wav_p.stat().st_size > 44
+                and seg_p.is_file()
+                and sig_p.is_file()
+                and sig_p.read_text(encoding="utf-8").strip() == sig
+            ):
+                cached_beats[beat_idx] = wav_p
+                beat_sub_wavs.append(([], []))
+                continue
             sents = split_beat_sentences(beat.narration)
             sub_paths: list[Path] = []
             for s_idx, sent in enumerate(sents, start=1):
@@ -687,6 +746,19 @@ def synth_stickv_beats_audio(
     for beat_idx, (beat, (sub_paths, sents)) in enumerate(zip(beats, beat_sub_wavs, strict=True)):
         if cancel is not None and hasattr(cancel, "check"):
             cancel.check()
+        cached_wav = cached_beats.get(beat_idx)
+        if cached_wav is not None:
+            probed_dur = measure_audio_duration(cached_wav)
+            anchored_dur = round(max(1.2, probed_dur), 3)
+            beat.duration_sec = anchored_dur
+            results.append((cached_wav, anchored_dur))
+            if on_progress is not None:
+                pct = 8.0 + ((beat_idx + 1) / total_beats_count) * 18.0
+                on_progress(
+                    round(pct, 1),
+                    f"Dùng lại giọng đọc cached beat {beat_idx + 1}/{total_beats_count}...",
+                )
+            continue
         if voice_provider is not None and sub_paths:
             for sp in sub_paths:
                 if not sp.is_file() or sp.stat().st_size <= 44:
@@ -713,6 +785,8 @@ def synth_stickv_beats_audio(
                 indent=2,
             ),
         )
+        if beat_idx in beat_sigs:
+            _atomic_write_text(audio_dir / f"{beat.id}.tts.sha256", beat_sigs[beat_idx])
         probed_dur = measure_audio_duration(wav_p)
         anchored_dur = round(max(1.2, probed_dur if probed_dur > 0 else assembled_dur), 3)
         beat.duration_sec = anchored_dur
@@ -769,6 +843,422 @@ def auto_resolve_mood_bgm(
         return []
 
 
+def _vn_word_weight(word: str) -> float:
+    """Trọng số phát âm âm tiết tiếng Việt (từ dài/số/ngắt câu chiếm thời lượng lâu hơn)."""
+    clean = re.sub(r"[^\w\d]", "", (word or "").strip())
+    if not clean:
+        return 0.6
+    if any(ch.isdigit() for ch in clean):
+        return max(1.6, 0.7 * len(clean))
+    base = 1.0 + 0.14 * max(0, len(clean) - 2)
+    if (word or "").rstrip().endswith((".", "?", "!", "…")):
+        base += 0.35
+    elif (word or "").rstrip().endswith((",", ";", ":")):
+        base += 0.18
+    return base
+
+
+def _resample_mono_pcm(samples: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Chuyển tần số lấy mẫu PCM mono bằng nội suy tuyến tính chuẩn xác số mẫu."""
+    if src_sr <= 0 or dst_sr <= 0 or len(samples) == 0 or src_sr == dst_sr:
+        return samples.astype(np.float32, copy=False)
+    n_out = max(1, int(round(len(samples) * (dst_sr / float(src_sr)))))
+    x_old = np.linspace(0.0, 1.0, num=len(samples), endpoint=False, dtype=np.float64)
+    x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False, dtype=np.float64)
+    return np.interp(x_new, x_old, samples.astype(np.float32)).astype(np.float32)
+
+
+def _read_wav_mono_float(wav_path: Path) -> tuple[int, np.ndarray]:
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        raw = wf.readframes(wf.getnframes())
+    if sw != 2 or sr <= 0 or not raw:
+        return 0, np.zeros(0, dtype=np.float32)
+    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if ch > 1:
+        pcm = pcm.reshape(-1, ch).mean(axis=1)
+    return sr, pcm
+
+
+def build_master_voice_wav(
+    beat_wavs: list[tuple[Path, float]],
+    out_wav: Path,
+    *,
+    target_sr: int = MASTER_SAMPLE_RATE,
+) -> tuple[Path, list[BeatTimelineEntry], float]:
+    """Ghép chuẩn từng mẫu PCM (48kHz) thành `stickv_voice_full.wav` bất biến & bảng mốc beat."""
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    sr = max(8000, int(target_sr))
+    chunks: list[np.ndarray] = []
+    timeline: list[BeatTimelineEntry] = []
+    acc_samples = 0
+
+    for idx, (wav_p, fallback_dur) in enumerate(beat_wavs):
+        pcm = np.zeros(0, dtype=np.float32)
+        src_sr = 0
+        if wav_p.is_file() and wav_p.stat().st_size > 44:
+            try:
+                src_sr, pcm = _read_wav_mono_float(wav_p)
+            except (wave.Error, EOFError, OSError):
+                pcm = np.zeros(0, dtype=np.float32)
+
+        if len(pcm) > 0 and src_sr > 0:
+            beat_pcm = _resample_mono_pcm(pcm, src_sr, sr)
+        else:
+            n_fb = max(1, int(round(max(0.5, float(fallback_dur or 1.0)) * sr)))
+            beat_pcm = np.zeros(n_fb, dtype=np.float32)
+
+        beat_start_s = acc_samples / float(sr)
+        n_beat = len(beat_pcm)
+        beat_end_s = (acc_samples + n_beat) / float(sr)
+        beat_dur = beat_end_s - beat_start_s
+
+        spoken_segs = load_beat_spoken_segments(wav_p)
+        if spoken_segs:
+            sp_lo = max(0.0, min(beat_dur, float(spoken_segs[0][0])))
+            sp_hi = max(sp_lo, min(beat_dur, float(spoken_segs[-1][1])))
+        else:
+            sp_lo, sp_hi = _active_speech_bounds(wav_p, 0.0, beat_dur)
+            sp_lo = max(0.0, min(beat_dur, sp_lo))
+            sp_hi = max(sp_lo, min(beat_dur, sp_hi))
+
+        timeline.append(
+            BeatTimelineEntry(
+                beat_idx=idx,
+                beat_start_s=round(beat_start_s, 6),
+                beat_end_s=round(beat_end_s, 6),
+                speech_start_s=round(beat_start_s + sp_lo, 6),
+                speech_end_s=round(beat_start_s + sp_hi, 6),
+            )
+        )
+        chunks.append(beat_pcm)
+        acc_samples += n_beat
+
+    if chunks:
+        full_f = np.concatenate(chunks, axis=0)
+    else:
+        full_f = np.zeros(sr, dtype=np.float32)
+        acc_samples = sr
+
+    full_pcm = np.clip(np.round(full_f * 32767.0), -32768, 32767).astype(np.int16)
+    _atomic_write_pcm_wav(out_wav, full_pcm, sr=sr, ch=1)
+    total_dur = round(acc_samples / float(sr), 6)
+    return out_wav, timeline, total_dur
+
+
+def _clamp_monotonic_beat_timings(
+    raw_items: list[tuple[str, float, float]],
+    *,
+    beat_start_s: float,
+    beat_end_s: float,
+    lead_offset_s: float = KARAOKE_LEAD_OFFSET_S,
+) -> list[tuple[str, float, float]]:
+    """Áp bù trễ `lead_offset_s`, quy về thời gian cục bộ `[0, beat_dur]` đơn điệu không chồng."""
+    beat_dur = max(0.05, float(beat_end_s) - float(beat_start_s))
+    out: list[tuple[str, float, float]] = []
+    prev_end = 0.0
+    for word, g_st, g_en in raw_items:
+        loc_st = max(0.0, min(beat_dur - 0.01, (float(g_st) + lead_offset_s) - beat_start_s))
+        if loc_st < prev_end:
+            loc_st = min(beat_dur - 0.01, prev_end)
+        loc_en = max(loc_st + 0.01, min(beat_dur, (float(g_en) + lead_offset_s) - beat_start_s))
+        out.append((word, round(loc_st, 4), round(loc_en, 4)))
+        prev_end = loc_en
+    return out
+
+
+def _rms_20ms_speech_bounds(
+    wav_path: Path,
+    start_s: float,
+    end_s: float,
+    *,
+    rms_thresh: float = 0.012,
+) -> tuple[float, float]:
+    """Thu hẹp `[start_s, end_s]` trên file WAV tổng bằng cửa sổ năng lượng RMS 20ms."""
+    lo = max(0.0, float(start_s))
+    hi = max(lo, float(end_s))
+    if hi - lo <= 0.12 or not wav_path.is_file():
+        return lo, hi
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            n_total = wf.getnframes()
+            if sw != 2 or sr <= 0 or n_total <= 0:
+                return lo, hi
+            s0 = min(n_total, max(0, int(round(lo * sr))))
+            s1 = min(n_total, max(s0, int(round(hi * sr))))
+            if s1 - s0 < int(sr * 0.04):
+                return lo, hi
+            wf.setpos(s0)
+            raw = wf.readframes(s1 - s0)
+        pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if ch > 1:
+            pcm = pcm.reshape(-1, ch).mean(axis=1)
+        win = max(1, int(round(sr * 0.02)))  # 20ms
+        n_win = len(pcm) // win
+        if n_win < 2:
+            return lo, hi
+        frames = pcm[: n_win * win].reshape(n_win, win)
+        rms = np.sqrt(np.mean(frames * frames, axis=1))
+        peak = float(np.max(rms)) if len(rms) else 0.0
+        if peak < 1e-4:
+            return lo, hi
+        active_idx = np.flatnonzero(rms >= max(rms_thresh, peak * 0.08))
+        if len(active_idx) == 0:
+            return lo, hi
+        act_lo = lo + (int(active_idx[0]) * win) / sr
+        act_hi = lo + ((int(active_idx[-1]) + 1) * win) / sr
+        if act_hi - act_lo < 0.10:
+            return lo, hi
+        return round(max(lo, act_lo), 4), round(min(hi, act_hi), 4)
+    except Exception:
+        return lo, hi
+
+
+def _fallback_rms_beat_karaoke(
+    beat: StickvBeat,
+    entry: BeatTimelineEntry,
+    voice_full_wav: Path,
+    *,
+    beat_wav_path: Path | None = None,
+    lead_offset_s: float = KARAOKE_LEAD_OFFSET_S,
+) -> list[tuple[str, float, float]]:
+    """Fallback căn chữ RMS 20ms + trọng số âm tiết tiếng Việt trong vùng tiếng nói."""
+    segs = load_beat_spoken_segments(beat_wav_path) if beat_wav_path is not None else []
+    raw_global: list[tuple[str, float, float]] = []
+    if segs:
+        for seg_st, seg_en, seg_txt in segs:
+            words = [w for w in seg_txt.split() if w]
+            if not words:
+                continue
+            g_lo = entry.beat_start_s + float(seg_st)
+            g_hi = min(entry.beat_end_s, entry.beat_start_s + float(seg_en))
+            act_lo, act_hi = _rms_20ms_speech_bounds(voice_full_wav, g_lo, g_hi)
+            span = max(0.12, act_hi - act_lo)
+            weights = [_vn_word_weight(w) for w in words]
+            total_w = sum(weights) or 1.0
+            cur = act_lo
+            for w, wt in zip(words, weights, strict=True):
+                d = span * (wt / total_w)
+                raw_global.append((w, cur, min(act_hi, cur + d)))
+                cur += d
+    if not raw_global:
+        words = [w for w in (beat.narration or "").split() if w]
+        if not words:
+            return []
+        act_lo, act_hi = _rms_20ms_speech_bounds(
+            voice_full_wav, entry.speech_start_s, entry.speech_end_s
+        )
+        if act_hi - act_lo < 0.10:
+            act_lo, act_hi = entry.beat_start_s, entry.beat_end_s
+        span = max(0.12, act_hi - act_lo)
+        weights = [_vn_word_weight(w) for w in words]
+        total_w = sum(weights) or 1.0
+        cur = act_lo
+        for w, wt in zip(words, weights, strict=True):
+            d = span * (wt / total_w)
+            raw_global.append((w, cur, min(act_hi, cur + d)))
+            cur += d
+
+    return _clamp_monotonic_beat_timings(
+        raw_global,
+        beat_start_s=entry.beat_start_s,
+        beat_end_s=entry.beat_end_s,
+        lead_offset_s=lead_offset_s,
+    )
+
+
+def _extract_token_display(tok: Any) -> str:
+    """Bóc đúng chuỗi hiển thị tiếng Việt (`disp`) từ token `parse_voice` (cấm in dict thô)."""
+    if isinstance(tok, dict):
+        raw = tok.get("disp") or tok.get("text") or tok.get("word") or ""
+        return str(raw).strip()
+    if hasattr(tok, "disp"):
+        return str(tok.disp or "").strip()
+    if hasattr(tok, "text"):
+        return str(tok.text or "").strip()
+    return str(tok or "").strip()
+
+
+def _is_corrupted_karaoke_word(word: str) -> bool:
+    w = str(word or "")
+    return "{" in w or "}" in w or "'disp'" in w or '"disp"' in w or "'syl'" in w or len(w) > 30
+
+
+def _compute_timing_cache_key(
+    voice_full_wav: Path,
+    beats: list[StickvBeat],
+    whisper_cfg: WhisperConfig | None,
+    lead_offset_s: float,
+) -> str:
+    h = hashlib.sha256()
+    if voice_full_wav.is_file():
+        with voice_full_wav.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+    for b in beats:
+        h.update(f"|{b.id}:{b.narration}".encode())
+    cfg_sig = (
+        f"whisper_v2:{whisper_cfg.model}:{whisper_cfg.device}:{whisper_cfg.timeout}"
+        if whisper_cfg is not None
+        else "rms20_vn_v2"
+    )
+    h.update(f"|{cfg_sig}|{lead_offset_s:.4f}".encode())
+    return h.hexdigest()
+
+
+def align_stickv_master_karaoke(
+    beats: list[StickvBeat],
+    beat_timeline: list[BeatTimelineEntry],
+    voice_full_wav: Path,
+    *,
+    cache_file: Path | None = None,
+    whisper_cfg: WhisperConfig | None = None,
+    whisper_init_error: str = "",
+    lead_offset_s: float = KARAOKE_LEAD_OFFSET_S,
+    cancel: Any | None = None,
+    beat_wavs: list[tuple[Path, float]] | None = None,
+    log: Callable[[str], None] | None = None,
+) -> tuple[dict[int, list[tuple[str, float, float]]], dict[str, Any]]:
+    """Căn mốc từng từ trên `stickv_voice_full.wav` (Whisper ưu tiên + cache + RMS 20ms)."""
+    cache_key = _compute_timing_cache_key(voice_full_wav, beats, whisper_cfg, lead_offset_s)
+    if cache_file is not None and cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("cache_key") == cache_key:
+                raw_beats = cached.get("beats") or {}
+                loaded: dict[int, list[tuple[str, float, float]]] = {}
+                corrupted = False
+                for idx in range(len(beats)):
+                    rows = raw_beats.get(str(idx), [])
+                    parsed_rows = [(str(w), float(st), float(et)) for w, st, et in rows]
+                    if any(_is_corrupted_karaoke_word(w) for w, _, _ in parsed_rows):
+                        corrupted = True
+                        break
+                    loaded[idx] = parsed_rows
+                if not corrupted:
+                    meta = dict(cached.get("meta") or {})
+                    meta["cache_hit"] = True
+                    return loaded, meta
+        except Exception:
+            pass
+
+    if cancel is not None and hasattr(cancel, "check"):
+        cancel.check()
+
+    method = "rms20_vn"
+    info: dict[str, Any] = {}
+    if whisper_init_error:
+        info["whisper_fallback_reason"] = whisper_init_error
+    timings_by_beat: dict[int, list[tuple[str, float, float]]] = {}
+
+    # 1. Ưu tiên Whisper thật (tiến trình con hbt.pipeline.whisper_worker, KHÔNG initial_prompt)
+    if whisper_cfg is not None and voice_full_wav.is_file():
+        all_tokens: list[Any] = []
+        all_beat_idxs: list[int] = []
+        for idx, beat in enumerate(beats):
+            toks = parse_voice(beat.narration or "")
+            if not toks:
+                continue
+            all_tokens.extend(toks)
+            all_beat_idxs.extend([idx] * len(toks))
+
+        if all_tokens:
+            try:
+                aligned = whisper_alignment(
+                    all_tokens,
+                    all_beat_idxs,
+                    voice_full_wav,
+                    whisper_cfg,
+                    log or (lambda _m: None),
+                )
+                if len(aligned.times) == len(all_tokens):
+                    per_beat_raw: dict[int, list[tuple[str, float, float]]] = {
+                        i: [] for i in range(len(beats))
+                    }
+                    for tok, b_idx, (t_st, t_en) in zip(
+                        all_tokens, all_beat_idxs, aligned.times, strict=True
+                    ):
+                        w_txt = _extract_token_display(tok)
+                        if w_txt:
+                            per_beat_raw[b_idx].append((w_txt, float(t_st), float(t_en)))
+                    for idx, entry in enumerate(beat_timeline):
+                        timings_by_beat[idx] = _clamp_monotonic_beat_timings(
+                            per_beat_raw.get(idx, []),
+                            beat_start_s=entry.beat_start_s,
+                            beat_end_s=entry.beat_end_s,
+                            lead_offset_s=lead_offset_s,
+                        )
+                    method = "whisper"
+                    info = dict(aligned.info or {})
+            except (WhisperFailed, RuntimeError, ImportError, OSError) as exc:
+                logger.warning("Whisper StickV fallback sang RMS 20ms + âm tiết: %s", exc)
+                info["whisper_fallback_reason"] = str(exc)
+
+    # 2. Fallback an toàn: năng lượng RMS khung 20ms + trọng số âm tiết tiếng Việt
+    if method != "whisper":
+        for idx, (beat, entry) in enumerate(zip(beats, beat_timeline, strict=True)):
+            bw_path = beat_wavs[idx][0] if (beat_wavs and idx < len(beat_wavs)) else None
+            timings_by_beat[idx] = _fallback_rms_beat_karaoke(
+                beat,
+                entry,
+                voice_full_wav,
+                beat_wav_path=bw_path,
+                lead_offset_s=lead_offset_s,
+            )
+
+    meta = {"method": method, "lead_offset_s": lead_offset_s, "cache_hit": False, **info}
+    if cache_file is not None:
+        payload = {
+            "cache_key": cache_key,
+            "meta": meta,
+            "beats": {
+                str(idx): [[w, st, et] for w, st, et in rows]
+                for idx, rows in timings_by_beat.items()
+            },
+        }
+        _atomic_write_text(cache_file, json.dumps(payload, ensure_ascii=False, indent=2))
+    return timings_by_beat, meta
+
+
+def verify_zero_drift_timeline(
+    beat_timeline: list[BeatTimelineEntry],
+    total_video_duration_s: float,
+    voice_full_duration_s: float,
+    word_timings_by_beat: dict[int, list[tuple[str, float, float]]],
+    *,
+    max_drift_s: float = 0.03,
+) -> float:
+    """Kiểm toán Zero-Drift: sai lệch hình-tiếng <= 0.03s & mốc từ đơn điệu, kẹp chặt trong beat."""
+    drift = abs(float(total_video_duration_s) - float(voice_full_duration_s))
+    if drift > max_drift_s:
+        raise ValueError(
+            f"Zero-Drift check thất bại: lệch {drift:.4f}s > {max_drift_s:.3f}s "
+            f"(video={total_video_duration_s:.3f}s, voice={voice_full_duration_s:.3f}s)"
+        )
+    for entry in beat_timeline:
+        rows = word_timings_by_beat.get(entry.beat_idx, [])
+        beat_dur = entry.duration_s
+        prev_st = -1e-6
+        prev_en = 0.0
+        for _w, st, et in rows:
+            if st < -1e-4 or et > beat_dur + 0.005:
+                raise ValueError(
+                    f"Từ Karaoke beat {entry.beat_idx} vượt biên [0, {beat_dur:.3f}]: ({st}, {et})"
+                )
+            if st < prev_st - 1e-4 or st < prev_en - 1e-4 or et < st - 1e-4:
+                raise ValueError(
+                    f"Từ Karaoke beat {entry.beat_idx} không đơn điệu/chồng lấn: ({st}, {et})"
+                )
+            prev_st = st
+            prev_en = et
+    return round(drift, 5)
+
+
 def mix_stickv_audio(
     *,
     beats: list[StickvBeat],
@@ -780,48 +1270,44 @@ def mix_stickv_audio(
     bgm_volume: float = 0.16,
     music_mood: str = "",
     workspace_dir: Path | None = None,
+    voice_full_wav: Path | None = None,
+    beat_timeline: list[BeatTimelineEntry] | None = None,
 ) -> Path:
-    """Ghép giọng đọc + SFX (-16 LUFS) + BGM liên tục (-27 LUFS, duck 25/220ms) + -14 LUFS."""
+    """Trộn song song `stickv_voice_full.wav` bất biến + SFX (-16 LUFS) + BGM (-27 LUFS)."""
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    total_dur = round(sum(d for _, d in beat_wavs), 3)
+    own_master_wav: Path | None = None
+    master_wav = voice_full_wav
+    timeline = beat_timeline
+
+    if master_wav is None or not master_wav.is_file() or timeline is None:
+        own_master_wav = out_wav.with_name(f"{out_wav.stem}_master_voice.tmp.wav")
+        master_wav, timeline, total_dur = build_master_voice_wav(beat_wavs, own_master_wav)
+    else:
+        total_dur = (
+            round(timeline[-1].beat_end_s, 4)
+            if timeline
+            else round(sum(d for _, d in beat_wavs), 4)
+        )
+
     if total_dur <= 0:
+        if own_master_wav is not None:
+            own_master_wav.unlink(missing_ok=True)
         _write_fallback_wav(out_wav, "empty")
         return out_wav
 
-    inputs: list[str] = []
-    filter_parts: list[str] = []
+    inputs: list[str] = ["-i", str(master_wav)]
+    filter_parts: list[str] = [
+        f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f},asetpts=PTS-STARTPTS[voice_bus]"
+    ]
 
-    cur_t = 0.0
-    voice_labels: list[str] = []
     sfx_events: list[tuple[float, Path]] = []
-
-    for i, (beat, (wav_p, dur)) in enumerate(zip(beats, beat_wavs, strict=False)):
-        inputs.extend(["-i", str(wav_p)])
-        delay_ms = int(round(cur_t * 1000))
-        lbl = f"[v{i}]"
-        delay_part = f",adelay={delay_ms}|{delay_ms}" if delay_ms > 0 else ""
-        filter_parts.append(
-            f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
-            f"{delay_part}{lbl}"
-        )
-        voice_labels.append(lbl)
+    for i, beat in enumerate(beats):
         sfx_path = resolve_sfx_file(beat.sfx_tag, library_dir, assets_dir)
-        if sfx_path is not None:
-            sfx_events.append((cur_t, sfx_path))
-        cur_t += dur
+        if sfx_path is not None and i < len(timeline):
+            sfx_events.append((timeline[i].beat_start_s, sfx_path))
 
-    if len(voice_labels) == 1:
-        filter_parts.append(
-            f"{voice_labels[0]}apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}[voice_bus]"
-        )
-    else:
-        filter_parts.append(
-            f"{''.join(voice_labels)}amix=inputs={len(voice_labels)}:duration=longest:"
-            f"dropout_transition=0:normalize=0,"
-            f"apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}[voice_bus]"
-        )
-
-    next_idx = len(beat_wavs)
+    next_idx = 1
     sfx_labels: list[str] = []
     for s_i, (s_t, s_path) in enumerate(sfx_events[:40]):
         inputs.extend(["-i", str(s_path)])
@@ -864,21 +1350,23 @@ def mix_stickv_audio(
         filter_parts.append(bgm_fc)
         filter_parts.append(
             f"{bgm_lbl}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f},asetpts=PTS-STARTPTS,"
             f"loudnorm=I=-27:TP=-2.0:LRA=11,volume={bgm_volume:.2f}[bgm_low];"
             "[fg_bus]asplit=2[fg_sc][fg_mix];"
             "[bgm_low][fg_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=220[bgm_duck];"
             "[fg_mix][bgm_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"loudnorm=I=-14:TP=-1.5:LRA=11,atrim=0:{total_dur:.3f}[aout]"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,asetpts=PTS-STARTPTS,"
+            f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f}[aout]"
         )
     else:
-        filter_parts.append(f"[fg_bus]loudnorm=I=-14:TP=-1.5:LRA=11,atrim=0:{total_dur:.3f}[aout]")
+        filter_parts.append(
+            "[fg_bus]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,asetpts=PTS-STARTPTS,"
+            f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f}[aout]"
+        )
 
     fc_text = ";\n".join(filter_parts) + "\n"
     script_path = out_wav.with_name(f"{out_wav.stem}_filtergraph.txt")
     _atomic_write_text(script_path, fc_text)
-
-    from hbt.cinema.hardware import resolve_filter_complex_script_flag
 
     tmp_wav = out_wav.with_name(f"{out_wav.stem}.tmp.wav")
     script_flag = resolve_filter_complex_script_flag()
@@ -890,7 +1378,7 @@ def mix_stickv_audio(
         "-map",
         "[aout]",
         "-t",
-        f"{total_dur:.3f}",
+        f"{total_dur:.4f}",
         "-c:a",
         "pcm_s16le",
         "-ar",
@@ -901,9 +1389,38 @@ def mix_stickv_audio(
     ]
     try:
         run_ffmpeg(cmd)
+        # Khoá cứng độ dài mẫu PCM 48kHz khớp tuyệt đối `total_dur` (bù 40ms lookahead của loudnorm)
+        target_pcm_frames = max(1, int(round(total_dur * 48000)))
+        pad_wav: Path | None = None
+        try:
+            with wave.open(str(tmp_wav), "rb") as rf:
+                ch = rf.getnchannels()
+                sw = rf.getsampwidth()
+                sr = rf.getframerate()
+                cur_frames = rf.getnframes()
+                if sr == 48000 and ch > 0 and sw > 0 and abs(cur_frames - target_pcm_frames) > 0:
+                    pcm_raw = rf.readframes(min(cur_frames, target_pcm_frames))
+                    pad_wav = tmp_wav.with_name(f"{tmp_wav.stem}.pad.wav")
+                    with wave.open(str(pad_wav), "wb") as wf:
+                        wf.setnchannels(ch)
+                        wf.setsampwidth(sw)
+                        wf.setframerate(sr)
+                        wf.writeframes(pcm_raw)
+                        if cur_frames < target_pcm_frames:
+                            wf.writeframes(b"\x00" * ((target_pcm_frames - cur_frames) * ch * sw))
+            if pad_wav is not None and pad_wav.is_file():
+                os.replace(pad_wav, out_wav)
+                return out_wav
+        except (wave.Error, EOFError):
+            pass
+        finally:
+            if pad_wav is not None and pad_wav.exists():
+                pad_wav.unlink(missing_ok=True)
         os.replace(tmp_wav, out_wav)
     finally:
         if tmp_wav.exists():
             tmp_wav.unlink(missing_ok=True)
+        if own_master_wav is not None and own_master_wav.exists():
+            own_master_wav.unlink(missing_ok=True)
         script_path.unlink(missing_ok=True)
     return out_wav

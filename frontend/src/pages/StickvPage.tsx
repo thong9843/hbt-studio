@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../api/endpoints';
 import { stickvApi } from '../api/stickv';
@@ -11,6 +11,7 @@ import type {
   StickvCameraShot,
   StickvDomain,
   StickvEmotion,
+  StickvFaceMood,
   StickvInteraction,
   StickvMotion,
   StickvProject,
@@ -40,6 +41,7 @@ import { StudioSelect } from '../components/ui/StudioSelect';
 import { Switch } from '../components/ui/Switch';
 import { cx } from '../components/ui/cx';
 import { useRenderJobStatus } from '../hooks/renderJob';
+import { useReleaseVideoOnUnmount } from '../hooks/useReleaseVideoOnUnmount';
 import { useToast } from '../hooks/toast';
 import { vi } from '../i18n/vi';
 
@@ -65,6 +67,12 @@ const DEFAULT_POSE_OPTIONS = [
   { id: 'facepalm_light', label: 'Vỗ trán ngán ngẩm' },
   { id: 'nod_yes', label: 'Gật đầu đồng tình' },
   { id: 'shake_no', label: 'Lắc đầu bác bỏ' },
+  { id: 'guide_sweep_board', label: 'Quét tay giới thiệu bảng' },
+  { id: 'guide_two_sides', label: 'Mở hai tay so sánh' },
+  { id: 'guide_step_count', label: 'Đánh nhịp đếm từng ý' },
+  { id: 'guide_zoom_focus', label: 'Tạo khung nhấn mạnh' },
+  { id: 'welcome_open', label: 'Mở tay chào thân thiện' },
+  { id: 'lean_curious', label: 'Nghiêng người tò mò' },
 ];
 
 const EXTRA_POSE_LABELS: Record<string, string> = {
@@ -128,6 +136,7 @@ const BOARD_TYPES: { id: StickvBoardType; label: string }[] = [
   { id: 'quote', label: 'Trích dẫn' },
   { id: 'list', label: 'Danh sách' },
   { id: 'recap_card', label: 'Tóm tắt 3 ý (CTA)' },
+  { id: 'pinned_photo', label: 'Ảnh tư liệu (Polaroid)' },
   { id: 'none', label: 'Thẻ tự động (Icon)' },
 ];
 
@@ -207,6 +216,11 @@ export function StickvPage() {
   const [activeTab, setActiveTab] = useState<'script' | 'visual' | 'audio' | 'inspect'>('script');
   const [safeZone, setSafeZone] = useState<SafeZonePlatform>('none');
   const [propPreviewMap, setPropPreviewMap] = useState<Record<string, string>>({});
+  const [refPhotoResults, setRefPhotoResults] = useState<
+    Array<{ id: string; title: string; url: string; thumb_url: string; source: string }>
+  >([]);
+  const [refPhotoSearching, setRefPhotoSearching] = useState(false);
+  const [aiPhotoGenerating, setAiPhotoGenerating] = useState(false);
 
   // Trạng thái đóng/mở Accordion tạo kịch bản AI: tự động thu gọn khi dự án đã có >= 1 beat
   const [creatorManualOpen, setCreatorManualOpen] = useState<boolean | null>(null);
@@ -346,9 +360,22 @@ export function StickvPage() {
     };
   }, [selectedSlug, attachJob, qc, toast]);
 
+  const loadedSlugRef = useRef<string>('');
   useEffect(() => {
     const found = projects.find((p) => p.slug === selectedSlug) ?? null;
     if (found) {
+      if (loadedSlugRef.current === found.slug) {
+        setDraft((prev) => {
+          if (!prev || prev.slug !== found.slug) return found;
+          // Chỉ cập nhật `last_render` từ server refetch để không ghi đè lời thoại đang sửa dở
+          if (JSON.stringify(prev.last_render) !== JSON.stringify(found.last_render)) {
+            return { ...prev, last_render: found.last_render };
+          }
+          return prev;
+        });
+        return;
+      }
+      loadedSlugRef.current = found.slug;
       setDraft(found);
       if (found.domain) setDomain(found.domain);
       if (found.music_mood) setMusicMood(found.music_mood);
@@ -419,6 +446,13 @@ export function StickvPage() {
 
     return Array.from(byId.values());
   }, [listQuery.data?.poses, stickmanQuery.data?.items]);
+
+  const lastRenderVideoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasPoseVideoRef = useRef<HTMLVideoElement | null>(null);
+  const activePoseVideoUrl =
+    activeBeat?.clip_path || poseOptions.find((p) => p.id === activeBeat?.pose)?.url;
+  useReleaseVideoOnUnmount(lastRenderVideoRef, draft?.last_render?.video_url);
+  useReleaseVideoOnUnmount(canvasPoseVideoRef, activePoseVideoUrl);
 
   const genMutation = useMutation({
     mutationFn: () =>
@@ -531,6 +565,9 @@ export function StickvPage() {
         jobId: job_id,
         slug,
         kind: 'stickv',
+        engine: 'stickv',
+        title: draft?.title || slug,
+        route: `/stickv?slug=${encodeURIComponent(slug)}`,
         preview,
         progress: 2,
         step: 'Sinh giọng VieNeu-TTS',
@@ -552,7 +589,8 @@ export function StickvPage() {
     }
   }, [job.finished, job.kind]);
 
-  const isStickvJobRunning = job.running && job.kind === 'stickv';
+  const isStickvJobRunning =
+    job.running && job.kind === 'stickv' && (!draft?.slug || job.slug === draft.slug);
 
   const updateBeat = (beatId: string, patch: Partial<StickvBeat>) => {
     if (!draft) return;
@@ -767,6 +805,26 @@ export function StickvPage() {
           />
 
           <StudioSelect
+            aria-label={vi.stickvJob.faceMoodLabel}
+            variant="compact"
+            value={activeBeat.face_mood ?? ''}
+            onChange={(val) =>
+              updateBeat(activeBeat.id, {
+                face_mood: (val || null) as StickvFaceMood | null,
+              })
+            }
+            options={[
+              { value: '', label: `Sắc thái: ${vi.stickvJob.faceMoods.auto}` },
+              { value: 'explaining', label: `Sắc thái: ${vi.stickvJob.faceMoods.explaining}` },
+              { value: 'curious', label: `Sắc thái: ${vi.stickvJob.faceMoods.curious}` },
+              { value: 'excited', label: `Sắc thái: ${vi.stickvJob.faceMoods.excited}` },
+              { value: 'skeptical', label: `Sắc thái: ${vi.stickvJob.faceMoods.skeptical}` },
+              { value: 'shocked', label: `Sắc thái: ${vi.stickvJob.faceMoods.shocked}` },
+              { value: 'warm_cta', label: `Sắc thái: ${vi.stickvJob.faceMoods.warm_cta}` },
+            ]}
+          />
+
+          <StudioSelect
             aria-label="Chuyển động"
             variant="compact"
             value={activeBeat.motion}
@@ -819,6 +877,63 @@ export function StickvPage() {
           >
             Tìm Icon
           </Button>
+          <Button
+            size="sm"
+            tone="soft"
+            busy={refPhotoSearching}
+            onClick={async () => {
+              const q = (activeBeat.prop_query || activeBeat.board_title || '').trim();
+              if (!q) return;
+              setRefPhotoSearching(true);
+              try {
+                const res = await stickvApi.searchReferenceImages(q, 6);
+                setRefPhotoResults(res.items);
+                if (res.items.length === 0) {
+                  toast.info(vi.stickvJob.photoNotFoundToast);
+                }
+              } catch (err) {
+                toast.error(err);
+              } finally {
+                setRefPhotoSearching(false);
+              }
+            }}
+          >
+            {refPhotoSearching ? vi.stickvJob.swappingPhotoBtn : vi.stickvJob.swapPhotoBtn}
+          </Button>
+          <Button
+            size="sm"
+            tone="soft"
+            busy={aiPhotoGenerating}
+            onClick={async () => {
+              if (!draft) return;
+              const prompt = (
+                activeBeat.image_prompt ||
+                activeBeat.prop_query ||
+                activeBeat.board_title ||
+                activeBeat.narration ||
+                ''
+              ).trim();
+              if (!prompt) return;
+              setAiPhotoGenerating(true);
+              try {
+                const res = await stickvApi.generateBeatPhoto(draft.slug, activeBeat.id, {
+                  prompt,
+                  caption: activeBeat.board_title ?? '',
+                });
+                setDraft(res.project);
+                setRefPhotoResults([]);
+                toast.info(vi.stickvJob.photoGeneratedToast);
+              } catch (err) {
+                toast.error(err);
+              } finally {
+                setAiPhotoGenerating(false);
+              }
+            }}
+          >
+            {aiPhotoGenerating
+              ? vi.stickvJob.generatingAiPhotoBtn
+              : vi.stickvJob.generateAiPhotoBtn}
+          </Button>
           {propPreviewMap[activeBeat.id] && (
             <img
               src={propPreviewMap[activeBeat.id]}
@@ -827,6 +942,37 @@ export function StickvPage() {
             />
           )}
         </div>
+        {refPhotoResults.length > 0 && (
+          <div className="grid grid-cols-3 gap-2 pt-1">
+            {refPhotoResults.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                title={item.title}
+                onClick={async () => {
+                  try {
+                    const res = await stickvApi.applyReferenceImage(draft.slug, activeBeat.id, {
+                      url: item.url,
+                      query: activeBeat.prop_query ?? '',
+                      caption: activeBeat.board_title ?? '',
+                    });
+                    setDraft(res.project);
+                    setRefPhotoResults([]);
+                    toast.info(vi.stickvJob.photoPickedToast);
+                  } catch (err) {
+                    toast.error(err);
+                  }
+                }}
+                className="group overflow-hidden rounded-lg border border-line bg-soft text-left transition hover:border-brand"
+              >
+                <img src={item.thumb_url} alt={item.title} className="h-16 w-full object-cover" />
+                <span className="block truncate px-1.5 py-0.5 text-[10px] text-muted">
+                  {item.source === 'wikimedia' ? 'Wikimedia' : 'Pixabay'}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
       </Card>
     );
   };
@@ -841,14 +987,13 @@ export function StickvPage() {
             <StudioSelect
               aria-label="Chọn dự án StickV"
               variant="compact"
-              autoWidth
               value={selectedSlug}
               onChange={(val) => setSelectedSlug(val)}
               options={projects.map((p) => ({
                 value: p.slug,
                 label: `${p.title} (${p.aspect})`,
               }))}
-              className="min-w-[200px]"
+              className="w-full min-w-0 max-w-[260px] lg:max-w-[360px]"
             />
           ) : undefined,
         projectMenuItems: draft
@@ -883,6 +1028,8 @@ export function StickvPage() {
           showWatermarkControl: true,
           onExportPreview: () => renderMutation.mutate(true),
           onExportFinal: () => renderMutation.mutate(false),
+          previewLabel: vi.stickvJob.exportPreviewBtn,
+          finalLabel: vi.stickvJob.exportFinalBtn,
           disabled: !draft || draft.beats.length === 0,
           isSubmitting: renderMutation.isPending,
           isRendering: isStickvJobRunning,
@@ -1222,8 +1369,10 @@ export function StickvPage() {
             {draft?.last_render?.video_url ? (
               <video
                 key={draft.last_render.video_url}
+                ref={lastRenderVideoRef}
                 src={draft.last_render.video_url}
                 controls
+                preload="metadata"
                 className="h-full w-full bg-black object-contain"
               />
             ) : (
@@ -1257,14 +1406,14 @@ export function StickvPage() {
                         activeBeat?.clip_path ||
                         poseOptions.find((p) => p.id === activeBeat?.pose)?.url
                       }
+                      ref={canvasPoseVideoRef}
                       src={
                         activeBeat?.clip_path ||
                         poseOptions.find((p) => p.id === activeBeat?.pose)?.url
                       }
                       muted
-                      loop
-                      autoPlay
                       playsInline
+                      preload="metadata"
                       className="h-36 w-auto rounded-lg object-contain"
                     />
                   ) : (

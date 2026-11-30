@@ -235,17 +235,15 @@ def test_v9_meaningful_boards_anti_parrot_cta_recap_and_emotion_diversity() -> N
     ]
 
     enforced = _enforce_meaningful_boards(raw_beats)
-    assert enforced[0].board_title == ""  # Đã xóa tiêu đề sáo rỗng "Mở đầu video"
-    assert all("tìm hiểu" not in it.lower() for it in enforced[0].board_data["items"])
-    # Beat 0 chống nhại lời thoại -> đã rút gọn từ khóa **...** ngắn hơn câu gốc
-    first_item = enforced[0].board_data["items"][0]
-    assert "**" in first_item and len(first_item) < len(raw_beats[0].narration)
-    assert enforced[0].board_data["items"] != raw_beats[0].board_data["items"]
-
-    # Beat cuối CTA bắt buộc chuyển thành recap_card 3 ý cốt lõi
-    assert enforced[-1].board_type == "recap_card"
-    assert enforced[-1].board_title == "TÓM TẮT 3 Ý CỐT LÕI"
-    assert len(enforced[-1].board_data["items"]) >= 2
+    # 100% beat chuyển sang Visual-First (pinned_photo + tiêu đề ngắn 3-6 từ, xóa văn mẫu)
+    for b in enforced:
+        assert b.board_type == "pinned_photo"
+        assert b.board_items == [] and b.takeaway == ""
+        w_cnt = len(b.board_title.split())
+        assert 3 <= w_cnt <= 6
+        low_t = b.board_title.lower()
+        assert "mở đầu video" not in low_t and "tóm tắt 3 ý cốt lõi" not in low_t
+        assert "kết luận" not in low_t and "..." not in b.board_title
 
     # 3. enforce_pose_diversity phải chống trùng cả pose lẫn emotion liên tiếp
     diversified = enforce_pose_diversity(enforced)
@@ -254,96 +252,282 @@ def test_v9_meaningful_boards_anti_parrot_cta_recap_and_emotion_diversity() -> N
         assert a.emotion != b.emotion
 
 
-def test_phase9_meaningful_boards_anti_parrot_55_rich_myth_and_single_recap() -> None:
+def test_phase9_visual_first_prompt_no_text_wall_and_tts_friendly() -> None:
     from hbt.stickv.llm import (
-        ANTI_PARROT_THRESHOLD,
         _enforce_meaningful_boards,
-        _word_overlap_ratio,
         build_director_prompt,
+        shorten_visual_title,
     )
     from hbt.stickv.models import StickvBeat
 
-    assert ANTI_PARROT_THRESHOLD == 0.55
     prompt = build_director_prompt(idea="Vì sao đau cơ sau khi tập gym?")
-    assert "55%" in prompt
-    assert "DUY NHẤT 1 RECAP" in prompt
+    assert "VISUAL-FIRST" in prompt
+    assert "pinned_photo" in prompt
+    assert "3-6 từ" in prompt
+    assert "VieNeu-TTS" in prompt or "vận động viên chạy đường dài" in prompt
+    assert "không chữ" in prompt and "không mũi tên" in prompt
+
+    short_fb = shorten_visual_title(
+        "**Mở đầu video**", fallback_narration="Cơ bắp phục hồi khi ngủ sâu."
+    )
+    assert 3 <= len(short_fb.split()) <= 6 and "mở đầu" not in short_fb.lower()
+    trimmed = shorten_visual_title("Tại sao nền móng yếu và sụt lún nhanh hơn dự kiến...")
+    assert 3 <= len(trimmed.split()) <= 6
+    assert "..." not in trimmed and not trimmed.lower().endswith("và")
 
     raw_beats = [
-        # Beat 0: Tiêu đề & item trùng >55% lời thoại (nhưng <70% kiểu cũ)
         StickvBeat(
             id="b001",
             narration=(
                 "Nhiều người nghĩ đau nhức cơ bắp sau buổi tập là dấu hiệu tốt nhất để tăng cơ."
             ),
             board_type="bullets",
-            board_title="Đau nhức cơ bắp sau buổi tập",
-            board_data={
-                "items": [
-                    "Đau nhức cơ bắp sau buổi tập là dấu hiệu tăng cơ",
-                    "Nhiều người nghĩ đau nhức sau buổi tập là tốt",
-                ],
-                "takeaway": "DOMS chỉ là phản ứng viêm tạm thời sau tải mới",
-            },
+            board_title="Đau nhức cơ bắp sau buổi tập kéo dài",
+            board_data={"items": ["..."], "takeaway": "DOMS chỉ là viêm tạm thời"},
         ),
-        # Beat 1: myth_vs_fact thưa chữ (3 chữ cụt lủn) -> phải được làm đầy đặn có cơ chế
         StickvBeat(
             id="b002",
             narration="Cơ bắp tăng trưởng nhờ áp lực cơ học và phục hồi trong giấc ngủ sâu.",
             board_type="myth_vs_fact",
             board_title="Giải mã tăng cơ",
-            board_data={
-                "myth": "Đau là tốt",
-                "fact": "Ngủ đủ giấc",
-                "takeaway": "Áp lực cơ học kết hợp giấc ngủ 8 giờ mới quyết định phì đại sợi cơ",
-            },
+            board_data={"myth": "Đau là tốt", "fact": "Ngủ đủ giấc"},
         ),
-        # Beat 2 (tổng kết) + Beat 3 (CTA) -> PHẢI dùng chung DUY NHẤT 1 recap_card giống hệt nhau
         StickvBeat(
             id="b003",
-            narration="Tóm lại, bạn chỉ cần ghi nhớ 3 nguyên tắc vàng để tập luyện thông minh.",
-            board_type="recap_card",
-            board_title="TỔNG KẾT NHANH",
-            board_data={
-                "items": [
-                    "**DOMS không đo hiệu quả:** Đau cơ chỉ là viêm vi mô tạm thời.",
-                    "**Tải tăng tiến:** Kích thích cơ học ổn định mới làm sợi cơ dày lên.",
-                    "**Phục hồi khi ngủ:** Ngủ sâu 8 giờ tối ưu tổng hợp protein.",
-                ],
-                "takeaway": "Tập thông minh và phục hồi đủ thay vì chạy theo cảm giác đau",
-            },
-        ),
-        StickvBeat(
-            id="b004",
             narration="Cảm ơn bạn đã xem, nhớ bấm đăng ký kênh và bình luận trải nghiệm nhé!",
             board_type="recap_card",
-            board_title="BẢNG TÓM TẮT KHÁC BỊ TRÙNG",
-            board_data={
-                "items": ["Đăng ký kênh ngay", "Bình luận phía dưới"],
-            },
+            board_title="TÓM TẮT 3 Ý CỐT LÕI",
+            board_data={"items": ["Đăng ký kênh ngay"]},
         ),
     ]
 
     enforced = _enforce_meaningful_boards(raw_beats)
+    banned_boilerplate = (
+        "chu kỳ phục hồi",
+        "quy luật tự nhiên",
+        "phân tích cơ chế",
+        "tóm tắt 3 ý cốt lõi",
+    )
+    for b in enforced:
+        assert b.board_type == "pinned_photo"
+        assert 3 <= len(b.board_title.split()) <= 6
+        blob = f"{b.board_title} {b.board_data}".lower()
+        for bad in banned_boilerplate:
+            assert bad not in blob
 
-    # 1. Anti-Parrot <= 55% trên cả board_title lẫn từng item
-    b0 = enforced[0]
-    assert _word_overlap_ratio(b0.narration, b0.board_title) <= 0.55
-    for it in b0.board_data["items"]:
-        assert _word_overlap_ratio(b0.narration, it) <= 0.55
-    assert len(b0.board_data["items"]) == 3
 
-    # 2. myth_vs_fact được làm đầy đặn (>= 8 từ mỗi ô, có **tiêu đề:** giải thích)
-    b1 = enforced[1]
-    assert len(b1.board_data["myth"].split()) >= 8
-    assert len(b1.board_data["fact"].split()) >= 8
-    assert "**" in b1.board_data["myth"] and "**" in b1.board_data["fact"]
+def test_no_boilerplate_empty_comparison_or_fake_100_percent() -> None:
+    """Visual-First loại sạch caption mẫu, bảng chữ dài và ép 100% beat dùng ảnh + tiêu đề ngắn."""
+    payload = """{
+      "title": "Những địa điểm bí ẩn trên Trái Đất",
+      "primary_entity_en": "Bermuda Triangle",
+      "beats": [
+        {
+          "narration": "Tam giác quỷ Bermuda rộng 500.000 km² nằm ở Đại Tây Dương.",
+          "board_type": "pinned_photo",
+          "board_title": "PHÂN TÍCH CƠ CHẾ",
+          "prop_query": "ocean mystery",
+          "board_data": {"caption": "PHÂN TÍCH CƠ CHẾ", "pin_style": "pin"}
+        },
+        {
+          "narration": "Đá biết đi tại Thung lũng Chết tự trượt dài trên nền bùn đóng băng.",
+          "board_type": "big_number",
+          "board_title": "Đá biết đi California",
+          "board_data": {"label": "Hiện tượng trượt đá", "sub": "Di chuyển trên lớp băng mỏng"}
+        },
+        {
+          "narration": "Hồ Natron ở Tanzania có độ pH cao tới 10,5 khiến xác động vật hóa đá.",
+          "board_type": "comparison",
+          "board_title": "So sánh độ kiềm",
+          "board_data": {"left_title": "Trước", "right_title": "Sau"}
+        },
+        {
+          "narration": "Hãy bấm đăng ký kênh để khám phá thêm nhiều bí ẩn địa lý thú vị nhé!",
+          "board_type": "recap_card",
+          "board_title": "Tổng kết"
+        }
+      ]
+    }"""
+    _, beats = parse_stickv_json_payload(payload)
+    assert all(b.board_type == "pinned_photo" for b in beats)
+    assert "phân tích cơ chế" not in beats[0].board_data["caption"].lower()
+    assert "tổng kết" not in beats[-1].board_title.lower()
+    for b in beats:
+        assert 3 <= len(b.board_title.split()) <= 6
+        assert b.board_items == [] and b.takeaway == ""
+        assert b.image_prompt and "no text" in b.image_prompt.lower()
 
-    # 3. Hai beat cuối (tổng kết + CTA) dùng chung DUY NHẤT 1 bảng recap_card giống hệt nhau
-    assert enforced[-2].board_type == "recap_card"
-    assert enforced[-1].board_type == "recap_card"
-    assert enforced[-2].board_title == "TÓM TẮT 3 Ý CỐT LÕI"
-    assert enforced[-1].board_title == "TÓM TẮT 3 Ý CỐT LÕI"
-    assert enforced[-2].board_data["items"] == enforced[-1].board_data["items"]
-    assert enforced[-2].takeaway == enforced[-1].takeaway
-    assert len(enforced[-1].board_data["items"]) == 3
-    assert all("đăng ký" not in it.lower() for it in enforced[-1].board_data["items"])
+
+def test_llm_anchors_primary_entity_en_into_pinned_photo_queries() -> None:
+    """Hậu xử lý llm.py luôn neo `primary_entity_en` và loại từ rác khỏi `prop_query`."""
+    payload = """{
+      "title": "Bí mật Tháp Nghiêng Pisa",
+      "primary_entity_en": "Leaning Tower of Pisa",
+      "beats": [
+        {
+          "narration": "Các kỹ sư đã đo độ lệch của công trình.",
+          "pose": "point_up",
+          "board_type": "pinned_photo",
+          "board_title": "GIẢI PHÁP KỸ THUẬT",
+          "prop_query": "architect blueprint ruler",
+          "image_prompt": "A 2D architect drawing curved lines on a tower"
+        },
+        {
+          "narration": "Nền đất bùn non khiến móng lún lệch.",
+          "pose": "think_chin",
+          "board_type": "pinned_photo",
+          "board_title": "ĐỊA CHẤT",
+          "prop_query": "soft ground clay foundation"
+        }
+      ]
+    }"""
+    title, beats = parse_stickv_json_payload(payload)
+    assert title == "Bí mật Tháp Nghiêng Pisa"
+    assert len(beats) == 2
+
+    q0 = (beats[0].prop_query or "").lower()
+    assert "leaning tower of pisa" in q0
+    assert "ruler" not in q0 and "blueprint" not in q0
+    assert "leaning tower of pisa" in (beats[0].image_prompt or "").lower()
+
+    q1 = (beats[1].prop_query or "").lower()
+    assert "leaning tower of pisa" in q1
+    assert "clay" in q1 and "foundation" in q1
+    assert "leaning tower of pisa" in (beats[1].image_prompt or "").lower()
+
+
+def test_multi_location_beat_entity_no_umbrella_override_and_late_photo_balance() -> None:
+    """Video đa địa điểm không bị ghép đè 'Mysterious Places' và có ảnh ở nửa sau (60%-85%)."""
+    payload = """{
+      "title": "Những địa điểm bí ẩn trên Trái Đất",
+      "primary_entity_en": "Mysterious Places",
+      "beats": [
+        {
+          "narration": "Tam giác quỷ Bermuda rộng lớn ở Đại Tây Dương.",
+          "board_type": "pinned_photo",
+          "board_title": "Tam giác Bermuda",
+          "beat_entity_en": "Bermuda Triangle",
+          "prop_query": "Bermuda Triangle aerial ocean"
+        },
+        {"narration": "Nhiều giả thuyết siêu nhiên xuất hiện.", "board_type": "myth_vs_fact",
+         "board_data": {"myth": "Quái vật biển", "fact": "Bão nhiệt đới và hải lưu"}},
+        {
+          "narration": "Đá biết đi tại Racetrack Playa, California tự trượt dài trên cát.",
+          "board_type": "pinned_photo",
+          "board_title": "Đá biết đi California",
+          "prop_query": "Racetrack Playa sailing stones"
+        },
+        {"narration": "Lớp băng mỏng ban đêm giảm ma sát.", "board_type": "bullets",
+         "board_data": {"items": ["Đêm xuống dưới 0°C", "Gió nhẹ đẩy đá 300 kg"]}},
+        {"narration": "Hồ Natron ở Tanzania có độ pH 10,5.", "board_type": "big_number",
+         "board_data": {"value": "pH 10,5", "label": "Độ kiềm Hồ Natron"}},
+        {"narration": "Mắt Sahara hay cấu trúc Richat rộng 40 km nhìn rõ từ vũ trụ.",
+         "board_type": "bullets",
+         "board_title": "Mắt Sahara — Cấu trúc Richat",
+         "beat_entity_en": "Richat Structure Sahara",
+         "prop_query": "Richat Structure Sahara satellite",
+         "board_data": {"items": ["Đường kính 40 km", "Hình thành do xói mòn địa chất"]}},
+        {"narration": "Tóm lại mọi bí ẩn đều có lời giải khoa học.", "board_type": "recap_card"},
+        {"narration": "Hãy đăng ký kênh ngay hôm nay!", "board_type": "recap_card"}
+      ]
+    }"""
+    _, beats = parse_stickv_json_payload(payload)
+    assert len(beats) == 8
+    # 1. Không ghép đè "Mysterious Places" vào beat "Racetrack Playa sailing stones"
+    b2 = beats[2]
+    assert "mysterious places" not in (b2.prop_query or "").lower()
+    assert "racetrack playa" in (b2.prop_query or "").lower()
+    assert "racetrack playa" in b2.beat_entity_en.lower()
+    # 2. Chế độ Visual-First: toàn bộ nửa sau đều là pinned_photo & giữ nguyên thực thể Richat
+    late_photos = [b for b in beats[4:7] if b.board_type == "pinned_photo"]
+    assert len(late_photos) == 3
+    assert any(b.beat_entity_en == "Richat Structure Sahara" for b in late_photos)
+
+
+def test_p12_visual_mode_schema_backcompat_prompt_and_classifier() -> None:
+    """INV-13: JSON cũ thiếu `visual_mode`, prompt & classifier phân luồng đúng."""
+    from hbt.stickv.llm import classify_beat_visual_mode
+    from hbt.stickv.models import StickvBeat, StickvProject
+
+    # 1. JSON cũ không có trường visual_mode -> mặc định 'real_photo'
+    legacy = StickvBeat.model_validate({"id": "b1", "narration": "Sa mạc Nevada."})
+    assert legacy.visual_mode == "real_photo"
+
+    # 2. Prompt chứa hướng dẫn visual_mode
+    prompt = build_director_prompt(idea="Bí ẩn Area 51")
+    assert "visual_mode" in prompt
+    assert "editorial_illustration" in prompt and "real_photo" in prompt
+
+    # 3. Phân luồng đúng trên các beat Khu vực 51
+    samples = [
+        (
+            "Area 51 Nevada desert aerial",
+            "Area 51",
+            "Bản đồ quân sự trống",
+            "present_board",
+            "real_photo",
+        ),
+        (
+            "Lockheed U-2 vintage spy plane",
+            "Lockheed U-2",
+            "Máy bay gián điệp Mỹ",
+            "explain",
+            "real_photo",
+        ),
+        (
+            "CIA declassified documents official government document",
+            "CIA declassified documents",
+            "Tài liệu giải mật chậm",
+            "arms_crossed",
+            "editorial_illustration",
+        ),
+        (
+            "UFO sighting glowing metallic flying",
+            "UFO sighting",
+            "Công nghệ bay kỳ lạ",
+            "lean_secret",
+            "editorial_illustration",
+        ),
+        (
+            "Human curiosity magnifying glass exploring",
+            "Human curiosity",
+            "Sự tò mò con người",
+            "point_up",
+            "editorial_illustration",
+        ),
+        (
+            "Hidden mystery padlock door",
+            "Hidden mystery",
+            "Bí mật còn bỏ ngỏ",
+            "nod_yes",
+            "editorial_illustration",
+        ),
+        (
+            "Modern military technology stealth drone silhouette",
+            "Modern military technology",
+            "Thử nghiệm vũ khí hiện đại",
+            "explain",
+            "editorial_illustration",
+        ),
+        (
+            "Audience engagement speech bubble comment",
+            "Audience engagement",
+            "Chia sẻ ý kiến ngay",
+            "welcome_open",
+            "editorial_illustration",
+        ),
+    ]
+    for q, ent, title, pose, expected in samples:
+        b = StickvBeat(
+            id="t",
+            narration="Nội dung minh họa.",
+            pose=pose,
+            prop_query=q,
+            beat_entity_en=ent,
+            board_title=title,
+        )
+        assert classify_beat_visual_mode(b) == expected, (q, expected)
+
+    # 4. Đọc StickvProject cũ không crash
+    proj = StickvProject(slug="area51-test", title="Area 51", beats=[legacy])
+    assert proj.beats[0].visual_mode == "real_photo"

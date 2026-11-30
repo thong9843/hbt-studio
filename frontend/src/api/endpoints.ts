@@ -41,6 +41,8 @@ import type {
   SensitiveWords,
   Theme,
   ChatDoc,
+  ChatMediaSearchItem,
+  ChatMessage,
   ChatProjectDetail,
   ChatProjectSummary,
   UnifiedRenderItem,
@@ -87,16 +89,54 @@ export const api = {
     direct_script?: boolean;
     target_duration_s?: number | null;
     model?: string;
+    auto_fetch_online?: boolean;
   }) => apiRequest<{ slug: string; job_id: string }>('POST', '/chatting', { json: input }),
   getChattingProject: (slug: string) => apiGet<ChatProjectDetail>(`/chatting/${enc(slug)}`),
   getChattingJob: (slug: string) => apiGet<ChattingJobInfo>(`/chatting/${enc(slug)}/job`),
   updateChattingProject: (slug: string, doc: ChatDoc) =>
     apiRequest<{ ok: boolean; doc: ChatDoc }>('PUT', `/chatting/${enc(slug)}`, { json: doc }),
-  regenChattingProject: (slug: string) =>
+  regenChattingProject: (slug: string, opts?: { auto_fetch_online?: boolean }) =>
     apiRequest<{ ok: boolean; doc: ChatDoc; timings: Record<string, unknown> }>(
       'POST',
       `/chatting/${enc(slug)}/regen`,
+      opts ? { json: opts } : undefined,
     ),
+  rerollChattingAsset: (
+    slug: string,
+    msgId: number,
+    body: { kind: 'meme' | 'sticker' | 'sfx'; auto_fetch_online?: boolean },
+  ) =>
+    apiRequest<{ ok: boolean; msg_id: number; message: ChatMessage; doc: ChatDoc }>(
+      'POST',
+      `/chatting/${enc(slug)}/messages/${msgId}/reroll-asset`,
+      { json: body },
+    ),
+  searchChattingMedia: (
+    slug: string,
+    q: string,
+    kind: 'all' | 'image' | 'video' = 'all',
+    limit = 12,
+  ) =>
+    apiGet<{ items: ChatMediaSearchItem[]; query: string; kind: string }>(
+      `/chatting/${enc(slug)}/media-search?q=${enc(q)}&kind=${enc(kind)}&limit=${limit}`,
+    ),
+  attachChattingOnlineMedia: (
+    slug: string,
+    msgId: number,
+    body: { download_url: string; media_type?: 'image' | 'video' },
+  ) =>
+    apiRequest<{
+      ok: boolean;
+      msg_id: number;
+      media_type: 'image' | 'video';
+      media_path: string;
+      message: ChatMessage;
+      doc: ChatDoc;
+    }>('POST', `/chatting/${enc(slug)}/messages/${msgId}/media-attach`, { json: body }),
+  chattingMediaUrl: (slug: string, mediaPath: string) => {
+    const clean = mediaPath.replace(/^\/+/, '').replace(/^media\//, '');
+    return `/api/chatting/${enc(slug)}/media/${enc(clean)}`;
+  },
   renderChattingProject: (slug: string, preview: boolean, aspect_mode?: 'fill' | 'fit') =>
     apiRequest<{ job_id: string; slug: string; preview: boolean }>(
       'POST',
@@ -329,9 +369,15 @@ export const api = {
     apiRequest<{ voice_id: string | null }>('PUT', '/gd2/voice/preferences', {
       json: { voice_id: voiceId },
     }),
-  listActiveJobs: () => apiGet<ActiveJob[]>('/jobs'),
-  listJobs: (opts?: { includeRecent?: boolean }) =>
-    apiGet<ActiveJob[]>(opts?.includeRecent ? '/jobs?include_recent=true' : '/jobs'),
+  listActiveJobs: (opts?: { activeOnly?: boolean }) =>
+    apiGet<ActiveJob[]>(opts?.activeOnly ? '/jobs?active_only=true' : '/jobs'),
+  listJobs: (opts?: { includeRecent?: boolean; activeOnly?: boolean }) => {
+    const params = new URLSearchParams();
+    if (opts?.includeRecent) params.set('include_recent', 'true');
+    if (opts?.activeOnly) params.set('active_only', 'true');
+    const qs = params.toString();
+    return apiGet<ActiveJob[]>(qs ? `/jobs?${qs}` : '/jobs');
+  },
   getJob: (jobId: string) => apiGet<Job>(`/jobs/${enc(jobId)}`),
   cancelJob: (jobId: string) => apiRequest<Job>('POST', `/jobs/${enc(jobId)}/cancel`),
   startPostvQuick: (body: {

@@ -336,7 +336,7 @@ def test_append_outro_both_aspects_and_dynamic_pose_discovery(tmp_path: Path) ->
             out_mp4=tmp_path / "out_169.mp4",
             w=1920,
             h=1080,
-            fps=30,
+            fps=60,
             aspect="16:9",
             brand_dir=brand,
             library_dir=lib,
@@ -345,6 +345,24 @@ def test_append_outro_both_aspects_and_dynamic_pose_discovery(tmp_path: Path) ->
         fc_169 = cmds[-1][cmds[-1].index("-filter_complex") + 1]
         assert "#B22228" in fc_169
         assert "xfade=transition=fade:duration=0.5" in fc_169
+        assert ",fps=60[vout]" in fc_169
+
+        (brand / "outro" / "outro_4s_60fps.mp4").write_bytes(b"outro60")
+        _append_outro(
+            main_mp4=main_mp4,
+            main_wav=main_wav,
+            out_mp4=tmp_path / "out_916_60.mp4",
+            w=1080,
+            h=1920,
+            fps=60,
+            aspect="9:16",
+            brand_dir=brand,
+            library_dir=lib,
+            chunks_dir=chunks,
+        )
+        assert any("outro_4s_60fps.mp4" in arg for arg in cmds[-1])
+        fc_60 = cmds[-1][cmds[-1].index("-filter_complex") + 1]
+        assert ",fps=60[vout]" in fc_60
 
 
 def test_natural_speech_pauses_and_locked_karaoke(tmp_path: Path) -> None:
@@ -591,7 +609,7 @@ def test_v9_layered_camera_clamping_2tier_board_and_recap_card() -> None:
     assert lay_focus.clamp_bounds is not None
     assert lay_focus.clamp_bounds[1] >= 115
     assert lay_focus.clamp_bounds[3] <= 865
-    assert lay_focus.char_scale == pytest.approx(0.82)
+    assert lay_focus.char_scale == pytest.approx(0.92)
 
     lay_close_fade = compute_layered_camera_layout(
         "closeup_react",
@@ -608,11 +626,11 @@ def test_v9_layered_camera_clamping_2tier_board_and_recap_card() -> None:
         aspect="9:16",
         w=1080,
         h=1920,
-        t_sec=0.60,
+        t_sec=0.72,
         prev_stage_state=BeatStageState(x=500.0, y=1200.0, board_alpha=1.0),
     )
     assert lay_close_done.board_alpha == pytest.approx(0.0, abs=0.01)
-    assert lay_close_done.char_scale == pytest.approx(1.22)
+    assert lay_close_done.char_scale == pytest.approx(1.06)
 
     # 2. Kiểm tra focus_board không đẩy chữ lên sát mép y < 110 và closeup_react ẩn bảng lớn
     bg = Image.new("RGB", (540, 960), (250, 247, 240))
@@ -890,3 +908,633 @@ def test_phase9_karaoke_highlight_box_clearance_and_closeup_quote_banner() -> No
     finally:
         bg.close()
         char.close()
+
+
+def test_pinned_photo_polaroid_board_on_dynamic_backdrop() -> None:
+    """Thẻ Polaroid `pinned_photo` có viền trắng #FFFFFF, ghim đỏ #D9232E, không phủ kín nền."""
+    import numpy as np
+
+    bg_color = (22, 34, 54)
+    bg = Image.new("RGB", (1080, 1920), bg_color)
+    char = Image.new("RGBA", (240, 480), (11, 14, 20, 255))
+    photo = Image.new("RGBA", (600, 400), (70, 130, 180, 255))
+    try:
+        beat = StickvBeat(
+            id="b_polaroid",
+            narration="Tượng đá Moai cổ đại trên đảo Phục Sinh.",
+            board_type="pinned_photo",
+            board_title="Tượng đá Moai cổ đại",
+            board_data={"caption": "Tượng đá Moai cổ đại", "pin_style": "pin"},
+        )
+        frame = render_animated_beat_frame(
+            bg_img=bg,
+            char_img=char,
+            beat=beat,
+            aspect="9:16",
+            t_sec=0.50,
+            mouth_open=0.3,
+            word_timings=[],
+            prop_img=photo,
+            draw_board=True,
+            domain="physics_science",
+            duration_sec=2.5,
+        )
+        arr = np.array(frame)
+        # 1. Không phủ kín nền: góc trên trái & mép trên vẫn giữ đúng màu nền động
+        assert frame.getpixel((20, 20)) == bg_color
+        assert frame.getpixel((1060, 20)) == bg_color
+        # 2. Vùng bảng chứa khung ảnh lớn Visual-First (màu ảnh xanh dương) + dải tiêu đề sáng
+        top_zone = arr[100:860, 50:1030]
+        photo_blue_mask = (
+            (top_zone[:, :, 0] < 95) & (top_zone[:, :, 1] > 100) & (top_zone[:, :, 2] > 150)
+        )
+        white_card_mask = (
+            (top_zone[:, :, 0] > 235) & (top_zone[:, :, 1] > 235) & (top_zone[:, :, 2] > 235)
+        )
+        assert int(photo_blue_mask.sum()) > 50000
+        assert int(white_card_mask.sum()) > 5000
+        frame.close()
+
+        # 3. Kiểu băng dính (pin_style='tape') + pha vào mượt 0.35s không lỗi
+        beat_tape = beat.model_copy(
+            update={"board_data": {"caption": "Băng dính mờ", "pin_style": "tape"}}
+        )
+        f_enter = render_animated_beat_frame(
+            bg_img=bg,
+            char_img=char,
+            beat=beat_tape,
+            aspect="9:16",
+            t_sec=0.12,
+            mouth_open=0.2,
+            word_timings=[],
+            prop_img=photo,
+            draw_board=True,
+            duration_sec=2.5,
+        )
+        assert f_enter.size == (1080, 1920)
+        f_enter.close()
+    finally:
+        bg.close()
+        char.close()
+        photo.close()
+
+
+def test_stickv_boards_autofit_long_vietnamese_no_overflow() -> None:
+    """Chữ tiếng Việt dài trong bullets, myth_vs_fact, pinned_photo, big_number không vượt biên."""
+    import numpy as np
+
+    from hbt.stickv.stage import _draw_smart_board_content, resolve_stage_palette
+
+    pal = resolve_stage_palette("paper_classic", "cream")
+    box = (80, 140, 1000, 820)
+    long_vi = (
+        "Nghiên cứu thần kinh học hiện đại chứng minh não bộ tiêu thụ lượng đường glucose và oxy "
+        "vượt trội ngay cả khi ngủ sâu REM để củng cố trí nhớ dài hạn và tái tạo khớp thần kinh."
+    )
+    cases = [
+        StickvBeat(
+            id="b_bul",
+            narration=long_vi,
+            board_type="bullets",
+            board_title=(
+                "**Tiêu đề siêu dài tiếng Việt có đầy đủ dấu mũ nặng huyền sắc hỏi ngã** "
+                "kiểm tra tự co chữ"
+            ),
+            board_data={"items": [long_vi, long_vi, long_vi]},
+            takeaway="Ghi nhớ câu chốt rất dài có dấu tiếng Việt không bao giờ tràn viền phải",
+        ),
+        StickvBeat(
+            id="b_mvf",
+            narration=long_vi,
+            board_type="myth_vs_fact",
+            board_title="Giải mã lầm tưởng khoa học cổ điển",
+            board_data={
+                "myth_title": "Quan niệm cũ",
+                "myth": long_vi,
+                "fact_title": "Bằng chứng",
+                "fact": long_vi,
+            },
+        ),
+        StickvBeat(
+            id="b_pin",
+            narration=long_vi,
+            board_type="pinned_photo",
+            board_title="Ảnh tư liệu lịch sử cổ đại với chú thích dài nhiều dấu tiếng Việt",
+            board_data={"caption": "Tượng đài kiến trúc cổ đại khổng lồ giữa sa mạc Sahara"},
+        ),
+        StickvBeat(
+            id="b_big",
+            narration=long_vi,
+            board_type="big_number",
+            board_data={"value": "1.250.000.000 tỷ đồng", "label": long_vi, "sub": long_vi},
+        ),
+        StickvBeat(
+            id="b_tl",
+            narration=long_vi,
+            board_type="timeline_era",
+            board_data={"events": [f"Năm {2000 + i} TCN: {long_vi}" for i in range(4)]},
+        ),
+    ]
+    for beat in cases:
+        canvas = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+        try:
+            x0, y0, x1, y1 = _draw_smart_board_content(canvas, beat, box, pal, progress=1.0)
+            arr = np.array(canvas)
+            # Cho phép sai số bóng đổ nhẹ quanh shell (+14px) và xoay Polaroid trong khung box
+            pad = 16
+            top_out = arr[: max(0, y0 - pad), :, 3]
+            bot_out = arr[min(canvas.height, y1 + pad) :, :, 3]
+            left_out = arr[:, : max(0, x0 - pad), 3]
+            right_out = arr[:, min(canvas.width, x1 + pad) :, 3]
+            assert int(top_out.max()) == 0, f"Tràn mép trên với {beat.board_type}"
+            assert int(bot_out.max()) == 0, f"Tràn mép dưới với {beat.board_type}"
+            assert int(left_out.max()) == 0, f"Tràn mép trái với {beat.board_type}"
+            assert int(right_out.max()) == 0, f"Tràn mép phải với {beat.board_type}"
+        finally:
+            canvas.close()
+
+
+def test_stickv_karaoke_sync_trims_silence_to_active_speech(tmp_path: Path) -> None:
+    """align_beat_karaoke bám sát tiếng nói thật, không trải từ lên đoạn im lặng đầu/cuối."""
+    import wave
+
+    import numpy as np
+
+    from hbt.stickv.audio import align_beat_karaoke
+
+    wav_p = tmp_path / "sync_test.wav"
+    sr = 16000
+    # 0.30s im lặng -> 0.80s sóng sin giọng nói -> 0.40s im lặng (tổng 1.50s)
+    sil_head = np.zeros(int(sr * 0.30), dtype=np.int16)
+    t_sp = np.linspace(0.0, 0.80, int(sr * 0.80), endpoint=False)
+    speech = (np.sin(2 * np.pi * 240 * t_sp) * 18000).astype(np.int16)
+    sil_tail = np.zeros(int(sr * 0.40), dtype=np.int16)
+    with wave.open(str(wav_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.concatenate([sil_head, speech, sil_tail]).tobytes())
+
+    timings = align_beat_karaoke(
+        "Xin chào các bạn học sinh",
+        wav_p,
+        total_dur=1.50,
+        spoken_segments=[(0.10, 1.35, "Xin chào các bạn học sinh")],
+    )
+    assert len(timings) == 6
+    assert timings[0][1] >= 0.28  # Không bắt đầu trong đoạn im lặng 0.00..0.30s
+    assert timings[-1][2] <= 1.15  # Không kéo dài sang đoạn im lặng 1.10..1.50s
+
+
+def test_v10_board_dict_sanitization_2line_takeaway_and_no_empty_polaroid() -> None:
+    """Không lọt dict Python thô, CHỐT LẠI 2 dòng, ẩn CHƯƠNG 1 ở CTA & không vẽ Polaroid rỗng."""
+    from hbt.stickv.llm import (
+        _sanitize_board_data,
+        format_unwrapped_text,
+        parse_stickv_json_payload,
+    )
+    from hbt.stickv.stage import _draw_smart_board_content, resolve_stage_palette
+
+    # 1. Giải mã sạch cả dict thật lẫn chuỗi bị str(dict) hóa
+    raw_dict_str = "{'title': 'LẦM TƯỞNG CƠ BẮP', 'text': 'Cơ càng to thì chạy càng nhanh.'}"
+    cleaned = format_unwrapped_text(raw_dict_str)
+    assert "{" not in cleaned and "'title'" not in cleaned
+    assert "LẦM TƯỞNG CƠ BẮP" in cleaned
+    assert "Cơ càng to" in cleaned
+
+    sanitized = _sanitize_board_data(
+        "myth_vs_fact",
+        {
+            "myth": {"title": "Lầm tưởng", "text": "Chạy nhanh cần cơ bắp khổng lồ"},
+            "fact": raw_dict_str,
+            "takeaway": "Sức bền và tỷ lệ công suất trên trọng lượng mới là yếu tố quyết định",
+        },
+    )
+    assert "{" not in sanitized["myth"] and "{" not in sanitized["fact"]
+    assert len(sanitized["takeaway"].split()) <= 13
+
+    # 2. Beat CTA cuối khóa wide_stage (không chuyển closeup_react làm ẩn recap_card)
+    payload = (
+        '{"title":"Nghịch lý cầu thủ","beats":['
+        '{"narration":"Cầu thủ không cần quá đô con.","board_type":"myth_vs_fact",'
+        '"board_data":{"myth":{"title":"Lầm tưởng","text":"To mới khỏe"},"fact":"Bền mới thắng"}},'
+        '{"narration":"Hãy đăng ký kênh và bình luận ý kiến của bạn nhé!",'
+        '"camera_shot":"closeup_react","board_type":"recap_card",'
+        '"board_title":"TÓM TẮT 3 Ý CỐT LÕI"}'
+        "]}"
+    )
+    _, parsed_beats = parse_stickv_json_payload(payload)
+    assert parsed_beats[-1].board_type == "pinned_photo"
+    assert parsed_beats[-1].camera_shot == "wide_stage"
+
+    # 3. pinned_photo khi prop_img=None tự vẽ thẻ icon Visual-First gọn (0 crash, 0 text-wall)
+    pal = resolve_stage_palette("paper_classic", "cream")
+    canvas = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+    try:
+        b_empty_photo = StickvBeat(
+            id="b_photo",
+            narration="Sợi cơ bền bỉ giúp vận động viên duy trì nhịp chạy suốt trận.",
+            board_type="pinned_photo",
+            board_title="Sợi cơ bền bỉ",
+            takeaway="Cân bằng giữa sức bền hiếu khí và tốc độ bứt phá",
+        )
+        box = _draw_smart_board_content(
+            canvas,
+            b_empty_photo,
+            (56, 125, 1024, 830),
+            pal,
+            prop_img=None,
+            total_chapters=1,
+        )
+        assert box[2] - box[0] > 700
+    finally:
+        canvas.close()
+
+    # 4. Guard cứng trong draw_karaoke_strip: từ chứa dict thô phải ném ValueError ngay
+    from hbt.stickv.stage import draw_karaoke_strip
+
+    bad_frame = Image.new("RGBA", (540, 960), (0, 0, 0, 255))
+    try:
+        with pytest.raises(ValueError, match="dict"):
+            draw_karaoke_strip(
+                bad_frame,
+                [("{'disp': 'tượng', 'syl': ['tuong']}", 0.0, 0.5)],
+                0.2,
+                aspect="9:16",
+            )
+    finally:
+        bad_frame.close()
+
+
+def test_stage_board_schemas_no_empty_comparison_or_fake_100_percent() -> None:
+    """stage.py đọc đủ alias schema và tự fallback sạch khi comparison trống hoặc big_number ảo."""
+    from hbt.stickv.stage import _draw_smart_board_content, resolve_stage_palette
+
+    pal = resolve_stage_palette("history_geo", "cream")
+    box = (56, 125, 1024, 830)
+    sample_photo = Image.new("RGBA", (400, 300), (60, 120, 180, 255))
+    beats_to_render = [
+        StickvBeat(
+            id="b_cmp_alias",
+            narration="So sánh ngày và đêm ở Thung lũng Chết.",
+            board_type="comparison",
+            board_title="Ngày và Đêm",
+            board_data={
+                "left_title": "Ban đêm",
+                "left": "Nhiệt độ xuống dưới 0°C tạo lớp băng mỏng",
+                "right_title": "Ban ngày",
+                "right": "Gió thổi đẩy tảng đá nặng 300 kg trượt dài",
+            },
+        ),
+        StickvBeat(
+            id="b_cmp_empty",
+            narration="Hồ Natron có tính kiềm cực cao làm vôi hóa xác chim.",
+            board_type="comparison",
+            board_title="Hồ Natron Tanzania",
+            board_data={"left_title": "Trước", "right_title": "Sau"},
+        ),
+        StickvBeat(
+            id="b_bn_real",
+            narration="Tảng đá nặng tới 300 kg vẫn tự di chuyển trên cát.",
+            board_type="big_number",
+            board_title="Khối lượng đá biết đi",
+            board_data={"number": "300", "unit": "kg", "label": "Trọng lượng tảng đá trượt"},
+        ),
+        StickvBeat(
+            id="b_bn_fake",
+            narration="Vùng biển này nổi tiếng với nhiều truyền thuyết bí ẩn.",
+            board_type="big_number",
+            board_title="Tam giác Bermuda",
+            board_data={"value": "100%", "label": "Truyền thuyết hàng hải"},
+        ),
+        StickvBeat(
+            id="b_recap",
+            narration="Tóm tắt 3 địa điểm kỳ lạ nhất hành tinh.",
+            board_type="recap_card",
+            board_title="TÓM TẮT 3 Ý CỐT LÕI",
+            board_data={
+                "items": [
+                    "**Tam giác Bermuda:** Vùng biển 500.000 km² giàu dòng hải lưu mạnh.",
+                    "**Đá biết đi California:** Lớp băng mỏng và gió nhẹ đẩy tảng đá 300 kg.",
+                    "**Hồ Natron Tanzania:** Độ pH 10,5 bảo quản xác động vật như tượng đá.",
+                ],
+                "takeaway": "Mọi bí ẩn địa lý đều có cơ chế tự nhiên lý giải",
+            },
+        ),
+        StickvBeat(
+            id="b_photo",
+            narration="Đá biết đi tại Thung lũng Chết, California.",
+            board_type="pinned_photo",
+            board_title="Đá biết đi — Thung lũng Chết",
+            board_data={"caption": "PHÂN TÍCH CƠ CHẾ", "pin_style": "tape"},
+        ),
+    ]
+    try:
+        for b in beats_to_render:
+            canvas = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+            try:
+                rect = _draw_smart_board_content(
+                    canvas,
+                    b,
+                    box,
+                    pal,
+                    progress=1.0,
+                    prop_img=sample_photo if b.board_type == "pinned_photo" else None,
+                )
+                assert rect[2] > rect[0] and rect[3] > rect[1]
+                assert canvas.getbbox() is not None
+            finally:
+                canvas.close()
+    finally:
+        sample_photo.close()
+
+
+def test_visual_first_title_unified_uppercase() -> None:
+    """Packet A3: 100% tiêu đề Visual-First đồng bộ UPPERCASE 3-6 từ, không cắt dấu '...'."""
+    from hbt.stickv.stage import _pick_visual_first_title
+
+    samples = [
+        StickvBeat(
+            id="b1",
+            narration="Kỹ sư phát hiện nền đất bị lún.",
+            board_type="pinned_photo",
+            board_title="Phát hiện lún móng",
+        ),
+        StickvBeat(
+            id="b2",
+            narration="Tháp nghiêng Pisa nổi tiếng toàn cầu.",
+            board_type="pinned_photo",
+            board_title="KIỆT TÁC KIẾN TRÚC",
+        ),
+        StickvBeat(
+            id="b3",
+            narration="Mực nước ngầm khiến nền đất sét mềm nghiêng về phía nam.",
+            board_type="pinned_photo",
+            board_title="",
+        ),
+    ]
+    for b in samples:
+        out = _pick_visual_first_title(b)
+        assert out == out.upper(), out
+        assert "..." not in out
+        assert 3 <= len(out.split()) <= 6, out
+
+
+def test_resolve_beat_visual_image_dedupes_adjacent_beats(tmp_path: Path, monkeypatch) -> None:
+    """Packet A3: 2 beat liền kề không trả cùng 1 file ảnh khi có phương án thay thế."""
+    from hbt.stickv import render as sr
+
+    proj_dir = tmp_path / "workspace" / "stickv" / "demo"
+    lib_dir = tmp_path / "library"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    lib_dir.mkdir(parents=True, exist_ok=True)
+
+    img_a = lib_dir / "ref_a.jpg"
+    img_b = lib_dir / "ref_b.jpg"
+    Image.new("RGB", (64, 64), (210, 40, 40)).save(img_a, format="JPEG")
+    Image.new("RGB", (64, 64), (40, 120, 210)).save(img_b, format="JPEG")
+
+    def _fake_resolve(query: str, *args, **kwargs):
+        if "detail closeup" in query or "panorama" in query or "alternate" in query:
+            return img_b, "cloudflare_flux"
+        return img_a, "wikimedia"
+
+    monkeypatch.setattr(sr, "resolve_reference_image", _fake_resolve)
+
+    b009 = StickvBeat(
+        id="b009",
+        narration="Toàn cảnh quảng trường tháp nghiêng.",
+        board_type="pinned_photo",
+        board_title="TOÀN CẢNH QUẢNG TRƯỜNG",
+        prop_query="Leaning Tower of Pisa aerial",
+    )
+    b010 = StickvBeat(
+        id="b010",
+        narration="Chi tiết phần đỉnh tháp.",
+        board_type="pinned_photo",
+        board_title="TÓM TẮT 3 Ý CỐT LÕI",
+        prop_query="Leaning Tower of Pisa aerial",
+    )
+    m1: dict[str, str] = {}
+    m2: dict[str, str] = {}
+    im1, _ = sr._resolve_beat_visual_image(
+        b009,
+        project_dir=proj_dir,
+        library_dir=lib_dir,
+        accent=(220, 38, 38, 255),
+        out_meta=m1,
+    )
+    im2, src2 = sr._resolve_beat_visual_image(
+        b010,
+        project_dir=proj_dir,
+        library_dir=lib_dir,
+        accent=(220, 38, 38, 255),
+        prev_image_path=m1["path"],
+        out_meta=m2,
+    )
+    if im1 is not None:
+        im1.close()
+    if im2 is not None:
+        im2.close()
+
+    assert m1["path"] == str(img_a)
+    assert m2["path"] == str(img_b)
+    assert m1["path"] != m2["path"]
+    assert src2 == "cloudflare_flux"
+
+
+def test_p11_locked_16_10_frame_zero_dest_y_jump_and_separated_title_fade() -> None:
+    """INV-12: Khung ảnh 16:10 cố định cho ảnh dọc/ngang, 0px nhảy dest_y, tách 2 pha tiêu đề."""
+    from unittest.mock import patch
+
+    from PIL import ImageDraw
+
+    from hbt.stickv.stage import (
+        BeatStageState,
+        _composite_transitioned_board,
+        _compute_visual_first_rects,
+        _draw_visual_first_board,
+        close_stage_cache,
+        compute_layered_camera_layout,
+        resolve_stage_palette,
+    )
+
+    pal = resolve_stage_palette("paper_classic", "cream")
+    box = (56, 125, 1024, 830)
+    rects = _compute_visual_first_rects(box)
+    ix0, iy0, ix1, iy1 = rects["inner"]
+    assert abs((ix1 - ix0) / max(1, iy1 - iy0) - 1.6) < 0.02
+
+    # 1. Ảnh dọc (trên xanh lá, dưới xanh dương) & ngang cùng khung 16:10, smart-crop phần trên
+    portrait = Image.new("RGBA", (600, 1200), (20, 40, 220, 255))
+    portrait.paste(Image.new("RGBA", (600, 500), (30, 180, 60, 255)), (0, 0))
+    landscape = Image.new("RGBA", (1200, 600), (210, 60, 40, 255))
+    c_p = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+    c_l = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+    try:
+        b1 = StickvBeat(
+            id="b_p",
+            narration="Bản đồ khu vực sa mạc trống.",
+            board_type="pinned_photo",
+            board_title="Bản đồ sa mạc trống",
+        )
+        r_p = _draw_visual_first_board(c_p, b1, box, pal, photo_img=portrait)
+        r_l = _draw_visual_first_board(c_l, b1, box, pal, photo_img=landscape)
+        assert r_p == r_l == rects["outer"]
+        # Smart-crop (0.5, 0.28): phần trên bên trong khung 16:10 giữ màu xanh lá từ đỉnh ảnh
+        top_px = c_p.getpixel(((ix0 + ix1) // 2, iy0 + 25))
+        assert top_px[1] > 140 and top_px[2] < 100
+    finally:
+        portrait.close()
+        landscape.close()
+        c_p.close()
+        c_l.close()
+
+    # 2. anchor_top_center liên tục khi chuyển wide_stage <-> focus_board
+    st_wide = BeatStageState(x=540.0, y=1200.0, camera_shot="wide_stage")
+    lay_start = compute_layered_camera_layout(
+        "focus_board", aspect="9:16", w=1080, h=1920, t_sec=0.0, prev_stage_state=st_wide
+    )
+    lay_end = compute_layered_camera_layout(
+        "focus_board", aspect="9:16", w=1080, h=1920, t_sec=0.70, prev_stage_state=st_wide
+    )
+    assert lay_start.anchor_top_center is not None and lay_end.anchor_top_center is not None
+    assert lay_start.anchor_top_center[1] == pytest.approx(115.0)
+    assert lay_end.anchor_top_center[1] == pytest.approx(118.0)
+
+    # 3. Tách 2 pha tiêu đề (0% overlap) & 0px nhảy dest_y qua các mốc thời gian
+    prev_board = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+    photo_a = Image.new("RGBA", (800, 500), (200, 80, 60, 255))
+    photo_b = Image.new("RGBA", (500, 900), (50, 150, 210, 255))
+    beat_a = StickvBeat(
+        id="ba",
+        narration="Tiêu đề cũ đầu tiên.",
+        board_type="pinned_photo",
+        board_title="Tiêu đề cũ một",
+    )
+    beat_b = StickvBeat(
+        id="bb",
+        narration="Tiêu đề mới thứ hai.",
+        board_type="pinned_photo",
+        board_title="Tiêu đề mới hai",
+    )
+    prev_st = BeatStageState(
+        x=540.0,
+        y=1200.0,
+        camera_shot="wide_stage",
+        last_board_title="Tiêu đề cũ một",
+        last_board_type="pinned_photo",
+        last_visual_title="TIÊU ĐỀ CŨ MỘT",
+    )
+    cache: dict = {}
+    try:
+        _composite_transitioned_board(
+            prev_board,
+            beat_a,
+            box,
+            pal,
+            t_sec=1.0,
+            duration_sec=3.0,
+            progress=1.0,
+            prop_img=photo_a,
+            clamp_bounds=(20, 115, 1060, 865),
+            anchor_top_center=(540.0, 115.0),
+        )
+        seen_at_t: dict[float, list[str]] = {}
+        y_tops: list[int] = []
+        orig_text = ImageDraw.ImageDraw.text
+        for t_check in (0.03, 0.13, 0.20, 0.30, 0.50):
+            drawn: list[str] = []
+
+            def spy(self, xy, text, *args, _d=drawn, **kwargs):
+                _d.append(str(text))
+                return orig_text(self, xy, text, *args, **kwargs)
+
+            fr = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+            try:
+                with patch.object(ImageDraw.ImageDraw, "text", spy):
+                    _composite_transitioned_board(
+                        fr,
+                        beat_b,
+                        box,
+                        pal,
+                        t_sec=t_check,
+                        duration_sec=3.0,
+                        progress=min(1.0, t_check / 2.0),
+                        prop_img=photo_b,
+                        prev_stage_state=prev_st,
+                        clamp_bounds=(20, 115, 1060, 865),
+                        anchor_top_center=(540.0, 115.0),
+                        prev_board_img=prev_board,
+                        board_cache=cache,
+                    )
+                seen_at_t[t_check] = drawn
+                bbox = fr.getbbox()
+                assert bbox is not None
+                y_tops.append(bbox[1])
+            finally:
+                fr.close()
+
+        assert any("TIÊU ĐỀ CŨ MỘT" in t for t in seen_at_t[0.03])
+        assert not any("TIÊU ĐỀ MỚI HAI" in t for t in seen_at_t[0.03])
+        assert seen_at_t[0.13] == []
+        for tm in (0.20, 0.30):
+            assert any("TIÊU ĐỀ MỚI HAI" in t for t in seen_at_t[tm])
+            assert not any("TIÊU ĐỀ CŨ MỘT" in t for t in seen_at_t[tm])
+        assert len(set(y_tops)) == 1, f"dest_y jumped across transition: {y_tops}"
+    finally:
+        close_stage_cache(cache)
+        prev_board.close()
+        photo_a.close()
+        photo_b.close()
+
+
+def test_p12_resolve_beat_visual_image_routes_editorial_and_no_pisa_hardcode(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """INV-13: _resolve_beat_visual_image truyền visual_mode và không còn hardcode Pisa."""
+    from hbt.stickv import render as sr
+
+    render_src = Path(sr.__file__).read_text(encoding="utf-8")
+    assert "bell tower monument exterior" not in render_src
+
+    proj_dir = tmp_path / "workspace" / "stickv" / "demo"
+    lib_dir = tmp_path / "library"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    lib_dir.mkdir(parents=True, exist_ok=True)
+
+    img_flux = lib_dir / "flux_out.jpg"
+    Image.new("RGB", (64, 64), (40, 140, 210)).save(img_flux, format="JPEG")
+    seen_calls: list[dict] = []
+
+    def _fake_resolve(query: str, *args, **kwargs):
+        seen_calls.append({"query": query, **kwargs})
+        return img_flux, "cloudflare_flux"
+
+    monkeypatch.setattr(sr, "resolve_reference_image", _fake_resolve)
+
+    beat_cta = StickvBeat(
+        id="b010",
+        narration="Hãy để lại bình luận phía dưới video nhé.",
+        pose="welcome_open",
+        board_type="pinned_photo",
+        board_title="Chia sẻ ý kiến ngay",
+        beat_entity_en="Audience engagement",
+        prop_query="Audience engagement speech bubble",
+    )
+    meta: dict[str, str] = {}
+    log_rows: list[dict] = []
+    im, src = sr._resolve_beat_visual_image(
+        beat_cta,
+        project_dir=proj_dir,
+        library_dir=lib_dir,
+        accent=(220, 38, 38, 255),
+        ai_photo_budget=[10],
+        visual_sources_log=log_rows,
+        out_meta=meta,
+    )
+    if im is not None:
+        im.close()
+    assert src == "cloudflare_flux"
+    assert seen_calls[0]["visual_mode"] == "editorial_illustration"
+    assert log_rows[0]["visual_mode"] == "editorial_illustration"
