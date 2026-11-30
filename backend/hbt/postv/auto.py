@@ -927,67 +927,32 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
         )
 
 
-def _infer_meme_tag(text: str) -> str | None:
-    low = text.lower()
-    if any(k in low for k in ("haha", "hihi", "cười", "chết cười", "hài", "vãi", "vl", "vcl")):
-        return "cuoi"
-    if any(k in low for k in ("sốc", "ảo", "lú", "wtf", "ủa", "trời ơi", "thật sự", "!")):
-        return "soc"
-    if any(k in low for k in ("tức", "bực", "điên", "ghét", "cay", "phẫn nộ")):
-        return "gian"
-    if any(k in low for k in ("khóc", "huhu", "buồn", "thương", "tội")):
-        return "khoc"
-    if any(k in low for k in ("bất lực", "chịu", "toang", "hết cứu", "bó tay")):
-        return "bat_luc"
-    return None
-
-
 def _assign_climax_memes(
     segments: list[PostvSegment],
     comments_by_id: dict[str, PostvComment],
     library_dir: Path | str | None,
-) -> None:
-    """Nạp toàn bộ kho meme cục bộ (library/memes/) vào vòng xoay tua Round-Robin Shuffle."""
+    *,
+    workspace_dir: Path | str | None = None,
+    auto_fetch_online: bool = False,
+) -> Any:
+    """Điều phối meme cao trào cho PostV qua Smart Asset Director dùng chung."""
     if not isinstance(library_dir, (str, Path)):
-        return
-    try:
-        from hbt.postv.memes import RoundRobinMemePool
-    except Exception:
-        return
+        return None
+    from hbt.shared.asset_director import AssetDirector
 
-    pool = RoundRobinMemePool(library_dir)
-    if pool.size == 0:
-        return
-
-    comment_segs = [(i, s) for i, s in enumerate(segments) if s.role == "comment" and s.ref]
-    if not comment_segs:
-        return
-
-    # Ưu tiên các bình luận điểm cao / cao trào, cách nhau ít nhất 1 đoạn, xoay vòng toàn kho cục bộ
-    ranked = sorted(
-        comment_segs,
-        key=lambda pair: (
-            score_comment(comments_by_id[pair[1].ref]) if pair[1].ref in comments_by_id else 0.0
-        ),
-        reverse=True,
+    lib_path = Path(library_dir)
+    ws_path = (
+        Path(workspace_dir)
+        if isinstance(workspace_dir, (str, Path))
+        else (lib_path.parent / ".postv_asset_director")
     )
-    max_memes = max(1, min(12, (len(comment_segs) + 2) // 3))
-    assigned_indices: set[int] = set()
-
-    for seg_idx, seg in ranked:
-        if len(assigned_indices) >= max_memes:
-            break
-        # Tránh gắn 2 meme liền kề nhau liên tiếp
-        if (seg_idx - 1) in assigned_indices or (seg_idx + 1) in assigned_indices:
-            continue
-        comment = comments_by_id.get(seg.ref or "")
-        text = comment.text if comment else seg.voice
-        tag = _infer_meme_tag(text)
-        chosen_path = pool.next_meme(preferred_emojis_text=text, preferred_tag=tag)
-        if chosen_path is not None and chosen_path.is_file():
-            seg.meme_id = chosen_path.name
-            seg.meme_pos = "center"
-            assigned_indices.add(seg_idx)
+    director = AssetDirector(lib_path, ws_path, engine="postv")
+    return director.direct_postv_segments(
+        segments,
+        comments_by_id,
+        auto_fetch_online=auto_fetch_online,
+        default_meme_pos="center",
+    )
 
 
 def _step_script(
@@ -1034,17 +999,22 @@ def _step_script(
             PostvSegment(role="comment", card="comment", voice=c_voice, ref=c.id, speaker=c.id)
         )
 
-    comments_by_id = {c.id: c for c in picked_comments}
-    _assign_climax_memes(segments, comments_by_id, getattr(job_manager, "library_dir", None))
-
-    project.segments = segments
-
-    # Giọng đọc: tuỳ chọn voice_id hoặc giọng nhớ gần nhất
     ws_dir = (
         job_manager.storage.workspace_dir
         if hasattr(job_manager.storage, "workspace_dir") and job_manager.storage.workspace_dir
         else None
     )
+    comments_by_id = {c.id: c for c in picked_comments}
+    _assign_climax_memes(
+        segments,
+        comments_by_id,
+        getattr(job_manager, "library_dir", None),
+        workspace_dir=ws_dir,
+    )
+
+    project.segments = segments
+
+    # Giọng đọc: tuỳ chọn voice_id hoặc giọng nhớ gần nhất
     chosen_voice = options.get("voice_id")
     if not chosen_voice and ws_dir:
         try:

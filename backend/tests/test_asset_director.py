@@ -447,3 +447,107 @@ def test_director_report_summary_and_two_video_freshness_no_repeat(tmp_path: Pat
     assert rep2.kept_indices
     # Do cat-shocked vừa dùng ở video 1 (cooldown penalty 0.65), video 2 ưu tiên chọn side-eye
     assert second_memes != first_memes or "side-eye" in second_memes
+
+
+def test_postv_pacing_policy_and_chatting_unchanged() -> None:
+    """Kiểm tra PacingPolicy.for_engine('postv') giữ đúng giới hạn mà không làm gãy 'chatting'."""
+    postv_pol = PacingPolicy.for_engine("postv")
+    assert postv_pol.max_visual_memes == 4
+    assert postv_pol.min_gap_beats >= 3
+    assert postv_pol.min_gap_seconds >= 8.0
+    assert postv_pol.forbid_consecutive is True
+    assert postv_pol.skip_opening_setup is True
+    assert postv_pol.opening_skip_beats >= 1
+
+    chat_pol = PacingPolicy.for_engine("chatting")
+    assert chat_pol.max_visual_memes == 4
+    assert chat_pol.min_gap_seconds == 10.0
+    assert chat_pol.opening_skip_beats == 2
+
+
+def test_director_postv_segments_pacing_and_freshness_no_overlap(tmp_path: Path) -> None:
+    """2 lượt chạy PostV (~12+ đoạn) không trùng meme, bỏ hook, giãn >= 3 nhịp."""
+    import json
+
+    from hbt.postv.models import PostvComment, PostvSegment
+    from hbt.shared.asset_director import AssetDirector
+
+    lib = tmp_path / "library"
+    memes_dir = lib / "memes"
+    memes_dir.mkdir(parents=True)
+    entries = []
+    tags_pool = ["cuoi", "soc", "gian", "khoc", "bat_luc", "cuoi", "soc", "reaction"]
+    for idx in range(1, 9):
+        fname = f"meme-{idx}.mp4"
+        (memes_dir / fname).write_bytes(f"mp4-{idx}".encode())
+        entries.append(
+            {
+                "id": f"meme-{idx}",
+                "file": fname,
+                "title": f"Meme {idx}",
+                "tags": [tags_pool[idx - 1], "reaction"],
+                "source": "local",
+            }
+        )
+    (memes_dir / "index.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    comments = [
+        PostvComment(
+            id=f"c{i}",
+            handle=f"u{i}",
+            text=f"Bình luận số {i} cực kỳ hài hước và bất ngờ quá trời luôn 😂!",
+            likes=300 - i * 20,
+            replies=10 + i,
+        )
+        for i in range(1, 9)
+    ]
+    by_id = {c.id: c for c in comments}
+
+    def _build_segs() -> list[PostvSegment]:
+        segs = [
+            PostvSegment(
+                role="post",
+                card="post",
+                voice="Bài viết mở đầu trên Threads kể câu chuyện văn phòng rất dài.",
+                speaker="post",
+            )
+        ]
+        for idx, c in enumerate(comments):
+            if idx % 2 == 0:
+                segs.append(
+                    PostvSegment(
+                        role="comment",
+                        card="comment",
+                        voice="Và ngay bên dưới bài viết là một góc nhìn khá thú vị:",
+                        ref=c.id,
+                        speaker="narrator",
+                    )
+                )
+            segs.append(
+                PostvSegment(role="comment", card="comment", voice=c.text, ref=c.id, speaker=c.id)
+            )
+        return segs
+
+    ws = tmp_path / "workspace"
+    d1 = AssetDirector(lib, ws, engine="postv")
+    segs1 = _build_segs()
+    rep1 = d1.direct_postv_segments(segs1, by_id, auto_fetch_online=False)
+
+    assert 1 <= rep1.memes_kept <= 4
+    assert 0 not in rep1.kept_visual_indices
+    assert segs1[0].meme_id is None
+    assert all(segs1[i].speaker != "narrator" for i in rep1.kept_visual_indices)
+    for a, b in zip(rep1.kept_visual_indices, rep1.kept_visual_indices[1:], strict=False):
+        assert b - a >= 3
+
+    d2 = AssetDirector(lib, ws, engine="postv")
+    segs2 = _build_segs()
+    rep2 = d2.direct_postv_segments(segs2, by_id, auto_fetch_online=False)
+
+    assert 1 <= rep2.memes_kept <= 4
+    memes1 = {s.meme_id for s in segs1 if s.meme_id}
+    memes2 = {s.meme_id for s in segs2 if s.meme_id}
+    assert memes1 and memes2
+    assert memes1.isdisjoint(memes2)
+    assert rep1.fetched_online_count == 0
+    assert rep2.fetched_online_count == 0

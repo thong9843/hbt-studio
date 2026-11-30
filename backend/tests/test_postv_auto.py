@@ -252,3 +252,114 @@ def test_video_only_post_generates_voice_and_passes_render_problems():
     assert all(s.voice.strip() for s in post_segs)
     assert all("{" not in s.voice and "|" not in s.voice for s in project.segments)
     assert any(s.voice == "Cư dân mạng cũng phải trầm trồ:" for s in project.segments)
+
+
+def test_assign_climax_memes_uses_shared_asset_director_offline(tmp_path: Path):
+    """_assign_climax_memes dùng AssetDirector: đúng trần, giãn nhịp, offline & Freshness."""
+    import inspect
+    import json
+
+    from hbt.postv import auto as auto_mod
+    from hbt.postv.models import PostvSegment
+
+    src = inspect.getsource(auto_mod._assign_climax_memes)
+    assert "RoundRobinMemePool" not in src
+    assert "AssetDirector" in src
+
+    lib = tmp_path / "library"
+    memes_dir = lib / "memes"
+    memes_dir.mkdir(parents=True)
+    entries = []
+    for i in range(1, 9):
+        fname = f"clip-{i}.mp4"
+        (memes_dir / fname).write_bytes(f"mp4-{i}".encode())
+        entries.append(
+            {
+                "id": f"clip-{i}",
+                "file": fname,
+                "title": f"Clip {i}",
+                "tags": ["cuoi", "soc", "reaction"],
+                "source": "local",
+            }
+        )
+    (memes_dir / "index.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    comments = [
+        PostvComment(
+            id=f"c{i}",
+            handle=f"u{i}",
+            text=f"Pha bình luận thứ {i} cực cuốn khiến ai đọc cũng bật cười 😂!",
+            likes=400 - i * 15,
+            replies=12 - i,
+        )
+        for i in range(1, 9)
+    ]
+    by_id = {c.id: c for c in comments}
+
+    def _make_segs() -> list[PostvSegment]:
+        segs = [
+            PostvSegment(
+                role="post",
+                card="post",
+                voice="Bài viết mở đầu trên Threads với rất nhiều tình tiết bất ngờ.",
+                speaker="post",
+            )
+        ]
+        for idx, c in enumerate(comments):
+            if idx % 2 == 0:
+                segs.append(
+                    PostvSegment(
+                        role="comment",
+                        card="comment",
+                        voice="Và đây là lời dẫn tiếp theo cực kỳ thú vị:",
+                        ref=c.id,
+                        speaker="narrator",
+                    )
+                )
+            segs.append(
+                PostvSegment(role="comment", card="comment", voice=c.text, ref=c.id, speaker=c.id)
+            )
+        return segs
+
+    ws = tmp_path / "ws"
+    segs1 = _make_segs()
+    rep1 = auto_mod._assign_climax_memes(
+        segs1, by_id, lib, workspace_dir=ws, auto_fetch_online=False
+    )
+    assert rep1 is not None
+    assert 1 <= rep1.memes_kept <= 4
+    assert segs1[0].meme_id is None
+    assert all(segs1[i].speaker != "narrator" for i in rep1.kept_visual_indices)
+    for a, b in zip(rep1.kept_visual_indices, rep1.kept_visual_indices[1:], strict=False):
+        assert b - a >= 3
+
+    segs2 = _make_segs()
+    rep2 = auto_mod._assign_climax_memes(
+        segs2, by_id, lib, workspace_dir=ws, auto_fetch_online=False
+    )
+    assert rep2 is not None
+    memes1 = {s.meme_id for s in segs1 if s.meme_id}
+    memes2 = {s.meme_id for s in segs2 if s.meme_id}
+    assert memes1 and memes2
+    assert memes1.isdisjoint(memes2)
+
+
+def test_assign_climax_memes_empty_library_offline_safe(tmp_path: Path):
+    """Khi kho memes trống và offline, _assign_climax_memes không raise lỗi."""
+    from hbt.postv.auto import _assign_climax_memes
+    from hbt.postv.models import PostvSegment
+
+    lib = tmp_path / "library"
+    ws = tmp_path / "ws"
+    (lib / "memes").mkdir(parents=True)
+    c1 = PostvComment(
+        id="c1", text="Bình luận hợp lệ siêu dài để test offline an toàn 😂", likes=10
+    )
+    segs = [
+        PostvSegment(role="post", card="post", voice="Bài viết gốc mở đầu", speaker="post"),
+        PostvSegment(role="comment", card="comment", voice=c1.text, ref="c1", speaker="c1"),
+    ]
+    rep = _assign_climax_memes(segs, {"c1": c1}, lib, workspace_dir=ws, auto_fetch_online=False)
+    assert rep is not None
+    assert rep.memes_kept == 0
+    assert all(s.meme_id is None for s in segs)
