@@ -2653,11 +2653,8 @@ class PuppetRig:
 
         if pose == "guide_step_count":
             count_pulse = 0.5 - 0.5 * math.cos(2.0 * math.pi * progress * 2.0)
-            step_lift = (
-                (-7.0 - 6.5 * count_pulse) * beat_drive * amp_scale
-                - slow_lift * 0.6
-                - peak_lift
-            )
+            base_step = (-7.0 - 6.5 * count_pulse) * beat_drive * amp_scale
+            step_lift = base_step - slow_lift * 0.6 - peak_lift
             head_deg = -1.4 + 1.6 * count_pulse + 1.6 * peak_pulse
             torso_deg = 1.2 * lean_sign + cadence_sway * 0.70
             if lead_left:
