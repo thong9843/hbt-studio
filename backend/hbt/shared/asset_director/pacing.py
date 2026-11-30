@@ -5,11 +5,13 @@ from __future__ import annotations
 from hbt.shared.asset_director.models import BeatCue, PacingPolicy
 
 ROLE_WEIGHTS: dict[str, int] = {
-    "punchline": 5,
-    "twist": 4,
-    "reaction": 4,
-    "build": 2,
-    "setup": 1,
+    "punchline": 6,
+    "twist": 5,
+    "turn": 3,
+    "reaction": 3,
+    "outro": 2,
+    "build": 1,
+    "setup": 0,
 }
 
 DEFAULT_BEAT_SECONDS = 2.5
@@ -44,10 +46,16 @@ class PacingGovernor:
     ) -> int:
         if total_beats <= 0:
             return 0
-        msg_cap = max(2, int(total_beats * self.policy.visual_ratio_cap))
+        msg_cap = max(
+            1,
+            min(
+                self.policy.max_visual_memes,
+                int(total_beats * self.policy.visual_ratio_cap + 1e-9),
+            ),
+        )
         if est_duration_sec is not None and est_duration_sec > 0:
             dur_target = max(
-                2,
+                1,
                 min(
                     self.policy.max_visual_memes,
                     round(est_duration_sec / max(8.0, self.policy.target_seconds_per_meme)),
@@ -57,10 +65,12 @@ class PacingGovernor:
         return min(self.policy.max_visual_memes, msg_cap)
 
     def _is_skipped_opening(self, cue: BeatCue) -> bool:
-        if not self.policy.skip_opening_setup or cue.index != 0:
+        if not self.policy.skip_opening_setup:
             return False
         role = (cue.beat_role or "setup").strip().lower()
-        return role == "setup"
+        if role == "setup":
+            return True
+        return cue.index < self.policy.opening_skip_beats
 
     def _fits_gaps(
         self,
@@ -122,6 +132,7 @@ class PacingGovernor:
         ranked = sorted(
             primary,
             key=lambda c: (
+                (c.beat_role or "").strip().lower() in ("twist", "punchline"),
                 c.intensity,
                 ROLE_WEIGHTS.get((c.beat_role or "").strip().lower(), 1),
                 _spread_bonus(c.index, n),
@@ -137,38 +148,6 @@ class PacingGovernor:
             t_cur = _est_time(cue, all_zero_t)
             if self._fits_gaps(cue, t_cur, kept):
                 kept.append((cue.index, t_cur))
-
-        # Nếu chưa đạt mục tiêu thời lượng, bổ sung các tin intensity == 3 có meme_query đều nhịp
-        if len(kept) < limit:
-            kept_indices = {k_idx for k_idx, _ in kept}
-            secondary = [
-                c
-                for c in cues
-                if c.index not in kept_indices
-                and not self._is_skipped_opening(c)
-                and bool((c.meme_query or "").strip())
-                and c.intensity == 3
-            ]
-            while len(kept) < limit and secondary:
-                best_cand: BeatCue | None = None
-                best_key: tuple[float, int, float] = (-1.0, -1, -1.0)
-                for c in secondary:
-                    t_cur = _est_time(c, all_zero_t)
-                    if not self._fits_gaps(c, t_cur, kept):
-                        continue
-                    min_dist = min(abs(t_cur - k_t) for _, k_t in kept) if kept else est_total_dur
-                    key = (
-                        min_dist,
-                        ROLE_WEIGHTS.get((c.beat_role or "").strip().lower(), 1),
-                        -float(c.index),
-                    )
-                    if key > best_key:
-                        best_key = key
-                        best_cand = c
-                if best_cand is None:
-                    break
-                kept.append((best_cand.index, _est_time(best_cand, all_zero_t)))
-                secondary = [c for c in secondary if c.index != best_cand.index]
 
         return sorted(idx for idx, _ in kept)
 
