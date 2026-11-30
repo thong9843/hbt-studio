@@ -371,6 +371,19 @@ def _is_avatar_url(url: str) -> bool:
     return "profile" in low or "t51.2885-19" in low or "s150x150" in low or "150x150" in low
 
 
+def _is_non_content_og_image(url: str) -> bool:
+    low = url.lower()
+    return _is_avatar_url(url) or "static.cdninstagram.com" in low or "/rsrc.php/" in low
+
+
+def _media_dedup_key(url: str) -> str:
+    try:
+        name = Path(urlparse(url).path.rstrip("/")).name.lower()
+        return name if "." in name else url
+    except Exception:
+        return url
+
+
 def _best_candidate_url(image_versions2: Any) -> str | None:
     if not isinstance(image_versions2, dict):
         return None
@@ -419,12 +432,19 @@ def _node_media_urls(node: dict[str, Any]) -> list[str]:
     """Trích xuất ảnh, GIF và video (.mp4) đính kèm trên 1 node bài viết/bình luận Threads."""
     urls: list[str] = []
 
+    seen_keys: set[str] = set()
+
     def _add(u: str | None) -> None:
         if not u or not isinstance(u, str):
             return
         clean = u.replace("\\/", "/").strip()
-        if clean.startswith("http") and not _is_avatar_url(clean) and clean not in urls:
-            urls.append(clean)
+        if not clean.startswith("http") or _is_avatar_url(clean) or clean in urls:
+            return
+        key = _media_dedup_key(clean)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        urls.append(clean)
 
     carousel = node.get("carousel_media")
     if isinstance(carousel, list) and carousel:
@@ -465,12 +485,19 @@ def _extract_post_media_urls_from_blobs(
         }
     )
 
+    seen_keys: set[str] = set()
+
     def _add(u: str | None) -> None:
         if not u or not isinstance(u, str):
             return
         clean = u.replace("\\/", "/").strip()
-        if clean.startswith("http") and not _is_avatar_url(clean) and clean not in urls:
-            urls.append(clean)
+        if not clean.startswith("http") or _is_avatar_url(clean) or clean in urls:
+            return
+        key = _media_dedup_key(clean)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        urls.append(clean)
 
     def _walk_media(node: Any) -> None:
         if isinstance(node, dict):
@@ -499,11 +526,8 @@ def _extract_post_media_urls_from_blobs(
                     if "640x640" not in u:
                         _add(u)
 
-    if not urls and og_img:
+    if not urls and og_img and not _is_non_content_og_image(og_img):
         _add(og_img)
-    elif og_img and not _is_avatar_url(og_img):
-        if og_img not in urls and "640x640" not in og_img:
-            urls.insert(0, og_img)
 
     return urls
 

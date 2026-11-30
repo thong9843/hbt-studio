@@ -29,7 +29,6 @@ from hbt.pipeline.ffutil import (
     measure_lufs,
     media_duration,
     probe,
-    run_ffmpeg,
 )
 from hbt.pipeline.render import (
     OUTRO_FILE,
@@ -59,6 +58,12 @@ from hbt.postv.card import load_template
 from hbt.postv.censor import CensorMatcher, compile_censor
 from hbt.postv.models import PostvProject
 from hbt.sensitive import SensitiveWords
+from hbt.shared.ffmpeg_utils import (
+    FFMPEG_ENCODE_CLAMP,
+    FFMPEG_RESOURCE_CLAMP,
+    WINDOWS_LOW_PRIO_FLAGS,
+    run_ffmpeg_low_prio,
+)
 
 POSTV_VERSION = hashlib.sha1(
     (
@@ -75,6 +80,22 @@ POSTV_FFMPEG_THREADS = 2
 POSTV_FINAL_PRESET = "veryfast"
 POSTV_FINAL_CRF = 22
 POSTV_MAX_MUXING_QUEUE = 512
+MEME_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+MEME_ANIM_IMAGE_EXTS = frozenset({".gif"})
+MEME_AUDIO_VOLUME = 0.65
+
+
+def _encode_clamp_args(preset: str, crf: int) -> list[str]:
+    """Dựng danh sách cờ mã hoá libx264 từ `FFMPEG_ENCODE_CLAMP`, giữ kẹp luồng & lookahead."""
+    args = list(FFMPEG_ENCODE_CLAMP)
+    for flag, val in (
+        ("-preset", str(preset)),
+        ("-crf", str(crf)),
+        ("-x264-params", "threads=2:lookahead_threads=1:sync-lookahead=0:rc-lookahead=10"),
+    ):
+        if flag in args:
+            args[args.index(flag) + 1] = val
+    return args
 
 
 def postv_outro_clip(fps: int, brand_dir: Path) -> Path:
@@ -116,6 +137,74 @@ def voiced_segments(project: PostvProject):
     return [s for s in project.segments if s.voice.strip() and parse_voice(s.voice)]
 
 
+def _resolve_postv_meme_file(library_dir: Path | None, meme_id: str | None) -> Path | None:
+    """Phân giải `meme_id` (clip phông xanh `.mp4/.mov/.webm` hoặc ảnh/GIF tĩnh)."""
+    if not meme_id or not str(meme_id).strip() or library_dir is None:
+        return None
+    from hbt.chatting.stickers import resolve_meme_or_sticker_path
+    from hbt.postv.memes import resolve_meme_file
+
+    found = resolve_meme_file(library_dir, meme_id)
+    if found is not None and found.is_file():
+        return found
+    return resolve_meme_or_sticker_path(library_dir, str(meme_id))
+
+
+def _resolve_segment_memes(
+    segs,
+    project: PostvProject,
+    library_dir: Path | None,
+) -> tuple[dict[int, tuple[Path, float, float, str, bool]], dict[int, float]]:
+    """Ánh xạ mọi đoạn có lời (`seg.voice`) hoặc media đính kèm và gắn `meme_id` hợp lệ."""
+    from hbt.chatting.stickers import get_meme_metadata
+    from hbt.postv.timeline import resolve_meme_cutin_duration
+
+    resolved_memes: dict[int, tuple[Path, float, float, str, bool]] = {}
+    meme_durations: dict[int, float] = {}
+    comments_by_id = {c.id: c for c in project.comments}
+
+    for k, seg in enumerate(segs):
+        seg_voice = (getattr(seg, "voice", "") or getattr(seg, "text", "") or "").strip()
+        if seg.role == "post" or seg.card == "post":
+            seg_media = project.post.media
+        elif seg.ref and seg.ref in comments_by_id:
+            seg_media = comments_by_id[seg.ref].media
+        else:
+            seg_media = getattr(seg, "media", None) or []
+        if not seg_voice and not [m for m in seg_media if m]:
+            continue
+
+        m_id = getattr(seg, "meme_id", None)
+        if not m_id:
+            continue
+        m_file = _resolve_postv_meme_file(library_dir, m_id)
+        if m_file is None or not m_file.is_file():
+            continue
+
+        ext = m_file.suffix.lower()
+        if ext in (MEME_IMAGE_EXTS | MEME_ANIM_IMAGE_EXTS):
+            ss_start = 0.0
+            cutin_dur = resolve_meme_cutin_duration(library_dir, str(m_id))
+            needs_loop = True
+        else:
+            meta = get_meme_metadata(library_dir, m_file.name) if library_dir is not None else {}
+            ss_start = float(meta.get("start_time", 0.0))
+            cutin_dur = resolve_meme_cutin_duration(library_dir, m_file.name)
+            try:
+                m_info = probe(m_file)
+                m_file_dur = float(m_info.get("format", {}).get("duration", 3.0))
+            except Exception:
+                m_file_dur = 3.0
+            avail_file = max(0.5, m_file_dur - ss_start) if m_file_dur > ss_start else m_file_dur
+            needs_loop = avail_file + 0.05 < cutin_dur
+
+        m_pos = getattr(seg, "meme_pos", None) or "bottom_right"
+        resolved_memes[k] = (m_file, cutin_dur, ss_start, m_pos, needs_loop)
+        meme_durations[k] = cutin_dur
+
+    return resolved_memes, meme_durations
+
+
 def _run_with_progress(cmd: list[str], total: float, on_frac, partial: Path) -> None:
     """Chạy ffmpeg, đọc `-progress` để báo tiến độ; huỷ thì kill và xoá file dở."""
     with tempfile.TemporaryFile() as err:
@@ -126,6 +215,7 @@ def _run_with_progress(cmd: list[str], total: float, on_frac, partial: Path) -> 
             text=True,
             encoding="utf-8",
             errors="replace",
+            creationflags=WINDOWS_LOW_PRIO_FLAGS,
         )
         token = cancel.current()
         if token is not None:
@@ -186,39 +276,73 @@ def compose_postv(
 ) -> None:
     """Một lệnh ffmpeg: nền + thẻ + meme + phụ đề → thân; xfade 0,5 s với outro."""
     scale = width / 1080
-    inputs: list[str | Path] = ["-i", bg, "-f", "concat", "-safe", "0", "-i", caption_concat]
+    inputs: list[str | Path] = [
+        "-threads",
+        "1",
+        "-i",
+        bg,
+        "-threads",
+        "1",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        caption_concat,
+    ]
     # Đệm khung nền 1s cuối phòng trường hợp clip nền hụt vài mili-giây gây chớp đen khi xfade outro
     graph = [f"[0:v]fps={fps},setsar=1,tpad=stop_mode=clone:stop_duration=1[b0]"]
     prev, index = "b0", 2
     for k, (concat, asset, span, timing) in enumerate(cards):
-        inputs += ["-f", "concat", "-safe", "0", "-i", concat]
+        inputs += ["-threads", "1", "-f", "concat", "-safe", "0", "-i", concat]
         graph += cardfx.card_chain(
             index, f"c{k}", asset, span, timing, tpl, fps, scale, prev, f"b{k + 1}"
         )
         prev, index = f"b{k + 1}", index + 1
 
-    # Chèn các meme phông xanh (chroma keying) chạy độc lập trong khoảng dừng TTS
+    # Chèn các meme (clip phông xanh hoặc ảnh tĩnh/GIF) chạy độc lập trong khoảng dừng TTS
     for m_idx, m_item in enumerate(memes or []):
-        m_path, m_start, m_dur, m_pos = m_item[0], m_item[1], m_item[2], m_item[3]
+        m_path, m_start, m_dur, m_pos = Path(m_item[0]), m_item[1], m_item[2], m_item[3]
         ss_start = float(m_item[4]) if len(m_item) >= 5 else 0.0
         loop_tail = ["-stream_loop", "-1"] if len(m_item) >= 6 and m_item[5] else []
-        if ss_start > 0:
-            inputs += [*loop_tail, "-ss", f"{ss_start:.2f}", "-t", f"{m_dur:.2f}", "-i", m_path]
+        ext = m_path.suffix.lower()
+        if ext in MEME_IMAGE_EXTS:
+            inputs += ["-loop", "1", "-t", f"{m_dur:.2f}", "-i", m_path]
+            chroma = ""
+        elif ext in MEME_ANIM_IMAGE_EXTS:
+            inputs += ["-ignore_loop", "0", "-t", f"{m_dur:.2f}", "-i", m_path]
+            chroma = ""
         else:
-            inputs += [*loop_tail, "-t", f"{m_dur:.2f}", "-i", m_path]
+            if ss_start > 0:
+                inputs += [
+                    "-threads",
+                    "1",
+                    *loop_tail,
+                    "-ss",
+                    f"{ss_start:.2f}",
+                    "-t",
+                    f"{m_dur:.2f}",
+                    "-i",
+                    m_path,
+                ]
+            else:
+                inputs += ["-threads", "1", *loop_tail, "-t", f"{m_dur:.2f}", "-i", m_path]
+            chroma = "colorkey=0x00FF00:0.35:0.15,"
         if m_pos == "center":
-            m_w = round(720 * scale)
+            m_w, m_h = round(720 * scale), round(900 * scale)
             pos_expr = "x=(W-w)/2:y=(H-h)/2"
         elif m_pos == "bottom_center":
-            m_w = round(420 * scale)
+            m_w, m_h = round(420 * scale), round(520 * scale)
             pos_expr = f"x=(W-w)/2:y=H-h-{round(220 * scale)}"
         else:  # bottom_right
-            m_w = round(420 * scale)
+            m_w, m_h = round(420 * scale), round(520 * scale)
             pos_expr = f"x=W-w-{round(36 * scale)}:y=H-h-{round(220 * scale)}"
 
+        # Scale xuống kích thước hiển thị trước khi chuyển RGBA/colorkey để tiết kiệm CPU/RAM
         graph.append(
-            f"[{index}:v]fps={fps},setsar=1,format=rgba,colorkey=0x00FF00:0.35:0.15,"
-            f"scale={m_w}:-2:flags=lanczos,setpts=PTS-STARTPTS+{m_start:.4f}/TB[m{m_idx}]"
+            f"[{index}:v]fps={fps},setsar=1,"
+            f"scale={m_w}:{m_h}:force_original_aspect_ratio=decrease:flags=bilinear,"
+            f"format=rgba,{chroma}setpts=PTS-STARTPTS+{m_start:.4f}/TB[m{m_idx}]"
         )
         graph.append(
             f"[{prev}][m{m_idx}]overlay={pos_expr}:enable='between(t,{m_start:.4f},"
@@ -244,7 +368,7 @@ def compose_postv(
         f"[{ov_label}]fps={fps},trim=end_frame={frames},setpts=PTS-STARTPTS,format=yuv420p[body]"
     )
     if outro_clip is not None:
-        inputs += ["-i", outro_clip]
+        inputs += ["-threads", "1", "-i", outro_clip]
         graph.append(
             f"[{index}:v]fps={fps},scale={width}:{height}:flags=lanczos,setsar=1,"
             "format=yuv420p,setpts=PTS-STARTPTS[o]"
@@ -261,14 +385,13 @@ def compose_postv(
     partial = out.with_name(out.stem + ".part.mp4")
     cmd = [
         ffmpeg_exe(), "-hide_banner", "-v", "error", "-y",
-        "-threads", str(POSTV_FFMPEG_THREADS),
-        "-filter_threads", str(POSTV_FFMPEG_THREADS),
-        "-filter_complex_threads", str(POSTV_FFMPEG_THREADS),
+        *FFMPEG_RESOURCE_CLAMP,
+        "-filter_complex_threads", "1",
         *map(str, inputs),
         "-filter_complex", ";".join(graph), "-map", "[v]", "-map", f"{index}:a", "-r", str(fps),
-        "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-profile:v", "high",
-        "-g", str(2 * fps), "-max_muxing_queue_size", str(POSTV_MAX_MUXING_QUEUE),
-        "-c:a", "aac", "-b:a", audio_bitrate,
+        *_encode_clamp_args(preset, crf),
+        "-profile:v", "high", "-pix_fmt", "yuv420p", "-g", str(2 * fps),
+        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", audio_bitrate,
         "-shortest", "-movflags", "+faststart", str(partial),
     ]  # fmt: skip
     out.with_name("compose.txt").write_text(  # để xem lại khi lỗi (không phải kết quả dựng)
@@ -445,46 +568,13 @@ def _render_postv(
     if total >= LONG_SECONDS:
         warn(f"Video dài {total:.0f} s, nên dưới {LONG_SECONDS:.0f} s (3 phút)")
 
-    from hbt.chatting.stickers import extract_meme_audio, get_meme_metadata
-    from hbt.postv.memes import resolve_meme_file
+    from hbt.chatting.stickers import extract_meme_audio
     from hbt.postv.timeline import (
         pad_voice_wav_for_memes,
         plan_meme_cutin_and_card_starts,
-        resolve_meme_cutin_duration,
     )
 
-    resolved_memes: dict[int, tuple[Path, float, float, str, bool]] = {}
-    meme_durations: dict[int, float] = {}
-    last_meme_idx = -3
-    for k, seg in enumerate(segs):
-        # Loại bỏ segment rỗng (không có chữ và không có media hợp lệ)
-        seg_text = (getattr(seg, "text", "") or "").strip()
-        seg_media = [m for m in (getattr(seg, "media", None) or []) if m]
-        if not seg_text and not seg_media:
-            continue
-        # Giới hạn mật độ meme: tối đa 1 meme / 2-3 đoạn, giữ đúng thứ tự kịch bản
-        if k - last_meme_idx < 2:
-            continue
-        m_id = getattr(seg, "meme_id", None)
-        if not m_id:
-            continue
-        m_file = resolve_meme_file(library_dir, m_id)
-        if m_file is None or not m_file.is_file():
-            continue
-        meta = get_meme_metadata(library_dir, m_file.name)
-        ss_start = float(meta.get("start_time", 0.0))
-        cutin_dur = resolve_meme_cutin_duration(library_dir, m_file.name)
-        try:
-            m_info = probe(m_file)
-            m_file_dur = float(m_info.get("format", {}).get("duration", 3.0))
-        except Exception:
-            m_file_dur = 3.0
-        avail_file = max(0.5, m_file_dur - ss_start) if m_file_dur > ss_start else m_file_dur
-        needs_loop = avail_file + 0.05 < cutin_dur
-        m_pos = getattr(seg, "meme_pos", "center")
-        resolved_memes[k] = (m_file, cutin_dur, ss_start, m_pos, needs_loop)
-        meme_durations[k] = cutin_dur
-        last_meme_idx = k
+    resolved_memes, meme_durations = _resolve_segment_memes(segs, project, library_dir)
 
     if meme_durations:
         padded_wav = build / "voice_meme_padded.wav"
@@ -586,15 +676,19 @@ def _render_postv(
     rep.say(f"{len(cards)} thẻ")
     gc.collect()
 
-    # ---- 6b. Memes phông xanh (cắt âm thanh chuẩn + 0.3s lặng) & SFX chuyển thẻ / nhấn mạnh
+    # ---- 6b. Memes (phông xanh & ảnh tĩnh/GIF) + SFX chuyển thẻ / nhấn mạnh
     meme_items: list[tuple[Path, float, float, str, float, bool]] = []
     for k, (m_file, _cutin_dur, ss_start, m_pos, needs_loop) in resolved_memes.items():
         win = meme_windows.get(k)
         if win is None:
             continue
         m_start, m_dur = win.start, win.duration
+        if partial and m_start >= partial:
+            continue
         meme_items.append((m_file, m_start, m_dur, m_pos, ss_start, needs_loop))
 
+        if m_file.suffix.lower() in (MEME_IMAGE_EXTS | MEME_ANIM_IMAGE_EXTS):
+            continue
         m_raw = build / "memes" / f"m_{k}_{m_file.stem}_raw.wav"
         if not (m_raw.is_file() and m_raw.stat().st_size > 1000):
             extract_meme_audio(m_file, m_raw, start_time=ss_start, max_duration=m_dur)
@@ -602,9 +696,9 @@ def _render_postv(
             m_clean = build / "memes" / f"m_{k}_{m_file.stem}_{round(m_dur, 2):.2f}.wav"
             try:
                 _postv_audio.prepare_sfx_clip(m_raw, m_clean, max_duration=m_dur, fade_out=0.12)
-                sfx.append((m_clean, m_start, 0.85))
+                sfx.append((m_clean, m_start, MEME_AUDIO_VOLUME))
             except Exception:
-                sfx.append((m_raw, m_start, 0.85))
+                sfx.append((m_raw, m_start, MEME_AUDIO_VOLUME))
     if meme_items:
         rep.say(f"{len(meme_items)} meme cut-in pause (không đè TTS)")
 
@@ -867,7 +961,8 @@ def _make_covers(
     else:
         source = build / "cover_frame.png"
         try:
-            run_ffmpeg([
+            run_ffmpeg_low_prio([
+                *FFMPEG_RESOURCE_CLAMP,
                 "-ss", f"{min(3.0, total / 2):.2f}", "-i", bg, "-frames:v", "1", source,
             ])  # fmt: skip
         except FFmpegError as e:

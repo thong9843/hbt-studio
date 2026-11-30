@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from hbt.postv.censor import CensorMatcher, find_censor_hits
 from hbt.postv.counts import format_count
+from hbt.shared.pillow_utils import load_cached_font
 
 FONT_DIR = Path(__file__).resolve().parent.parent / "fonts"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
@@ -41,8 +42,8 @@ def _rgb(hex_color: str) -> tuple[int, int, int]:
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
 
 
-def _font(name: str, size: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(str(FONT_DIR / name), size)
+def _font(name: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    return load_cached_font(FONT_DIR / name, size)
 
 
 @dataclass
@@ -206,7 +207,7 @@ def _round_image(im: Image.Image, size: tuple[int, int], radius: int) -> Image.I
     return rgba
 
 
-def _load_media_images(paths: Sequence[Path | str] | None, limit: int = 4) -> list[Image.Image]:
+def _load_media_images(paths: Sequence[Path | str] | None, limit: int = 1) -> list[Image.Image]:
     loaded: list[Image.Image] = []
     if not paths:
         return loaded
@@ -225,38 +226,23 @@ def _load_media_images(paths: Sequence[Path | str] | None, limit: int = 4) -> li
     return loaded
 
 
-def _build_media_block(images: list[Image.Image], max_w: int, max_h: int) -> Image.Image | None:
-    """Tạo khối ảnh đính kèm (căn giữa, bo góc 16px, max 840x550, giữ nguyên aspect ratio)."""
+def _build_media_block(images: Sequence[Image.Image], max_w: int, max_h: int) -> Image.Image | None:
+    """Tạo khối 1 ảnh trọng tâm duy nhất (căn giữa, bo góc 16px, max 840x550, giữ aspect ratio)."""
     if not images:
         return None
     max_w = min(max_w, 840)
     max_h = min(max_h, 550)
     if max_w < 80 or max_h < 80:
         return None
-    if len(images) == 1:
-        im = images[0]
-        scale = min(max_w / max(im.width, 1), max_h / max(im.height, 1))
-        tw = max(int(round(im.width * scale)), 2)
-        th = max(int(round(im.height * scale)), 2)
-        resized = im.resize((tw, th), Image.LANCZOS)
+    im = images[0]
+    scale = min(max_w / max(im.width, 1), max_h / max(im.height, 1))
+    tw = max(int(round(im.width * scale)), 2)
+    th = max(int(round(im.height * scale)), 2)
+    resized = im.resize((tw, th), Image.LANCZOS)
+    try:
         return _round_image(resized, (tw, th), radius=16)
-
-    gap = 12
-    cols = 2
-    rows = (len(images) + 1) // 2
-    tile_w = (max_w - gap) // cols
-    tile_h = min(int(tile_w * 0.85), max((max_h - gap * (rows - 1)) // rows, 90))
-    total_w = tile_w * cols + gap
-    total_h = tile_h * rows + gap * (rows - 1)
-    block = Image.new("RGBA", (total_w, total_h), (0, 0, 0, 0))
-    for idx, im in enumerate(images[:4]):
-        r, col = divmod(idx, cols)
-        fitted = ImageOps.fit(im, (tile_w, tile_h), method=Image.LANCZOS)
-        tile = _round_image(fitted, (tile_w, tile_h), radius=16)
-        fitted.close()
-        block.alpha_composite(tile, (col * (tile_w + gap), r * (tile_h + gap)))
-        tile.close()
-    return block
+    finally:
+        resized.close()
 
 
 def _canvas(tpl: dict) -> Image.Image:

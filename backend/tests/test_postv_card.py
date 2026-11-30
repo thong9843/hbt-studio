@@ -405,3 +405,105 @@ def test_card_media_respects_840x550_fit_and_comment_images(tmp_path):
     c_no_img, low_no_img = render_card("viewer", "", "Kèm ảnh minh hoạ đây nè!")
     assert bbox(c_card)[3] > low_no_img + 150
     assert diff(c_no_img, c_card) is not None
+
+
+def test_single_hero_image_ignores_grid_even_with_four_media_files(tmp_path):
+    from hbt.postv.card import _build_media_block
+
+    im1 = Image.new("RGB", (1200, 800), (240, 120, 30))
+    im2 = Image.new("RGB", (800, 800), (220, 20, 20))
+    im3 = Image.new("RGB", (800, 800), (20, 200, 40))
+    im4 = Image.new("RGB", (800, 800), (30, 80, 240))
+    block_one = _build_media_block([im1], 864, 550)
+    block_four = _build_media_block([im1, im2, im3, im4], 864, 550)
+    assert block_one is not None and block_four is not None
+    assert block_one.size == block_four.size
+    assert diff(block_one, block_four) is None
+    assert count_color(block_four, (220, 20, 20, 255)) == 0
+    assert count_color(block_four, (20, 200, 40, 255)) == 0
+    assert count_color(block_four, (30, 80, 240, 255)) == 0
+
+    paths = [tmp_path / f"img_{i}.png" for i in range(1, 5)]
+    for im, p in zip((im1, im2, im3, im4), paths, strict=True):
+        im.save(p)
+    single_card, single_low = render_card(
+        "user_a", "1h", "Một ảnh trọng tâm.", media_paths=[paths[0]]
+    )
+    four_card, four_low = render_card("user_a", "1h", "Một ảnh trọng tâm.", media_paths=paths)
+    assert single_low == four_low
+    assert diff(single_card, four_card) is None
+
+    # Nếu ảnh đầu bị thiếu thì rơi về ảnh hợp lệ đầu tiên thay vì chia lưới
+    fallback_card, _ = render_card(
+        "user_a", "1h", "Một ảnh trọng tâm.", media_paths=[tmp_path / "missing.png", *paths[1:]]
+    )
+    second_only, _ = render_card("user_a", "1h", "Một ảnh trọng tâm.", media_paths=[paths[1]])
+    assert diff(fallback_card, second_only) is None
+
+
+def test_card_uses_shared_font_cache_not_direct_truetype():
+    from pathlib import Path
+
+    from hbt.postv import card as card_mod
+
+    f1 = card_mod._font("BeVietnamPro-Bold.ttf", 38)
+    f2 = card_mod._font("BeVietnamPro-Bold.ttf", 38)
+    assert f1 is f2
+    card_src = Path(card_mod.__file__).read_text(encoding="utf-8")
+    assert "ImageFont.truetype(" not in card_src
+
+
+def test_threads_og_image_is_fallback_only_when_content_images_exist():
+    import json
+
+    from hbt.postv.threads import _extract_post_media_urls_from_blobs
+
+    blob = json.dumps(
+        {
+            "carousel_media": [
+                {
+                    "image_versions2": {
+                        "candidates": [
+                            {
+                                "url": "https://scontent.cdninstagram.com/v/hero_hd.jpg?stp=dst-jpg",
+                                "width": 1080,
+                                "height": 1350,
+                            }
+                        ]
+                    }
+                },
+                {
+                    "image_versions2": {
+                        "candidates": [
+                            {
+                                "url": "https://scontent.cdninstagram.com/v/hero_hd.jpg?stp=s640",
+                                "width": 640,
+                                "height": 800,
+                            },
+                            {
+                                "url": "https://scontent.cdninstagram.com/v/second_hd.jpg",
+                                "width": 1080,
+                                "height": 1080,
+                            },
+                        ]
+                    }
+                },
+            ]
+        }
+    )
+    og_thumb = "https://scontent.cdninstagram.com/v/og_thumb.jpg"
+    urls = _extract_post_media_urls_from_blobs([blob], og_img=og_thumb)
+    assert urls == [
+        "https://scontent.cdninstagram.com/v/hero_hd.jpg?stp=dst-jpg",
+        "https://scontent.cdninstagram.com/v/second_hd.jpg",
+    ]
+    assert og_thumb not in urls
+
+    # Fallback khi bài không trích được ảnh nội dung thật từ JSON, đồng thời bỏ qua logo tĩnh
+    assert _extract_post_media_urls_from_blobs([], og_img=og_thumb) == [og_thumb]
+    assert (
+        _extract_post_media_urls_from_blobs(
+            [], og_img="https://static.cdninstagram.com/rsrc.php/v3/threads_logo.png"
+        )
+        == []
+    )
