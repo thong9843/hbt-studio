@@ -39,6 +39,9 @@ class ChatTimeline:
 
 MAX_VIDEO_DURATION_S = 300.0  # Trần thời lượng tối đa 5 phút
 VIDEO_MEME_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".gif"}
+POP_IN_DURATION_S = 0.26
+POP_IN_START_SCALE = 0.78
+END_HOLD_DURATION_S = 1.2
 
 
 def compute_meme_duration(
@@ -113,17 +116,24 @@ def build_timeline(
 
     last_visible = 0
     for idx, msg in enumerate(doc.messages):
-        # Dừng thêm tin nếu đã chạm trần thời lượng (chừa 1.5s cuối)
-        if cur_time >= max(2.0, ceiling - 1.5):
-            break
-        last_visible = idx + 1
         char = char_map.get(msg.from_)
         is_right = (char.side == "right") if char else False
         wav_path, wav_dur = dur_map.get(idx, (Path(""), 1.0))
         msg_text = getattr(msg, "display_text", None) or msg.text
+        is_trans = is_scene_transition(msg_text)
+
+        # Dừng thêm tin nếu vượt trần (luôn chừa đủ END_HOLD_DURATION_S = 1.2s cuối)
+        est_msg = (
+            1.6
+            if is_trans
+            else ((0.6 if not is_right else 0.0) + POP_IN_DURATION_S + wav_dur + 0.34)
+        )
+        if idx > 0 and (cur_time + est_msg) > max(2.0, ceiling - END_HOLD_DURATION_S):
+            break
+        last_visible = idx + 1
 
         # 1. Trường hợp chuyển cảnh ngoặc đơn (5 phút sau), (10 phút sau tại nhà vệ sinh)...
-        if is_scene_transition(msg_text):
+        if is_trans:
             trans_dur = 1.3
             states.append(
                 TimelineState(
@@ -165,17 +175,17 @@ def build_timeline(
             )
             cur_time += 0.6
 
-        # Xuất hiện tin nhắn dịu 60fps: 0.40s (Cubic Ease-Out, scale 0.97 -> 1.0, slide +22px -> 0)
+        # Xuất hiện tin nhắn chuẩn iOS 60fps: 0.26s (scale 0.78 -> 1.02 -> 1.0 từ góc dưới)
         states.append(
             TimelineState(
                 start_time=cur_time,
-                duration=0.40,
+                duration=POP_IN_DURATION_S,
                 visible_count=idx + 1,
-                scale_last_msg=0.97,
+                scale_last_msg=POP_IN_START_SCALE,
                 show_seen=False,
             )
         )
-        cur_time += 0.40
+        cur_time += POP_IN_DURATION_S
 
         # Đọc tin nhắn: wav_dur
         if wav_path.is_file():
@@ -238,19 +248,19 @@ def build_timeline(
             )
             cur_time += 0.34
 
-    # Giữ màn hình cuối 1.5s
+    # Đệm giữ khung cuối +1.2s để người xem kịp đọc hết tin nhắn cuối
     states.append(
         TimelineState(
             start_time=cur_time,
-            duration=1.5,
+            duration=END_HOLD_DURATION_S,
             visible_count=last_visible or len(doc.messages),
             show_seen=True,
         )
     )
-    cur_time += 1.5
+    cur_time += END_HOLD_DURATION_S
 
     return ChatTimeline(
-        total_duration=round(min(ceiling, cur_time), 3),
+        total_duration=round(min(MAX_VIDEO_DURATION_S, cur_time), 3),
         states=states,
         audio_events=audio_events,
     )

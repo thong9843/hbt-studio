@@ -93,3 +93,27 @@ def test_resolve_meme_sticker_webp_and_sfx_paths(tmp_path: Path) -> None:
     cutins = [s for s in tl.states if s.is_meme_cutin]
     assert len(cutins) == 1
     assert cutins[0].duration == 1.5
+
+
+def test_timeline_preserves_end_hold_1_2s_even_near_ceiling(tmp_path: Path) -> None:
+    from hbt.chatting.timeline import END_HOLD_DURATION_S, POP_IN_DURATION_S
+
+    wav = tmp_path / "voice.wav"
+    wav.write_bytes(b"RIFF")
+    doc = ChatDoc(
+        title="Test end hold",
+        target_duration_s=30.0,
+        characters=[
+            Character(id="me", name="Tôi", side="right"),
+            Character(id="a", name="Nam", side="left"),
+        ],
+        messages=[Message(from_="a" if i % 2 == 0 else "me", text=f"Tin {i}") for i in range(16)],
+    )
+    voices = [(i, wav, 2.0) for i in range(16)]
+    tl = build_timeline(doc, voices, max_duration=30.0)
+    assert tl.states[-1].duration == END_HOLD_DURATION_S
+    pop_states = [s for s in tl.states if s.scale_last_msg < 1.0]
+    assert pop_states and all(s.duration == POP_IN_DURATION_S for s in pop_states)
+    assert tl.audio_events
+    last_audio_end = max(e.start_time + e.duration for e in tl.audio_events)
+    assert tl.total_duration - last_audio_end >= END_HOLD_DURATION_S - 0.01
