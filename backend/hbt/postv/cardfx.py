@@ -14,12 +14,13 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
 from hbt.pipeline import cache
 from hbt.postv import card as _card
-from hbt.postv.card import render_project_card
+from hbt.postv.card import MediaHole, render_project_card_with_media
 from hbt.postv.censor import CensorMatcher
 from hbt.postv.models import PostvProject, PostvSegment
 
@@ -93,6 +94,8 @@ class CardAsset:
     y: int
     w: int
     h: int
+    video_media: Path | None = None
+    video_box: tuple[int, int, int, int] | None = None  # (rx, ry, w, h) trong khung thẻ
 
 
 def count_schedule(cfg: dict) -> list[tuple[float, float]]:
@@ -135,6 +138,20 @@ def _even(n: float) -> int:
     return n + (n % 2)
 
 
+def _media_digest_parts(source: dict, project_dir: Path | None) -> list[Any]:
+    parts: list[Any] = []
+    paths: list[str] = list(source.get("media") or [])
+    parent_card = source.get("_parent_card")
+    if isinstance(parent_card, dict):
+        paths.extend(parent_card.get("media") or [])
+    for m in paths:
+        p = project_dir / m if project_dir and not Path(m).is_absolute() else Path(m)
+        if p.is_file():
+            st = p.stat()
+            parts.append([p.name, st.st_size, st.st_mtime_ns])
+    return parts
+
+
 def build_asset(
     project: PostvProject,
     span: CardSpan,
@@ -166,14 +183,29 @@ def build_asset(
     schedule = sorted(times)
     key = cache.digest(
         "pv-card", span.kind, source, tpl, [m.word for m in censor or []], censor_mode, schedule,
-        counting, bounce, CARD_CODE,
+        counting, bounce, _media_digest_parts(source, project_dir), CARD_CODE,
     )  # fmt: skip
     meta_path = out_dir / f"{key}.json"
     if meta_path.is_file():
         data = json.loads(meta_path.read_text(encoding="utf-8"))
-        if all((out_dir / n).is_file() for n, _ in data["states"]):
-            return CardAsset([(out_dir / n, t) for n, t in data["states"]], *data["box"])
-    final = render_project_card(
+        vm_raw = data.get("video_media")
+        vm_path = Path(vm_raw) if isinstance(vm_raw, str) and vm_raw else None
+        vbox_raw = data.get("video_box")
+        vbox = (
+            tuple(int(v) for v in vbox_raw)
+            if isinstance(vbox_raw, list) and len(vbox_raw) == 4
+            else None
+        )
+        if all((out_dir / n).is_file() for n, _ in data["states"]) and (
+            vm_path is None or vm_path.is_file()
+        ):
+            return CardAsset(
+                [(out_dir / n, t) for n, t in data["states"]],
+                *data["box"],
+                video_media=vm_path,
+                video_box=vbox,
+            )
+    final, hole = render_project_card_with_media(
         project, span.kind, span.ref, tpl, censor, censor_mode, 1.0, project_dir=project_dir
     )
     box = final.getchannel("A").getbbox()
@@ -190,7 +222,7 @@ def build_asset(
         if k_count not in by_scale:
             image = final
             if k_count < 1.0:
-                image = render_project_card(
+                image, _ = render_project_card_with_media(
                     project,
                     span.kind,
                     span.ref,
@@ -232,11 +264,33 @@ def build_asset(
         cached_img.close()
     by_scale.clear()
     final.close()
+    video_media: Path | None = None
+    video_box: tuple[int, int, int, int] | None = None
+    if isinstance(hole, MediaHole):
+        video_media = hole.path.resolve()
+        pad_x = (canvas[0] - w) // 2 if bounce else 0
+        pad_y = (canvas[1] - h) // 2 if bounce else 0
+        video_box = (hole.x - x + pad_x, hole.y - y + pad_y, hole.w, hole.h)
     if bounce:  # đặt khung cố định sao cho tâm trùng tâm thẻ gốc
         x, y = x + w // 2 - canvas[0] // 2, y + h // 2 - canvas[1] // 2
     box_xywh = [x, y, *canvas]
-    meta_path.write_text(json.dumps({"states": states, "box": box_xywh}), encoding="utf-8")
-    return CardAsset([(out_dir / n, t) for n, t in states], *box_xywh)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "states": states,
+                "box": box_xywh,
+                "video_media": str(video_media) if video_media is not None else None,
+                "video_box": list(video_box) if video_box is not None else None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return CardAsset(
+        [(out_dir / n, t) for n, t in states],
+        *box_xywh,
+        video_media=video_media,
+        video_box=video_box,
+    )
 
 
 def write_card_concat(asset: CardAsset, seconds: float, path: Path) -> None:
@@ -287,8 +341,10 @@ def card_chain(
     scale: float,
     prev: str,
     out: str,
+    *,
+    video_index: int | None = None,
 ) -> list[str]:
-    """Filtergraph đưa thẻ (input số `index`) lên `prev` → `out` với Fade + Slide-up mượt."""
+    """Filtergraph đưa thẻ (input `index`, kèm `video_index` nếu có lỗ đục) lên `prev` → `out`."""
     t_in, s = timing["in"], span.start
     chain = [f"[{index}:v]fps={fps},format=rgba"]
     if scale != 1.0:
@@ -304,7 +360,37 @@ def card_chain(
     chain.append(f"fade=t=in:st=0:d={_num(t_in)}:alpha=1")
     chain.append(f"fade=t=out:st={_num(timing['visible'])}:d={_num(timing['out'])}:alpha=1")
     chain.append(f"setpts=PTS+{_num(s)}/TB[{label}]")
+
+    if video_index is None or asset.video_box is None:
+        return [
+            ",".join(chain),
+            f"[{prev}][{label}]overlay={pos}:eval=frame:eof_action=pass:repeatlast=0:format=auto[{out}]",
+        ]
+
+    rx, ry, vw, vh = asset.video_box
+    svw = _even(max(2, round(vw * scale)))
+    svh = _even(max(2, round(vh * scale)))
+    vx, vy = x0 + rx * scale, y0 + ry * scale
+    if timing["slide"]:
+        slide = timing["slide"] * scale
+        vpos = (
+            f"x={_num(vx)}:y='{_num(vy)}+{_num(slide)}*pow(max(1-(t-{_num(s)})/{_num(t_in)},0),3)'"
+        )
+    else:
+        vpos = f"x={_num(vx)}:y={_num(vy)}"
+    vlabel = f"{label}_vid"
+    bg_label = f"{label}_bg"
+    vchain = (
+        f"[{video_index}:v]fps={fps},setsar=1,"
+        f"scale={svw}:{svh}:force_original_aspect_ratio=increase:flags=bilinear,"
+        f"crop={svw}:{svh},format=rgba,"
+        f"fade=t=in:st=0:d={_num(t_in)}:alpha=1,"
+        f"fade=t=out:st={_num(timing['visible'])}:d={_num(timing['out'])}:alpha=1,"
+        f"setpts=PTS+{_num(s)}/TB[{vlabel}]"
+    )
     return [
         ",".join(chain),
-        f"[{prev}][{label}]overlay={pos}:eval=frame:eof_action=pass:repeatlast=0:format=auto[{out}]",
+        vchain,
+        f"[{prev}][{vlabel}]overlay={vpos}:eval=frame:eof_action=pass:repeatlast=0:format=auto[{bg_label}]",
+        f"[{bg_label}][{label}]overlay={pos}:eval=frame:eof_action=pass:repeatlast=0:format=auto[{out}]",
     ]

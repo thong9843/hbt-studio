@@ -14,9 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hbt.pipeline import cache
-from hbt.pipeline.ffutil import run_ffmpeg
 from hbt.pipeline.render import PIPELINE_VERSION
 from hbt.postv.backgrounds import BackgroundEntry
+from hbt.shared.ffmpeg_utils import FFMPEG_ENCODE_CLAMP, FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
 from hbt.shared.pipeline.aspect import AspectMode, build_aspect_filter
 
 PIECE_SECONDS = (7.5, 15.0)  # mỗi clip được dùng 7,5 s hoặc 15 s
@@ -99,6 +99,11 @@ def bg_key(
     )
 
 
+def run_ffmpeg(args: Sequence[str | Path]) -> None:
+    """Chạy FFmpeg ở mức ưu tiên thấp (`BELOW_NORMAL_PRIORITY_CLASS`) cho dựng nền PostV."""
+    run_ffmpeg_low_prio(args)
+
+
 def build_background(
     pieces: Sequence[Piece],
     width: int,
@@ -113,7 +118,7 @@ def build_background(
     args: list[str | Path] = []
     chains = []
     for i, p in enumerate(pieces):
-        args += ["-ss", f"{p.start:.2f}", "-t", f"{p.seconds:.3f}", "-i", p.file]
+        args += ["-threads", "1", "-ss", f"{p.start:.2f}", "-t", f"{p.seconds:.3f}", "-i", p.file]
         chains.append(f"[{i}:v]fps={fps}[fps{i}]")
         chains.append(
             build_aspect_filter(
@@ -129,10 +134,34 @@ def build_background(
     fc = ";".join([*chains, f"{labels}concat=n={len(pieces)}:v=1:a=0[bg]"])
     partial = out.with_name(out.stem + ".part.mp4")
     bg_crf = max(int(crf), 20)
-    run_ffmpeg([
-        "-threads", "2", "-filter_threads", "2", "-filter_complex_threads", "2",
-        *args, "-filter_complex", fc, "-map", "[bg]", "-an", "-r", str(fps),
-        "-c:v", "libx264", "-preset", preset, "-crf", str(bg_crf), "-g", str(2 * fps),
-        "-max_muxing_queue_size", "256", "-pix_fmt", "yuv420p", partial,
-    ])  # fmt: skip
+    encode_args = list(FFMPEG_ENCODE_CLAMP)
+    for flag, val in (
+        ("-preset", str(preset)),
+        ("-crf", str(bg_crf)),
+        ("-x264-params", "threads=2:lookahead_threads=1:sync-lookahead=0:rc-lookahead=10"),
+        ("-max_muxing_queue_size", "256"),
+    ):
+        if flag in encode_args:
+            encode_args[encode_args.index(flag) + 1] = val
+    run_ffmpeg(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-filter_complex_threads",
+            "1",
+            *args,
+            "-filter_complex",
+            fc,
+            "-map",
+            "[bg]",
+            "-an",
+            "-r",
+            str(fps),
+            *encode_args,
+            "-g",
+            str(2 * fps),
+            "-pix_fmt",
+            "yuv420p",
+            partial,
+        ]
+    )
     cache.publish_atomic(partial, out)

@@ -15,11 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from hbt.postv.censor import CensorMatcher, find_censor_hits
 from hbt.postv.counts import format_count
+from hbt.shared.ffmpeg_utils import probe_media_info
 from hbt.shared.pillow_utils import load_cached_font
+from hbt.shared.scrapers import is_dynamic_media_path
 
 FONT_DIR = Path(__file__).resolve().parent.parent / "fonts"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
@@ -44,6 +46,18 @@ def _rgb(hex_color: str) -> tuple[int, int, int]:
 
 def _font(name: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return load_cached_font(FONT_DIR / name, size)
+
+
+@dataclass(frozen=True)
+class MediaHole:
+    """Toạ độ lỗ alpha trong suốt (bo góc 16px) để ghép video/GIF ngay dưới thẻ."""
+
+    path: Path
+    x: int
+    y: int
+    w: int
+    h: int
+    radius: int = 16
 
 
 @dataclass
@@ -207,13 +221,91 @@ def _round_image(im: Image.Image, size: tuple[int, int], radius: int) -> Image.I
     return rgba
 
 
+def _even_dim(val: int, minimum: int = 2) -> int:
+    v = max(int(val), minimum)
+    return v if v % 2 == 0 else v - 1 if v > minimum else v + 1
+
+
+def _pick_hero_media(paths: Sequence[Path | str] | None) -> tuple[Path | None, bool, Image.Image | None]:
+    """Chọn đúng 1 media trọng tâm đầu tiên hợp lệ, phân biệt media động vs ảnh tĩnh."""
+    if not paths:
+        return None, False, None
+    for item in paths:
+        p = Path(item)
+        if not p.is_file():
+            continue
+        if is_dynamic_media_path(p):
+            return p, True, None
+        try:
+            with Image.open(p) as raw:
+                img = ImageOps.exif_transpose(raw).convert("RGB")
+            return p, False, img
+        except Exception:
+            continue
+    return None, False, None
+
+
+def _compute_hole_size(path: Path, max_w: int, max_h: int) -> tuple[int, int]:
+    """Tính kích thước (w, h) chẵn bo gọn trong 840×550 cho ô video/GIF trên thẻ."""
+    max_w = min(max_w, 840)
+    max_h = min(max_h, 550)
+    if max_w < 80 or max_h < 80:
+        return 0, 0
+    src_w, src_h = 16, 9
+    if path.suffix.lower() in {".gif", ".webp"}:
+        try:
+            with Image.open(path) as im:
+                src_w, src_h = max(im.width, 1), max(im.height, 1)
+        except Exception:
+            pass
+    else:
+        info = probe_media_info(path)
+        if info.width > 0 and info.height > 0:
+            src_w, src_h = info.width, info.height
+    scale = min(max_w / max(src_w, 1), max_h / max(src_h, 1))
+    tw = _even_dim(round(src_w * scale), minimum=80)
+    th = _even_dim(round(src_h * scale), minimum=80)
+    return min(tw, _even_dim(max_w, 80)), min(th, _even_dim(max_h, 80))
+
+
+def _punch_rounded_hole(img: Image.Image, box: tuple[int, int, int, int], radius: int = 16) -> None:
+    """Đục lỗ alpha=0 bo góc `radius` px tại `box=(x, y, w, h)` và viền mảnh #E5E7EB."""
+    hx, hy, hw, hh = box
+    if hw < 4 or hh < 4:
+        return
+    s = 4
+    big_hole = Image.new("L", (hw * s, hh * s), 255)
+    ImageDraw.Draw(big_hole).rounded_rectangle(
+        (0, 0, hw * s - 1, hh * s - 1), radius=radius * s, fill=0
+    )
+    hole_mask = big_hole.resize((hw, hh), Image.LANCZOS)
+    big_hole.close()
+
+    alpha_full = img.getchannel("A")
+    crop_alpha = alpha_full.crop((hx, hy, hx + hw, hy + hh))
+    punched = ImageChops.darker(crop_alpha, hole_mask)
+    alpha_full.paste(punched, (hx, hy))
+    img.putalpha(alpha_full)
+    crop_alpha.close()
+    punched.close()
+    hole_mask.close()
+    alpha_full.close()
+
+    ImageDraw.Draw(img).rounded_rectangle(
+        (hx - 1, hy - 1, hx + hw, hy + hh),
+        radius=radius + 1,
+        outline=(229, 231, 235, 255),
+        width=2,
+    )
+
+
 def _load_media_images(paths: Sequence[Path | str] | None, limit: int = 1) -> list[Image.Image]:
     loaded: list[Image.Image] = []
     if not paths:
         return loaded
     for item in paths:
         p = Path(item)
-        if not p.is_file():
+        if not p.is_file() or is_dynamic_media_path(p):
             continue
         try:
             with Image.open(p) as raw:
@@ -334,6 +426,7 @@ def render_card(
     canvas: Image.Image | None = None,
     indent_override: int | None = None,
     draw_reply_bar: bool = True,
+    media_hole_out: list[MediaHole] | None = None,
 ) -> tuple[Image.Image, int]:
     """Thẻ bài gốc hoặc bình luận: avatar, tên, chữ, ảnh đính kèm, số liệu. Trả (ảnh, đáy).
     `reply`: bình luận trả lời lồng, thẻ lùi vào và có đường kẻ dọc bên trái (`tpl["reply"]`)."""
@@ -356,7 +449,8 @@ def render_card(
         int(st["size"] * 1.4) if views is not None else 0
     )
     safe_bottom = 1480 if not fit_full_post else 1380  # chừa khoảng an toàn trên dải phụ đề karaoke
-    media_images = _load_media_images(media_paths)
+    hero_path, is_dynamic_hero, hero_img = _pick_hero_media(media_paths)
+    has_media = hero_path is not None
 
     body_size = font_size_override if font_size_override is not None else b["size"]
     while True:
@@ -369,7 +463,7 @@ def render_card(
         lh = int(body_size * b["line_height"])
         gaps = (b["gap"] if lines else 0) + (st["top_gap"] if stats_h else 0)
         base_h = c["pad"] * 2 + hd["avatar"] + gaps + lh * len(lines) + stats_h
-        min_needed_media = 200 if media_images else 0
+        min_needed_media = 200 if has_media else 0
         if (
             font_size_override is not None
             or body_size <= 26
@@ -379,14 +473,23 @@ def render_card(
         body_size -= 2
 
     media_block: Image.Image | None = None
+    hole_size: tuple[int, int] | None = None
     media_gap = 20
-    if media_images:
+    if has_media:
         avail_media_h = max(200, min(550, safe_bottom - (top + base_h + media_gap)))
-        media_block = _build_media_block(media_images, min(inner, 840), avail_media_h)
-        for m_im in media_images:
-            m_im.close()
+        if is_dynamic_hero and hero_path is not None:
+            hw, hh = _compute_hole_size(hero_path, min(inner, 840), avail_media_h)
+            if hw >= 80 and hh >= 80:
+                hole_size = (hw, hh)
+        elif hero_img is not None:
+            media_block = _build_media_block([hero_img], min(inner, 840), avail_media_h)
+            hero_img.close()
 
-    media_extra = (media_gap + media_block.height) if media_block is not None else 0
+    media_extra = (
+        (media_gap + media_block.height)
+        if media_block is not None
+        else ((media_gap + hole_size[1]) if hole_size is not None else 0)
+    )
     height = base_h + media_extra
 
     img = canvas if canvas is not None else _canvas(tpl)
@@ -425,6 +528,15 @@ def render_card(
         img.alpha_composite(media_block, (mx, int(y)))
         y += media_block.height
         media_block.close()
+    elif hole_size is not None and hero_path is not None:
+        y += media_gap
+        hw, hh = hole_size
+        mx = cx + (cw - hw) // 2
+        hy = int(y)
+        _punch_rounded_hole(img, (mx, hy, hw, hh), radius=16)
+        if media_hole_out is not None:
+            media_hole_out.append(MediaHole(path=hero_path, x=mx, y=hy, w=hw, h=hh, radius=16))
+        y += hh
     y += st["top_gap"] if stats_h else 0
     if stat_items:
         sfont = _font(st["font"], st["size"])
@@ -477,6 +589,7 @@ def render_thread_card(
     censor_mode: CensorMode = "blur",
     count_scale: float = 1.0,
     project_dir: Path | None = None,
+    media_hole_out: list[MediaHole] | None = None,
 ) -> tuple[Image.Image, int]:
     """Vẽ cây Thread (bình luận gốc ở trên + đường kẻ nối nhánh + thẻ reply sổ xuống dưới).
     Hiển thị đầy đủ 100% chữ cả cha và con, tự co cỡ chữ đồng bộ nếu cụm thread quá cao."""
@@ -488,8 +601,10 @@ def render_thread_card(
 
     font_size = b["size"]
     thread_top = c["top"]
+    holes_buf: list[MediaHole] = []
     # Dựng nháp để đo tổng chiều cao; nếu tràn vùng phụ đề thì co cỡ chữ rồi đẩy top lên
     while True:
+        holes_buf.clear()
         probe = _canvas(tpl)
         _, probe_parent_bottom = render_card(
             parent.handle,
@@ -525,6 +640,7 @@ def render_thread_card(
             font_size_override=font_size,
             canvas=probe,
             draw_reply_bar=False,
+            media_hole_out=holes_buf,
         )
         if probe_reply_bottom <= max_bottom:
             img, parent_bottom, reply_bottom = probe, probe_parent_bottom, probe_reply_bottom
@@ -537,6 +653,9 @@ def render_thread_card(
             img, parent_bottom, reply_bottom = probe, probe_parent_bottom, probe_reply_bottom
             break
 
+    if media_hole_out is not None and holes_buf:
+        media_hole_out.extend(holes_buf)
+
     reply_top = parent_bottom + thread_gap
     # 3. Đường kẻ chỉ nhánh nối từ thẻ bình luận cha xuống thẻ reply
     line_color = _rgb(rp["line_color"])
@@ -547,6 +666,56 @@ def render_thread_card(
     d.line([(stem_x, parent_bottom + 4), (stem_x, elbow_y)], fill=line_color, width=line_w)
     d.line([(stem_x, elbow_y), (c["x"] + rp["indent"] - 2, elbow_y)], fill=line_color, width=line_w)
     return img, reply_bottom
+
+
+def render_project_card_with_media(
+    project,
+    kind: CardKind,
+    ref: str | None,
+    tpl: dict,
+    censor: list[CensorMatcher] | None,
+    censor_mode: CensorMode,
+    count_scale: float = 1.0,
+    project_dir: Path | None = None,
+) -> tuple[Image.Image, MediaHole | None]:
+    """Lớp thẻ RGBA 1080×1920 kèm `MediaHole` nếu media trọng tâm là video/GIF động."""
+    reply = False
+    holes: list[MediaHole] = []
+    if kind == "hook":
+        text = project.hook.text.strip() or hook_text_from_post(project.post.text)
+        return render_hook(text, project.hook.accent, tpl, censor, censor_mode)[0], None
+    if kind == "post":
+        src, text = project.post, project.post.card_text or project.post.text
+        media_paths = _resolve_media_paths(src, project_dir)
+    else:
+        src = next((c for c in project.comments if c.id == ref), None)
+        if src is None:
+            raise LookupError(ref)
+        text = src.text
+        reply = src.parent is not None
+        media_paths = _resolve_media_paths(src, project_dir)
+        if reply:
+            parent_comment = next((c for c in project.comments if c.id == src.parent), None)
+            if parent_comment is not None:
+                img, _ = render_thread_card(
+                    parent_comment,
+                    src,
+                    tpl=tpl,
+                    censor=censor,
+                    censor_mode=censor_mode,
+                    count_scale=count_scale,
+                    project_dir=project_dir,
+                    media_hole_out=holes,
+                )
+                return img, (holes[0] if holes else None)
+    image, _ = render_card(
+        src.handle, src.age, text, likes=_scaled(src.likes, count_scale),
+        replies=_scaled(src.replies, count_scale), reposts=_scaled(src.reposts, count_scale),
+        shares=_scaled(src.shares, count_scale), views=src.views, tpl=tpl, censor=censor,
+        censor_mode=censor_mode, reply=reply, media_paths=media_paths,
+        fit_full_post=(kind == "post"), media_hole_out=holes,
+    )  # fmt: skip
+    return image, (holes[0] if holes else None)
 
 
 def render_project_card(
@@ -562,39 +731,16 @@ def render_project_card(
     """Lớp thẻ RGBA 1080×1920 của dự án PostV. `count_scale` ∈ [0, 1] thu nhỏ bốn số like,
     bình luận, đăng lại, chia sẻ (hiệu ứng số chạy tăng); lượt xem giữ nguyên.
     `ref` không có trong dự án thì ném `LookupError`."""
-    reply = False
-    if kind == "hook":
-        text = project.hook.text.strip() or hook_text_from_post(project.post.text)
-        return render_hook(text, project.hook.accent, tpl, censor, censor_mode)[0]
-    if kind == "post":
-        src, text = project.post, project.post.card_text or project.post.text
-        media_paths = _resolve_media_paths(src, project_dir)
-    else:
-        src = next((c for c in project.comments if c.id == ref), None)
-        if src is None:
-            raise LookupError(ref)
-        text = src.text
-        reply = src.parent is not None
-        media_paths = _resolve_media_paths(src, project_dir)
-        if reply:
-            parent_comment = next((c for c in project.comments if c.id == src.parent), None)
-            if parent_comment is not None:
-                return render_thread_card(
-                    parent_comment,
-                    src,
-                    tpl=tpl,
-                    censor=censor,
-                    censor_mode=censor_mode,
-                    count_scale=count_scale,
-                    project_dir=project_dir,
-                )[0]
-    image, _ = render_card(
-        src.handle, src.age, text, likes=_scaled(src.likes, count_scale),
-        replies=_scaled(src.replies, count_scale), reposts=_scaled(src.reposts, count_scale),
-        shares=_scaled(src.shares, count_scale), views=src.views, tpl=tpl, censor=censor,
-        censor_mode=censor_mode, reply=reply, media_paths=media_paths,
-        fit_full_post=(kind == "post"),
-    )  # fmt: skip
+    image, _ = render_project_card_with_media(
+        project,
+        kind,
+        ref,
+        tpl,
+        censor,
+        censor_mode,
+        count_scale=count_scale,
+        project_dir=project_dir,
+    )
     return image
 
 

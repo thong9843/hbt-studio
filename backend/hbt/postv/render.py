@@ -277,10 +277,14 @@ def compose_postv(
     """Một lệnh ffmpeg: nền + thẻ + meme + phụ đề → thân; xfade 0,5 s với outro."""
     scale = width / 1080
     inputs: list[str | Path] = [
+        "-thread_queue_size",
+        "8",
         "-threads",
         "1",
         "-i",
         bg,
+        "-thread_queue_size",
+        "8",
         "-threads",
         "1",
         "-f",
@@ -294,11 +298,66 @@ def compose_postv(
     graph = [f"[0:v]fps={fps},setsar=1,tpad=stop_mode=clone:stop_duration=1[b0]"]
     prev, index = "b0", 2
     for k, (concat, asset, span, timing) in enumerate(cards):
-        inputs += ["-threads", "1", "-f", "concat", "-safe", "0", "-i", concat]
-        graph += cardfx.card_chain(
-            index, f"c{k}", asset, span, timing, tpl, fps, scale, prev, f"b{k + 1}"
-        )
-        prev, index = f"b{k + 1}", index + 1
+        inputs += [
+            "-thread_queue_size",
+            "8",
+            "-threads",
+            "1",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            concat,
+        ]
+        v_media = getattr(asset, "video_media", None)
+        v_box = getattr(asset, "video_box", None)
+        if v_media is not None and Path(v_media).is_file() and v_box is not None:
+            vid_idx = index + 1
+            card_dur = max(0.2, float(timing["seconds"]))
+            if Path(v_media).suffix.lower() == ".gif":
+                inputs += [
+                    "-thread_queue_size",
+                    "8",
+                    "-ignore_loop",
+                    "0",
+                    "-t",
+                    f"{card_dur:.3f}",
+                    "-i",
+                    v_media,
+                ]
+            else:
+                inputs += [
+                    "-thread_queue_size",
+                    "8",
+                    "-threads",
+                    "1",
+                    "-stream_loop",
+                    "-1",
+                    "-t",
+                    f"{card_dur:.3f}",
+                    "-i",
+                    v_media,
+                ]
+            graph += cardfx.card_chain(
+                index,
+                f"c{k}",
+                asset,
+                span,
+                timing,
+                tpl,
+                fps,
+                scale,
+                prev,
+                f"b{k + 1}",
+                video_index=vid_idx,
+            )
+            prev, index = f"b{k + 1}", index + 2
+        else:
+            graph += cardfx.card_chain(
+                index, f"c{k}", asset, span, timing, tpl, fps, scale, prev, f"b{k + 1}"
+            )
+            prev, index = f"b{k + 1}", index + 1
 
     # Chèn các meme (clip phông xanh hoặc ảnh tĩnh/GIF) chạy độc lập trong khoảng dừng TTS
     for m_idx, m_item in enumerate(memes or []):

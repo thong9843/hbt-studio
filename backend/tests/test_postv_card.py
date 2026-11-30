@@ -507,3 +507,42 @@ def test_threads_og_image_is_fallback_only_when_content_images_exist():
         )
         == []
     )
+
+
+def test_dynamic_video_and_gif_media_punch_rounded_alpha_hole(tmp_path):
+    from hbt.postv.card import render_project_card_with_media
+    from hbt.postv.models import PostvProject
+
+    gif_path = tmp_path / "anim.gif"
+    f1 = Image.new("RGB", (640, 360), (240, 60, 40))
+    f2 = Image.new("RGB", (640, 360), (40, 120, 240))
+    f1.save(gif_path, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+
+    proj = PostvProject.model_validate(
+        {
+            "slug": "vid-card",
+            "title": "VidCard",
+            "post": {
+                "handle": "tacgia",
+                "text": "Bài viết có video/GIF chạy trong ô bo góc 16px.",
+                "likes": 120,
+                "media": [str(gif_path)],
+            },
+        }
+    )
+    card_img, hole = render_project_card_with_media(proj, "post", None, TPL, None, "blur")
+    assert hole is not None
+    assert hole.path == gif_path
+    assert hole.radius == 16 and hole.w <= 840 and hole.h <= 550
+    assert hole.w % 2 == 0 and hole.h % 2 == 0
+    # Tâm lỗ trong suốt hoàn toàn (alpha == 0), góc ngoài hộp media vẫn trắng đục (alpha == 255)
+    assert card_img.getpixel((hole.x + hole.w // 2, hole.y + hole.h // 2))[3] == 0
+    assert card_img.getpixel((hole.x + 1, hole.y + 1))[3] == 255
+
+    # File .mp4 không bị mở nhầm bằng PIL.Image.open mà vẫn đục lỗ chuẩn
+    mp4_path = tmp_path / "clip.mp4"
+    mp4_path.write_bytes(b"not-a-real-mp4-header")
+    proj.post.media = [str(mp4_path)]
+    card_mp4, hole_mp4 = render_project_card_with_media(proj, "post", None, TPL, None, "blur")
+    assert hole_mp4 is not None and hole_mp4.path == mp4_path
+    assert card_mp4.getpixel((hole_mp4.x + hole_mp4.w // 2, hole_mp4.y + hole_mp4.h // 2))[3] == 0
