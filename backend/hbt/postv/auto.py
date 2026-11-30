@@ -35,6 +35,7 @@ from hbt.postv.threads import (
 )
 from hbt.postv.timeline import (
     DEFAULT_MEME_CUTIN_SEC,
+    compute_time_budget,
     estimate_meme_pause_slots,
     estimate_tts_seconds,
 )
@@ -76,7 +77,7 @@ def _setup_auto_logger(workspace_dir: Path | None) -> logging.Logger:
             fh = logging.FileHandler(str(log_file), encoding="utf-8")
             fh.setFormatter(logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s"))
             logger.addHandler(fh)
-            logger.setLevel(logging.INFO)
+            logger.setLevel(logging.DEBUG)
     return logger
 
 
@@ -130,18 +131,26 @@ def emit_stage_event(
     message: str,
     data: dict[str, Any] | None = None,
     logger: logging.Logger | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> None:
-    """Phát sự kiện tiến trình SSE {stage, status, progress, message, [data]}."""
+    """Phát sự kiện tiến trình SSE {stage, step, status, progress, message, [data]}."""
     pct = round(progress, 1)
     with job._lock:
+        if hasattr(job, "last_heartbeat"):
+            import time as _time
+
+            job.last_heartbeat = _time.time()
         job.progress = pct
         job.step = stage
         payload: dict[str, Any] = {
             "stage": stage,
+            "step": stage,
             "status": status,
             "progress": pct,
             "message": message,
         }
+        if extra:
+            payload.update(extra)
         if data:
             payload["data"] = data
         job._events.append(("progress", payload))
@@ -231,6 +240,10 @@ def run_auto_job(job_manager: Any, job: Any) -> None:
             logger=logger,
         )
         job._finish("failed", error=err_msg)
+    finally:
+        _set_jm_lock(job_manager, job.slug, voice=False, render=False)
+        if not getattr(job, "finished", True):
+            job._finish("failed", error="Tác vụ tự động kết thúc bất thường, đã mở khoá dự án.")
 
 
 def _step_fetch(job_manager: Any, job: Any, raw_input: str, logger: logging.Logger) -> None:
@@ -321,13 +334,31 @@ def _step_fetch(job_manager: Any, job: Any, raw_input: str, logger: logging.Logg
     job_manager.storage.save_any(job.slug, project)
 
     fetch_msg = f"Đã tải bài viết của @{project.post.handle}"
+    low_warn = None
     if not project.comments:
+        low_warn = (
+            "Bài viết gốc chưa cào được bình luận nào (< 10). "
+            "Gợi ý: Copy cả trang bài (Ctrl+A) rồi dán vào đây để thêm bình luận."
+        )
         fetch_msg += (
             " (chưa có bình luận. Gợi ý: Copy cả trang bài (Ctrl+A) "
             "rồi dán vào đây để thêm bình luận)"
         )
     else:
         fetch_msg += f" ({len(project.comments)} bình luận)"
+        if len(project.comments) < LOW_COMMENTS_THRESHOLD:
+            low_warn = (
+                f"Bài viết gốc chỉ có {len(project.comments)} bình luận "
+                f"(< {LOW_COMMENTS_THRESHOLD}), video có thể ngắn hơn mục tiêu."
+            )
+
+    debug_fetch = (
+        f"[DEBUG] Fetch @{project.post.handle}: cào={len(project.comments)} "
+        f"(cha={sum(1 for c in project.comments if not c.parent)}, "
+        f"reply_con={sum(1 for c in project.comments if c.parent)})"
+    )
+    log.debug(debug_fetch)
+    logger.info(debug_fetch)
 
     emit_stage_event(
         job,
@@ -335,12 +366,14 @@ def _step_fetch(job_manager: Any, job: Any, raw_input: str, logger: logging.Logg
         status="done",
         progress=STAGE_PROGRESS[STAGE_FETCH],
         message=fetch_msg,
+        data={"total_comments": len(project.comments), "low_comments_warning": low_warn},
         logger=logger,
     )
 
 
 MIN_COMMENT_LENGTH = 8
 MAX_AUTO_COMMENTS = 200
+LOW_COMMENTS_THRESHOLD = 10
 SPAM_COMMENT_RE = re.compile(
     r"(?:^|\b)(?:check\s+bio|link\s+(?:ở|trong|dưới)?\s*bio|ib\s+zalo|"
     r"tương\s+tác\s+chéo|follow\s+chéo|fl\s+chéo|mua\s+ngay\s+tại|shopee\.vn|lazada\.vn)(?:\b|$)"
@@ -424,9 +457,9 @@ def _has_meme_library(library_dir: Path | str | None) -> bool:
     if not isinstance(library_dir, (str, Path)):
         return False
     try:
-        from hbt.chatting.stickers import load_memes_metadata
+        from hbt.postv.memes import MemeLibrary
 
-        return bool(load_memes_metadata(Path(library_dir)))
+        return bool(MemeLibrary(Path(library_dir)).scan_local())
     except Exception:
         return False
 
@@ -466,22 +499,27 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
     current_sec = estimate_tts_seconds(project.post.text)
     has_memes = _has_meme_library(getattr(job_manager, "library_dir", None))
 
-    # Nhóm cấu trúc Threaded Tree: cha ở trên, reply con nổi bật bám ngay dưới cha
+    # Nhóm cấu trúc Threaded Tree: cha ở trên, reply con giữ đúng thứ tự hội thoại bám ngay dưới cha
     valid_ids = {c.id for c in valid_comments}
     children_by_parent: dict[str, list[PostvComment]] = {}
     top_level: list[PostvComment] = []
     for c in valid_comments:
-        if c.parent and c.parent in valid_ids:
+        if c.parent and c.parent in valid_ids and c.parent != c.id:
             children_by_parent.setdefault(c.parent, []).append(c)
         else:
             top_level.append(c)
 
-    for pid, kids in children_by_parent.items():
-        children_by_parent[pid] = sorted(kids, key=lambda k: score_comment(k), reverse=True)
+    def _subtree_count(cid: str, _visited: set[str] | None = None) -> int:
+        visited = _visited if _visited is not None else set()
+        if cid in visited:
+            return 0
+        visited.add(cid)
+        kids = children_by_parent.get(cid, [])
+        return len(kids) + sum(_subtree_count(k.id, visited) for k in kids)
 
     sorted_roots = sorted(
         top_level,
-        key=lambda c: (-score_comment(c, len(children_by_parent.get(c.id, []))), c.id),
+        key=lambda c: (-score_comment(c, _subtree_count(c.id)), c.id),
     )
 
     picked_ordered: list[PostvComment] = []
@@ -491,6 +529,8 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
 
     def _add_with_budget(item: PostvComment) -> None:
         nonlocal current_sec
+        if item.id in picked_ids:
+            return
         picked_ids.add(item.id)
         picked_ordered.append(item)
         current_sec += estimate_tts_seconds(item.text)
@@ -501,18 +541,25 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
     def _should_stop() -> bool:
         return len(picked_ids) >= max_pick or current_sec >= target_seconds
 
+    def _pick_replies_dfs(parent_id: str, remaining_slots: list[int]) -> None:
+        for kid in children_by_parent.get(parent_id, []):
+            if remaining_slots[0] <= 0 or len(picked_ids) >= max_pick:
+                break
+            _add_with_budget(kid)
+            remaining_slots[0] -= 1
+            if current_sec >= target_seconds + 5.0:
+                break
+            _pick_replies_dfs(kid.id, remaining_slots)
+            if current_sec >= target_seconds + 5.0:
+                break
+
     for root in sorted_roots:
         if _should_stop():
             break
         _add_with_budget(root)
 
-        # BẮT BUỘC bóc theo tối đa 2 reply con nổi bật lồng bên dưới comment cha đã chọn
-        for kid in children_by_parent.get(root.id, [])[:2]:
-            if len(picked_ids) >= max_pick:
-                break
-            _add_with_budget(kid)
-            if current_sec >= target_seconds + 5.0:
-                break
+        # Duyệt cây reply con lồng tuần tự bên dưới comment cha (tối đa 3 reply liên tiếp mỗi nhánh)
+        _pick_replies_dfs(root.id, [3])
 
     pick_mode = options.get("pick_mode", "auto")
     if pick_mode == "auto" and picked_ordered:
@@ -541,6 +588,35 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
 
     job_manager.storage.save_any(job.slug, project)
 
+    est_meme_durs = [
+        DEFAULT_MEME_CUTIN_SEC
+        for idx, item in enumerate(picked_ordered, 1)
+        if has_memes and item.parent is None and idx % 3 == 1
+    ]
+    budget = compute_time_budget(
+        project.post.text,
+        picked_ordered,
+        est_meme_durs,
+        target_seconds=target_seconds,
+    )
+    debug_pick = (
+        f"[DEBUG] Pick ngân sách: cào={len(project.comments)} | "
+        f"hợp_lệ={len(valid_comments)} | chọn={len(picked_ids)} | "
+        f"T_post={budget.t_post:.2f}s | T_comments={budget.t_comments_replies:.2f}s | "
+        f"T_memes={budget.t_memes:.2f}s | "
+        f"tích_lũy={current_sec:.2f}s / mục_tiêu={target_seconds:.0f}s"
+    )
+    log.debug(debug_pick)
+    logger.info(debug_pick)
+
+    low_comments_warning = None
+    if len(project.comments) < LOW_COMMENTS_THRESHOLD:
+        low_comments_warning = (
+            f"Bài viết gốc chỉ có {len(project.comments)} bình luận (< {LOW_COMMENTS_THRESHOLD}), "
+            "video có thể ngắn hơn mục tiêu. "
+            "Gợi ý: Trên Threads cuộn và bấm Xem thêm bình luận trước khi copy cả trang (Ctrl+A)."
+        )
+
     data = {
         "handle": project.post.handle,
         "snippet": project.post.text[:120],
@@ -550,6 +626,7 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
         "total_comments": len(project.comments),
         "target_seconds": target_seconds,
         "estimated_seconds": current_sec,
+        "low_comments_warning": low_comments_warning,
     }
 
     if pick_mode == "manual":
@@ -608,26 +685,25 @@ def _infer_meme_tag(text: str) -> str | None:
 def _assign_climax_memes(
     segments: list[PostvSegment],
     comments_by_id: dict[str, PostvComment],
-    library_dir: Path | None,
+    library_dir: Path | str | None,
 ) -> None:
-    """Gắn meme phông xanh từ library/memes/ cho các comment cao trào, xoay vòng không lặp lại."""
-    if not library_dir:
+    """Nạp toàn bộ kho meme cục bộ (library/memes/) vào vòng xoay tua Round-Robin Shuffle."""
+    if not isinstance(library_dir, (str, Path)):
         return
     try:
-        from hbt.chatting.stickers import find_meme_by_emojis, load_memes_metadata, pick_sticker
+        from hbt.postv.memes import RoundRobinMemePool
     except Exception:
         return
 
-    meta_list = load_memes_metadata(library_dir)
-    if not meta_list:
+    pool = RoundRobinMemePool(library_dir)
+    if pool.size == 0:
         return
 
-    used_memes: set[str] = set()
     comment_segs = [(i, s) for i, s in enumerate(segments) if s.role == "comment" and s.ref]
     if not comment_segs:
         return
 
-    # Ưu tiên các bình luận điểm cao hoặc có emoji/từ cảm xúc cao trào, cách nhau ít nhất 1 đoạn
+    # Ưu tiên các bình luận điểm cao / cao trào, cách nhau ít nhất 1 đoạn, xoay vòng toàn kho cục bộ
     ranked = sorted(
         comment_segs,
         key=lambda pair: (
@@ -635,7 +711,7 @@ def _assign_climax_memes(
         ),
         reverse=True,
     )
-    max_memes = max(1, min(6, (len(comment_segs) + 2) // 3))
+    max_memes = max(1, min(12, (len(comment_segs) + 2) // 3))
     assigned_indices: set[int] = set()
 
     for seg_idx, seg in ranked:
@@ -646,11 +722,8 @@ def _assign_climax_memes(
             continue
         comment = comments_by_id.get(seg.ref or "")
         text = comment.text if comment else seg.voice
-        chosen_path = find_meme_by_emojis(library_dir, text, used_memes=used_memes)
-        if chosen_path is None:
-            tag = _infer_meme_tag(text)
-            if tag:
-                chosen_path = pick_sticker(library_dir, tag, used_memes=used_memes)
+        tag = _infer_meme_tag(text)
+        chosen_path = pool.next_meme(preferred_emojis_text=text, preferred_tag=tag)
         if chosen_path is not None and chosen_path.is_file():
             seg.meme_id = chosen_path.name
             seg.meme_pos = "center"
@@ -707,14 +780,6 @@ def _step_script(
             from hbt.postv.prefs import PostvPrefs
 
             chosen_voice = PostvPrefs(ws_dir).voice_id()
-        except Exception:
-            pass
-
-    if not chosen_voice and ws_dir:
-        try:
-            from hbt.gd2.prefs import Gd2Prefs
-
-            chosen_voice = Gd2Prefs(ws_dir).voice_id()
         except Exception:
             pass
 
@@ -777,6 +842,7 @@ def _step_script(
     fps_val = options.get("fps", 60)
     if fps_val in (30, 50, 60):
         project.settings.fps = fps_val
+    project.settings.aspect_mode = "fit"
     project.settings.outro = bool(options.get("outro", True))
     project.publish.hook = hook_text
 
@@ -792,6 +858,27 @@ def _step_script(
     )
 
 
+def _set_jm_lock(
+    job_manager: Any, slug: str, *, voice: bool | None = None, render: bool | None = None
+) -> None:
+    lock = getattr(job_manager, "_lock", None)
+    vmap = getattr(job_manager, "is_generating_voice", None)
+    rmap = getattr(job_manager, "is_rendering", None)
+    if not isinstance(vmap, dict) or not isinstance(rmap, dict):
+        return
+    if lock is not None:
+        with lock:
+            if voice is not None:
+                vmap[slug] = voice
+            if render is not None:
+                rmap[slug] = render
+    else:
+        if voice is not None:
+            vmap[slug] = voice
+        if render is not None:
+            rmap[slug] = render
+
+
 def _step_voice(
     job_manager: Any, job: Any, options: dict[str, Any], logger: logging.Logger
 ) -> None:
@@ -799,8 +886,10 @@ def _step_voice(
         job,
         stage=STAGE_VOICE,
         status="running",
-        progress=50.0,
-        message="Đang sinh giọng đọc VieNeu…",
+        progress=45.0,
+        message="Đang chuẩn bị sinh giọng đọc VieNeu…",
+        data={"step": "voice", "current": 0, "total": 1, "percent": 0},
+        extra={"current": 0, "total": 1, "percent": 0},
         logger=logger,
     )
 
@@ -814,14 +903,21 @@ def _step_voice(
     pdir = job_manager.storage.project_dir(job.slug)
 
     plan, cast = build_plan(project, job_manager.voice.list_voices())
+    total_items = len(plan)
 
-    def on_voice_progress(pct: float, step: str, msg: str) -> None:
+    def on_voice_detail(detail: dict[str, Any]) -> None:
+        cur = int(detail.get("current", 0))
+        tot = int(detail.get("total", max(total_items, 1)))
+        vpct = int(detail.get("percent", 0))
+        vmsg = str(detail.get("message") or f"Đang sinh giọng bình luận {cur}/{tot}...")
         emit_stage_event(
             job,
             stage=STAGE_VOICE,
             status="running",
-            progress=45.0 + pct * 0.20,
-            message=f"Sinh giọng: {msg}",
+            progress=45.0 + (vpct * 0.20),
+            message=vmsg,
+            data={"step": "voice", "current": cur, "total": tot, "percent": vpct, "message": vmsg},
+            extra={"current": cur, "total": tot, "percent": vpct},
             logger=logger,
         )
 
@@ -829,7 +925,19 @@ def _step_voice(
         [s for s in project.segments if s.voice.strip()],
         getattr(job_manager, "library_dir", None),
     )
-    synthesize_plan(plan, pdir, job_manager.voice, cast, on_voice_progress, post_gaps=post_gaps)
+    _set_jm_lock(job_manager, job.slug, voice=True)
+    try:
+        synthesize_plan(
+            plan,
+            pdir,
+            job_manager.voice,
+            cast,
+            None,
+            post_gaps=post_gaps,
+            on_detail=on_voice_detail,
+        )
+    finally:
+        _set_jm_lock(job_manager, job.slug, voice=False)
 
     latest = job_manager.storage.load_any(job.slug)
     latest.voice = latest.voice.model_copy(
@@ -842,7 +950,15 @@ def _step_voice(
         stage=STAGE_VOICE,
         status="done",
         progress=STAGE_PROGRESS[STAGE_VOICE],
-        message="Đã sinh xong toàn bộ giọng đọc",
+        message=f"Đã sinh xong {total_items}/{total_items} đoạn giọng đọc",
+        data={
+            "step": "voice",
+            "current": total_items,
+            "total": total_items,
+            "percent": 100,
+            "message": f"Đã sinh xong {total_items}/{total_items} đoạn giọng đọc",
+        },
+        extra={"current": total_items, "total": total_items, "percent": 100},
         logger=logger,
     )
 
@@ -872,6 +988,7 @@ def _step_render(
         whisper_model=cfg.whisper_model if cfg else None,
         whisper_timeout=cfg.whisper_timeout_seconds if cfg else None,
         job_id=job.id,
+        aspect_mode="fit",
     )
 
     words = job_manager.postv_words.load() if job_manager.postv_words else None
@@ -904,6 +1021,11 @@ def _step_render(
         warning_msg = (
             f"Thời lượng video ({duration_rounded:g}s) ngắn hơn mục tiêu "
             f"({target_sec:g}s) do bài viết có ít bình luận phù hợp. "
+            "Gợi ý: Trên Threads cuộn và bấm Xem thêm bình luận trước khi copy cả trang."
+        )
+    elif total_cnt < LOW_COMMENTS_THRESHOLD:
+        warning_msg = (
+            f"Bài viết gốc chỉ có {total_cnt} bình luận (< {LOW_COMMENTS_THRESHOLD}). "
             "Gợi ý: Trên Threads cuộn và bấm Xem thêm bình luận trước khi copy cả trang."
         )
 

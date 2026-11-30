@@ -1,51 +1,84 @@
-"""Giao tiếp với Ollama local (POST /api/chat) theo §1, §5.
+"""Giao tiếp với Gemini API (Structured Outputs) cho phân hệ Chatting.
 
-- keep_alive: 0 (giải phóng RAM ngay)
-- format: JSON schema
-- Đo timings (llm_s, llm_tokens, llm_retry)
+- Dùng chung gemini_client & GEMINI_API_KEY với HBT Core qua hbt.shared.llm
+- Đo timings (llm_s, llm_tokens, llm_retry, model)
 - CHATTING_FAKE_LLM=1 cho e2e/test
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
-import time
 from typing import Any
 
-import httpx
-
 from hbt.chatting.prompt import SYSTEM_PROMPT, build_user_prompt
+from hbt.shared.llm import (
+    AVAILABLE_GEMINI_MODELS,
+    GEMINI_MODEL,
+    generate_structured_json,
+    is_valid_gemini_api_key,
+    load_gemini_api_key,
+    normalize_model_name,
+)
 
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
-DEFAULT_MODEL = "qwen2.5:3b-instruct"
+logger = logging.getLogger(__name__)
 
+DEFAULT_MODEL = GEMINI_MODEL
+CHATTING_MAX_OUTPUT_TOKENS = 8192
+
+_WRAPPER_KEYS = (
+    "data",
+    "chat",
+    "script",
+    "result",
+    "conversation",
+    "dialogue",
+    "response",
+    "output",
+)
+
+# Schema chuẩn Gemini REST `responseSchema` (không dùng anyOf/oneOf/additionalProperties/type mảng)
 CHAT_JSON_SCHEMA = {
-    "type": "object",
+    "type": "OBJECT",
     "properties": {
-        "title": {"type": "string"},
+        "title": {"type": "STRING"},
+        "music_mood": {
+            "type": "STRING",
+            "nullable": True,
+            "enum": ["vui_nhon", "kich_tinh", "bi_an", "thu_gian", "hanh_dong"],
+        },
         "characters": {
-            "type": "array",
+            "type": "ARRAY",
             "items": {
-                "type": "object",
+                "type": "OBJECT",
                 "properties": {
-                    "id": {"type": "string"},
-                    "name": {"type": "string"},
-                    "side": {"type": "string", "enum": ["left", "right"]},
+                    "id": {"type": "STRING"},
+                    "name": {"type": "STRING"},
+                    "side": {"type": "STRING", "enum": ["left", "right"]},
+                    "gender": {"type": "STRING", "nullable": True, "enum": ["female", "male"]},
                 },
                 "required": ["id", "name", "side"],
             },
         },
         "messages": {
-            "type": "array",
+            "type": "ARRAY",
             "items": {
-                "type": "object",
+                "type": "OBJECT",
                 "properties": {
-                    "from": {"type": "string"},
-                    "text": {"type": "string"},
-                    "sticker": {"type": ["string", "null"]},
+                    "from": {"type": "STRING"},
+                    "text": {"type": "STRING"},
+                    "beat_role": {
+                        "type": "STRING",
+                        "nullable": True,
+                        "enum": ["setup", "build", "twist", "punchline", "reaction"],
+                    },
+                    "intensity": {"type": "INTEGER"},
+                    "meme_query": {"type": "STRING", "nullable": True},
+                    "sfx_query": {"type": "STRING", "nullable": True},
+                    "sticker": {"type": "STRING", "nullable": True},
                 },
-                "required": ["from", "text", "sticker"],
+                "required": ["from", "text"],
             },
         },
     },
@@ -54,19 +87,71 @@ CHAT_JSON_SCHEMA = {
 
 MOCK_CHAT_RESPONSE = {
     "title": "Bất ngờ nửa đêm",
+    "music_mood": "vui_nhon",
     "characters": [
         {"id": "me", "name": "Tôi", "side": "right"},
         {"id": "a", "name": "Nam", "side": "left"},
     ],
     "messages": [
-        {"from": "a", "text": "Còn thức không ông ơi?", "sticker": None},
-        {"from": "me", "text": "Sao thế, có chuyện gì à?", "sticker": None},
-        {"from": "a", "text": "Vừa thấy ví ông để quên ở quán!", "sticker": "soc"},
-        {"from": "me", "text": "Ủa thật hả trời ơi?", "sticker": None},
-        {"from": "a", "text": "Thật mà, nhân viên đang giữ này.", "sticker": None},
-        {"from": "me", "text": "May quá, cảm ơn ông nhiều nha!", "sticker": "cuoi"},
-        {"from": "a", "text": "Mai nhớ bao trà sữa là được haha.", "sticker": None},
-        {"from": "me", "text": "Ok chốt luôn bạn ơi!", "sticker": "ok"},
+        {
+            "from": "a",
+            "text": "Còn thức không ông ơi?",
+            "beat_role": "setup",
+            "intensity": 2,
+            "sticker": None,
+        },
+        {
+            "from": "me",
+            "text": "Sao thế, có chuyện gì à?",
+            "beat_role": "build",
+            "intensity": 2,
+            "sticker": None,
+        },
+        {
+            "from": "a",
+            "text": "Vừa thấy ví ông để quên ở quán!",
+            "beat_role": "twist",
+            "intensity": 5,
+            "meme_query": "cat shocked",
+            "sfx_query": "vine boom",
+            "sticker": "soc",
+        },
+        {
+            "from": "me",
+            "text": "Ủa thật hả trời ơi?",
+            "beat_role": "reaction",
+            "intensity": 3,
+            "sticker": None,
+        },
+        {
+            "from": "a",
+            "text": "Thật mà, nhân viên đang giữ này.",
+            "beat_role": "build",
+            "intensity": 2,
+            "sticker": None,
+        },
+        {
+            "from": "me",
+            "text": "May quá, cảm ơn ông nhiều nha!",
+            "beat_role": "build",
+            "intensity": 2,
+            "sticker": None,
+        },
+        {
+            "from": "a",
+            "text": "Mai nhớ bao trà sữa là được haha.",
+            "beat_role": "build",
+            "intensity": 3,
+            "sticker": None,
+        },
+        {
+            "from": "me",
+            "text": "Ok chốt luôn bạn ơi!",
+            "beat_role": "punchline",
+            "intensity": 4,
+            "meme_query": "thumbs up happy",
+            "sticker": "ok",
+        },
     ],
 }
 
@@ -108,6 +193,9 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
             if side not in ("left", "right"):
                 side = "left"
             char_entry: dict[str, Any] = {"id": cid, "name": name, "side": side}
+            raw_gender = str(c.get("gender") or "").strip().lower()
+            if raw_gender in ("female", "male"):
+                char_entry["gender"] = raw_gender
             if c.get("voice"):
                 char_entry["voice"] = str(c["voice"])
             chars.append(char_entry)
@@ -152,19 +240,51 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
         st = m.get("sticker")
         if st is not None:
             raw_sticker_count += 1
-            st = str(st).strip()
+            st = str(st).strip().lower()
             if st not in VALID_STICKER_TAGS:
                 st = None
+
+        raw_role = str(m.get("beat_role") or "").strip().lower()
+        beat_role = (
+            raw_role if raw_role in ("setup", "build", "twist", "punchline", "reaction") else None
+        )
+        raw_int = m.get("intensity")
+        if raw_int is None:
+            intensity = 4 if (st or m.get("meme_query") or m.get("sfx_query")) else 2
+        else:
+            try:
+                intensity = max(1, min(5, int(raw_int)))
+            except (TypeError, ValueError):
+                intensity = 2
+
+        meme_q = str(m.get("meme_query") or "").strip()[:80] or None
+        sfx_q = str(m.get("sfx_query") or "").strip()[:60] or None
 
         msg_entry: dict[str, Any] = {
             "from": sender,
             "text": text,
             "sticker": st,
+            "beat_role": beat_role,
+            "intensity": intensity,
+            "meme_query": meme_q,
+            "sfx_query": sfx_q,
         }
+        if m.get("meme_id"):
+            msg_entry["meme_id"] = str(m["meme_id"])
+        if m.get("sfx_id"):
+            msg_entry["sfx_id"] = str(m["sfx_id"])
+        if m.get("asset_origin") in ("local", "online_fetched"):
+            msg_entry["asset_origin"] = m["asset_origin"]
         if m.get("display_text"):
             msg_entry["display_text"] = str(m["display_text"])
         if m.get("spoken_text") is not None:
             msg_entry["spoken_text"] = str(m["spoken_text"])
+        if m.get("media_type") in ("none", "image", "video"):
+            msg_entry["media_type"] = m["media_type"]
+        if m.get("media_path"):
+            msg_entry["media_path"] = str(m["media_path"])
+        if m.get("media_hint"):
+            msg_entry["media_hint"] = str(m["media_hint"])[:120]
         clean_msgs.append(msg_entry)
 
     cut_msgs_count = 0
@@ -209,11 +329,44 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
                     clean_msgs[idx]["text"] = clean_msgs[idx]["text"][: cur_len - cut].rstrip()
                     total_chars -= cut
 
-    # 3. Giữ nguyên mọi sticker/meme hợp lệ của kịch bản (không giới hạn cứng)
-    for m in clean_msgs:
-        if m.get("sticker") is not None:
-            st = str(m.get("sticker")).strip().lower()
-            m["sticker"] = st if st in VALID_STICKER_TAGS else None
+    # 3. Siết mật độ sticker/meme & SFX bằng PacingGovernor (khóa cứng mật độ + giãn cách)
+    from hbt.shared.asset_director.models import BeatCue, PacingPolicy
+    from hbt.shared.asset_director.pacing import PacingGovernor
+
+    governor = PacingGovernor(PacingPolicy.for_engine("chatting"))
+    est_t = 0.4
+    cues: list[BeatCue] = []
+    for idx, m in enumerate(clean_msgs):
+        txt = str(m.get("text") or "")
+        cues.append(
+            BeatCue(
+                index=idx,
+                text=txt,
+                beat_role=m.get("beat_role") or ("setup" if idx == 0 else "reaction"),
+                intensity=int(m.get("intensity", 2)),
+                meme_query=m.get("meme_query"),
+                sticker_tag=m.get("sticker"),
+                sfx_query=m.get("sfx_query"),
+                est_time_s=round(est_t, 2),
+            )
+        )
+        est_t += max(1.3, min(5.5, len(txt) / 14.0)) + 0.85
+
+    chosen_set = set(governor.select_visual_beats(cues))
+    chosen_sfx_set = set(governor.select_sfx_beats(cues))
+
+    dropped_stickers = 0
+    for idx, m in enumerate(clean_msgs):
+        had_visual = bool(m.get("sticker") or m.get("meme_query") or m.get("meme_id"))
+        if had_visual and idx not in chosen_set:
+            m["sticker"] = None
+            m["meme_query"] = None
+            m["meme_id"] = None
+            m["asset_origin"] = None
+            dropped_stickers += 1
+        if idx not in chosen_sfx_set:
+            m["sfx_query"] = None
+            m["sfx_id"] = None
 
     # 4. Tạo cảnh báo (warnings)
     if cut_msgs_count > 0:
@@ -221,51 +374,75 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
             f"Đã cắt bớt {cut_msgs_count} tin nhắn ở giữa (giữ tin đầu và 2 tin cuối) "
             "để kịch bản không vượt quá 5.000 ký tự."
         )
+    if dropped_stickers > 0:
+        warnings.append(
+            f"Đã lược bỏ {dropped_stickers} sticker/meme thừa "
+            f"để giữ tối đa {governor.effective_max_visual(len(clean_msgs))} điểm cao trào."
+        )
 
+    # Gán giọng VieNeu khớp giới tính nữ/nam cho từng nhân vật
+    from hbt.chatting.voice import assign_character_voices
+
+    assign_character_voices(chars, clean_msgs)
+
+    data["characters"] = chars
     data["messages"] = clean_msgs
     data["warnings"] = warnings
     return data
 
 
-class OllamaClient:
+def _unwrap_chat_payload(parsed: Any, fallback_title: str = "") -> dict[str, Any] | None:
+    """Bóc tách & phục hồi cấu trúc JSON Chatting từ phản hồi Gemini (bọc khóa/mảng/thiếu title)."""
+    cur: Any = parsed
+    if isinstance(cur, list) and len(cur) == 1 and isinstance(cur[0], dict):
+        cur = cur[0]
+    if not isinstance(cur, dict):
+        return None
+
+    # Nếu bọc trong khóa trung gian (data/chat/script/result/conversation...) thì tự bóc ra
+    if not (isinstance(cur.get("characters"), list) and isinstance(cur.get("messages"), list)):
+        for key in _WRAPPER_KEYS:
+            inner = cur.get(key)
+            if isinstance(inner, dict) and (
+                isinstance(inner.get("characters"), list) or isinstance(inner.get("messages"), list)
+            ):
+                cur = inner
+                break
+
+    if not isinstance(cur.get("characters"), list) or not isinstance(cur.get("messages"), list):
+        return None
+
+    out = dict(cur)
+    if not str(out.get("title") or "").strip():
+        out["title"] = (fallback_title or "").strip()[:200] or "Đoạn chat vui"
+    return out
+
+
+class GeminiChatClient:
+    """Client sinh kịch bản Chatting bằng Gemini API dùng chung cấu hình HBT Core."""
+
     def __init__(
         self,
-        base_url: str = OLLAMA_BASE_URL,
         model: str | None = None,
-        timeout: float = 600.0,
+        timeout: float = 60.0,
     ):
-        self.base_url = base_url.rstrip("/")
-        self.model = model or os.environ.get("CHATTING_MODEL", DEFAULT_MODEL)
+        raw_model = model or os.environ.get("CHATTING_MODEL") or DEFAULT_MODEL
+        if not str(raw_model).strip().lower().startswith("gemini-"):
+            raw_model = DEFAULT_MODEL
+        self.model = normalize_model_name(raw_model)
         self.timeout = timeout
 
     def check_status(self) -> dict[str, Any]:
-        """Kiểm tra Ollama có đang chạy và model đã tải chưa (không lỗi 500 nếu Ollama tắt)."""
-        try:
-            with httpx.Client(timeout=3.0) as client:
-                resp = client.get(f"{self.base_url}/api/tags")
-                if resp.status_code != 200:
-                    return {
-                        "ollama_running": False,
-                        "model_available": False,
-                        "model_name": self.model,
-                    }
-                data = resp.json()
-                models = [m.get("name", "") for m in data.get("models", [])]
-                # Kiểm tra model có trong danh sách (khớp tên chính xác hoặc tiền tố)
-                is_available = any(
-                    m == self.model
-                    or m.startswith(f"{self.model}:")
-                    or self.model.startswith(f"{m}:")
-                    for m in models
-                )
-                return {
-                    "ollama_running": True,
-                    "model_available": is_available,
-                    "model_name": self.model,
-                    "available_models": models,
-                }
-        except Exception:
-            return {"ollama_running": False, "model_available": False, "model_name": self.model}
+        """Kiểm tra GEMINI_API_KEY dùng chung với HBT Core (không lỗi 500)."""
+        api_key = load_gemini_api_key()
+        has_key = is_valid_gemini_api_key(api_key)
+        return {
+            "gemini_configured": has_key,
+            "model_available": has_key,
+            "model_name": self.model,
+            "available_models": [m["id"] for m in AVAILABLE_GEMINI_MODELS],
+            "models": AVAILABLE_GEMINI_MODELS,
+        }
 
     def generate_chat(
         self,
@@ -275,10 +452,9 @@ class OllamaClient:
         platform: str = "messenger",
         target_duration_s: float | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Sinh đoạn chat từ nội dung đầu vào.
+        """Sinh đoạn chat từ nội dung đầu vào qua Gemini API.
         Trả về: (chat_data, timings_dict)
         """
-        # Nếu đang ở chế độ fake LLM (test / e2e)
         if os.environ.get("CHATTING_FAKE_LLM") == "1":
             mock = json.loads(json.dumps(MOCK_CHAT_RESPONSE))
             mock["title"] = title or mock["title"]
@@ -294,77 +470,63 @@ class OllamaClient:
         user_content = build_user_prompt(
             title, body, comments, platform, target_duration_s=target_duration_s
         )
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
-        ]
+        parsed, timings = generate_structured_json(
+            SYSTEM_PROMPT,
+            user_content,
+            model=self.model,
+            timeout=self.timeout,
+            response_schema=CHAT_JSON_SCHEMA,
+            max_output_tokens=CHATTING_MAX_OUTPUT_TOKENS,
+        )
+        unwrapped = _unwrap_chat_payload(parsed, fallback_title=title)
 
-        t0 = time.perf_counter()
-        retries = 0
-        total_eval_tokens = 0
-
-        while retries <= 1:
-            payload = {
-                "model": self.model,
-                "messages": messages,
-                "stream": False,
-                "format": CHAT_JSON_SCHEMA,
-                "keep_alive": 0,  # BẮT BUỘC để giải phóng RAM ngay
-                "options": {
-                    "temperature": 0.8,
-                    "num_ctx": 8192,
-                },
-            }
-
-            try:
-                with httpx.Client(timeout=self.timeout) as client:
-                    resp = client.post(f"{self.base_url}/api/chat", json=payload)
-                    resp.raise_for_status()
-                    data = resp.json()
-            except Exception as e:
-                raise RuntimeError(f"Lỗi kết nối Ollama: {e}") from e
-
-            eval_count = data.get("eval_count", 0)
-            total_eval_tokens += eval_count
-            raw_msg = data.get("message", {}).get("content", "").strip()
-
-            try:
-                parsed = json.loads(raw_msg)
-                # Kiểm tra sơ bộ các trường bắt buộc
-                if (
-                    isinstance(parsed, dict)
-                    and "title" in parsed
-                    and isinstance(parsed.get("characters"), list)
-                    and isinstance(parsed.get("messages"), list)
-                ):
-                    parsed = sanitize_chat_raw(parsed)
-                    elapsed_s = round(time.perf_counter() - t0, 3)
-                    timings = {
-                        "llm_s": elapsed_s,
-                        "llm_tokens": total_eval_tokens,
-                        "llm_retry": retries,
-                        "model": self.model,
-                    }
-                    return parsed, timings
-                else:
-                    raise ValueError("JSON thiếu các trường bắt buộc title, characters, messages")
-            except Exception as err:
-                retries += 1
-                if retries > 1:
-                    raise RuntimeError(
-                        f"Ollama trả về JSON không hợp lệ sau 1 lần thử lại: {err}\n"
-                        f"Nội dung: {raw_msg}"
-                    ) from err
-                # Thử lại: gửi lỗi lại cho LLM
-                messages.append({"role": "assistant", "content": raw_msg})
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"JSON của bạn bị lỗi cấu trúc: {err}. "
-                            "Hãy sửa lại và chỉ trả về đúng JSON theo schema."
-                        ),
-                    }
+        # Tự động retry 1 lần kèm nhắc cấu trúc JSON nếu thiếu characters/messages
+        if unwrapped is None:
+            raw_preview = json.dumps(parsed, ensure_ascii=False)[:300]
+            keys = list(parsed.keys()) if isinstance(parsed, dict) else type(parsed).__name__
+            logger.warning(
+                "Gemini thiếu trường bắt buộc (lần 1), keys=%s, preview=%s — thử lại 1 lần",
+                keys,
+                raw_preview,
+            )
+            retry_prompt = (
+                f"{user_content}\n\n"
+                "LƯU Ý BẮT BUỘC: Phản hồi trước thiếu trường bắt buộc. "
+                "Hãy trả về ĐÚNG 1 JSON object ở cấp gốc gồm đủ 3 khóa: "
+                "`title` (chuỗi), `characters` (mảng ít nhất 2 nhân vật), "
+                "`messages` (mảng ít nhất 8 tin nhắn). Không bọc trong khóa trung gian."
+            )
+            parsed_retry, retry_timings = generate_structured_json(
+                SYSTEM_PROMPT,
+                retry_prompt,
+                model=self.model,
+                timeout=self.timeout,
+                response_schema=CHAT_JSON_SCHEMA,
+                max_output_tokens=CHATTING_MAX_OUTPUT_TOKENS,
+            )
+            timings["llm_s"] = round(
+                float(timings.get("llm_s", 0.0)) + float(retry_timings.get("llm_s", 0.0)), 3
+            )
+            timings["llm_tokens"] = int(timings.get("llm_tokens", 0)) + int(
+                retry_timings.get("llm_tokens", 0)
+            )
+            timings["llm_retry"] = int(timings.get("llm_retry", 0)) + 1
+            unwrapped = _unwrap_chat_payload(parsed_retry, fallback_title=title)
+            if unwrapped is None:
+                retry_preview = json.dumps(parsed_retry, ensure_ascii=False)[:300]
+                retry_keys = (
+                    list(parsed_retry.keys())
+                    if isinstance(parsed_retry, dict)
+                    else type(parsed_retry).__name__
+                )
+                logger.warning(
+                    "Gemini vẫn thiếu trường bắt buộc sau retry, keys=%s, preview=%s",
+                    retry_keys,
+                    retry_preview,
+                )
+                raise RuntimeError(
+                    "Gemini trả về JSON thiếu trường bắt buộc title, characters, messages"
                 )
 
-        raise RuntimeError("Không thể tạo kịch bản từ Ollama")
+        sanitized = sanitize_chat_raw(unwrapped)
+        return sanitized, timings

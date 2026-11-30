@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,7 @@ SENTENCE_PAD_SEC = 0.4
 MEME_CUTIN_MIN_SEC = 2.5
 MEME_CUTIN_MAX_SEC = 3.5
 DEFAULT_MEME_CUTIN_SEC = 3.0
+MEME_TRAIL_SILENCE_SEC = 0.3
 SENTENCE_SPLIT_RE = re.compile(r"[.!?\n…]+")
 
 
@@ -59,12 +61,81 @@ def resolve_meme_cutin_duration(library_dir: Path | None, meme_id: str | None) -
     if library_dir is not None:
         try:
             from hbt.chatting.stickers import get_meme_metadata
+            from hbt.postv.memes import resolve_meme_file
 
-            meta = get_meme_metadata(library_dir, meme_id)
+            resolved = resolve_meme_file(library_dir, meme_id)
+            lookup_key = resolved.name if resolved is not None else meme_id
+            meta = get_meme_metadata(library_dir, lookup_key)
             return clamp_meme_cutin_duration(float(meta.get("duration", DEFAULT_MEME_CUTIN_SEC)))
         except Exception:
             pass
     return DEFAULT_MEME_CUTIN_SEC
+
+
+def pad_voice_wav_for_memes(
+    wav_in: Path,
+    wav_out: Path,
+    times: Sequence[tuple[float, float]],
+    scene_of: Sequence[int],
+    n_scenes: int,
+    meme_durations: dict[int, float],
+    min_trail_silence: float = MEME_TRAIL_SILENCE_SEC,
+) -> tuple[Path, list[tuple[float, float]], bool]:
+    """Chèn khoảng lặng PCM đúng chuẩn `Duration(Meme) + 0.3s` khi người dùng gắn meme thủ công
+    sau bước sinh giọng mà file voice.wav chưa đủ chỗ trống giữa 2 đoạn."""
+    if not meme_durations or n_scenes <= 1:
+        return wav_in, list(times), False
+
+    first_start = [0.0] * n_scenes
+    last_end = [0.0] * n_scenes
+    for si in range(n_scenes):
+        idx = [i for i, s in enumerate(scene_of) if s == si]
+        if idx:
+            first_start[si], last_end[si] = times[idx[0]][0], times[idx[-1]][1]
+
+    insert_after: list[tuple[int, float, float]] = []
+    for k, m_dur in sorted(meme_durations.items()):
+        if not 0 <= k < n_scenes - 1:
+            continue
+        cur_gap = max(0.0, first_start[k + 1] - last_end[k])
+        needed = float(m_dur) + float(min_trail_silence)
+        extra = needed - cur_gap
+        if extra > 0.05:
+            insert_after.append((k, last_end[k], extra))
+
+    if not insert_after:
+        return wav_in, list(times), False
+
+    with wave.open(str(wav_in), "rb") as src:
+        params = src.getparams()
+        sr = src.getframerate()
+        frame_width = src.getsampwidth() * src.getnchannels()
+        pcm = src.readframes(src.getnframes())
+
+    chunks: list[bytes] = []
+    cursor_byte = 0
+    for _k, cut_sec, extra_sec in insert_after:
+        cut_frame = min(len(pcm) // frame_width, max(0, int(round(cut_sec * sr))))
+        cut_byte = cut_frame * frame_width
+        if cut_byte > cursor_byte:
+            chunks.append(pcm[cursor_byte:cut_byte])
+            cursor_byte = cut_byte
+        pad_frames = max(1, int(round(extra_sec * sr)))
+        chunks.append(b"\x00" * (pad_frames * frame_width))
+    if cursor_byte < len(pcm):
+        chunks.append(pcm[cursor_byte:])
+
+    wav_out.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(wav_out), "wb") as dst:
+        dst.setparams(params)
+        dst.writeframes(b"".join(chunks))
+
+    adjusted_times: list[tuple[float, float]] = []
+    for i, (t0, t1) in enumerate(times):
+        si = scene_of[i]
+        shift = sum(extra for k, _cut, extra in insert_after if si > k)
+        adjusted_times.append((round(t0 + shift, 4), round(t1 + shift, 4)))
+    return wav_out, adjusted_times, True
 
 
 def compute_time_budget(
@@ -98,13 +169,13 @@ def estimate_meme_pause_slots(
     """Trả về danh sách khoảng nghỉ (giây) ngay SAU từng đoạn trong `segments`.
 
     - Đoạn thường: nghỉ `default_gap` (0.25s).
-    - Đoạn kích hoạt meme: dừng đọc TTS hoàn toàn trong `meme_dur + 0.35s` (trọn 2.5s-3.5s meme).
+    - Đoạn kích hoạt meme: Start_Time_Audio(sau) = End_Time(trước) + Duration(Meme) + 0.3s.
     """
     gaps: list[float] = []
     for seg in segments:
         if getattr(seg, "meme_id", None):
             m_dur = resolve_meme_cutin_duration(library_dir, seg.meme_id)
-            gaps.append(round(m_dur + 0.35, 3))
+            gaps.append(round(m_dur + MEME_TRAIL_SILENCE_SEC, 3))
         else:
             gaps.append(default_gap)
     return gaps
@@ -121,11 +192,11 @@ def plan_meme_cutin_and_card_starts(
 ) -> tuple[list[float], dict[int, MemeCutinWindow]]:
     """Điều phối mốc chuyển thẻ & cửa sổ Meme Cut-in Pause không đè lên TTS.
 
+    Công thức bắt buộc:
     - Giây 0.00 luôn mở ngay Thẻ Bài Gốc (starts[0] == 0.0).
-    - Khi đoạn `k` kích hoạt meme:
-      + TTS ngừng ở `last_end[k]`.
-      + Meme chạy độc lập tại `[last_end[k] + 0.12, m_end]` (2.5s–3.5s).
-      + Chỉ sau khi meme kết thúc (`m_end`) thẻ tiếp theo (`starts[k + 1]`) mới cuộn tới.
+    - Meme chạy tại [last_end[k], last_end[k] + actual_dur] và TẮT HẲN ít nhất 0.3s trước
+      khi câu bình luận tiếp theo cất tiếng (`next_voice - 0.3s`).
+    - Thẻ kế tiếp (`starts[k + 1]`) chỉ chuyển sang sau khi meme đã tắt hẳn.
     """
     starts = list(base_starts)
     if starts:
@@ -135,20 +206,24 @@ def plan_meme_cutin_and_card_starts(
     for k, m_dur in meme_durations.items():
         if k >= len(segments) or k >= len(last_end):
             continue
-        m_start = last_end[k] + 0.12
+        m_start = last_end[k]
         next_voice = first_start[k + 1] if k + 1 < len(first_start) else total
-        # Đảm bảo không cắt lẹm vào giọng đọc đoạn kế tiếp nếu thiếu khoảng trống
+        # Chỉ phát tới tối đa next_voice - 0.3s để âm thanh gốc meme tắt hoàn toàn trước TTS sau
         max_avail = (
-            max(0.5, next_voice - m_start - 0.05)
+            max(0.0, next_voice - m_start - MEME_TRAIL_SILENCE_SEC)
             if k + 1 < len(first_start)
-            else max(0.5, total - m_start)
+            else max(0.0, total - m_start)
         )
+        if max_avail < 0.35:
+            # Khoảng nghỉ quá ngắn (vd: file thu sẵn không chừa slot) → bỏ meme tránh đè tiếng
+            continue
         actual_dur = min(m_dur, max_avail)
         m_end = m_start + actual_dur
         windows[k] = MemeCutinWindow(seg_index=k, start=m_start, duration=actual_dur, end=m_end)
 
         if k + 1 < len(starts):
-            target_transition = min(next_voice - 0.04, m_end + 0.06)
+            # Chuyển thẻ ngay giữa khoảng lặng 0.3s sau khi meme đã tắt hẳn hình & tiếng
+            target_transition = min(next_voice - 0.04, m_end + 0.08)
             if target_transition > starts[k]:
                 starts[k + 1] = max(starts[k + 1], target_transition)
 

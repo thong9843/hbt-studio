@@ -2,13 +2,12 @@ import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, fileUrl } from '../api/endpoints';
-import type {
-  PostvPickComment,
-  PostvPickData,
-  PostvQuickOptions,
-  PostvStage,
-  PostvStageEvent,
-} from '../api/types';
+import { SafeZoneOverlay, SafeZoneToolbar, useSafeZone } from '../components/SafeZoneOverlay';
+import { StudioTopBar } from '../components/studio/StudioTopBar';
+import { WatermarkControl } from '../components/WatermarkControl';
+import { useRenderJobStatus } from '../hooks/renderJob';
+import { useReleaseVideoOnUnmount } from '../hooks/useReleaseVideoOnUnmount';
+import type { PostvPickComment, PostvPickData, PostvQuickOptions, PostvStage } from '../api/types';
 import {
   AlertIcon,
   CheckIcon,
@@ -17,7 +16,6 @@ import {
   FolderIcon,
   GripIcon,
   PlayIcon,
-  PlusIcon,
   StopIcon,
   UploadIcon,
 } from '../components/icons';
@@ -25,10 +23,8 @@ import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { Chip } from '../components/ui/Chip';
-import { Dialog } from '../components/ui/Dialog';
-import { Menu } from '../components/ui/Menu';
 import { Progress } from '../components/ui/Progress';
-import { Select } from '../components/ui/Select';
+import { StudioSelect } from '../components/ui/StudioSelect';
 import { cx } from '../components/ui/cx';
 import { vi } from '../i18n/vi';
 
@@ -50,6 +46,7 @@ interface PickSnippetData {
   picked_count?: number;
   total_comments?: number;
   estimated_seconds?: number;
+  low_comments_warning?: string | null;
 }
 
 interface CompletedOutput {
@@ -69,6 +66,7 @@ interface CompletedOutput {
 
 export function PostvQuickPage() {
   const navigate = useNavigate();
+  const { platform: safeZone, setPlatform: setSafeZone } = useSafeZone();
 
   // Danh sách các dự án để hiện ở cột trái
   const { data: projectsData, refetch: refetchProjects } = useQuery({
@@ -183,9 +181,6 @@ export function PostvQuickPage() {
   const [expandedCommentIds, setExpandedCommentIds] = useState<Set<string>>(new Set());
   const [draggedIdx, setDraggedIdx] = useState<number | null>(null);
 
-  // Trạng thái xoá video gần đây
-  const [deletingSlug, setDeletingSlug] = useState<string | null>(null);
-
   // Tiến trình SSE
   const [currentStage, setCurrentStage] = useState<PostvStage>('fetch');
   const [stageStatuses, setStageStatuses] = useState<
@@ -202,15 +197,22 @@ export function PostvQuickPage() {
   const [stageMessage, setStageMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pickData, setPickData] = useState<PickSnippetData | null>(null);
+  const [lowCommentsWarning, setLowCommentsWarning] = useState<string | null>(null);
+  const [voiceProgress, setVoiceProgress] = useState<{
+    current: number;
+    total: number;
+    percent: number;
+    message: string;
+  } | null>(null);
+  const [isUnlocking, setIsUnlocking] = useState(false);
   const [output, setOutput] = useState<CompletedOutput | null>(null);
   const [isFinished, setIsFinished] = useState(false);
   const [copiedPublish, setCopiedPublish] = useState(false);
 
-  // Drawer ngăn kéo cột trái trên màn hình nhỏ (< 1024 px)
-  const [drawerOpen, setDrawerOpen] = useState(false);
-
-  const eventSourceRef = useRef<EventSource | null>(null);
+  const renderJob = useRenderJobStatus();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const outputVideoRef = useRef<HTMLVideoElement | null>(null);
+  useReleaseVideoOnUnmount(outputVideoRef, output?.video);
 
   // Tự co giãn chiều cao ô textarea
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -221,139 +223,169 @@ export function PostvQuickPage() {
     }
   };
 
-  // Nối SSE cho một Job đang chạy
-  const connectSSE = useCallback(
-    (jId: string) => {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
-
-      const es = new EventSource(`/api/jobs/${encodeURIComponent(jId)}/events`);
-      eventSourceRef.current = es;
-
-      es.addEventListener('progress', (e) => {
-        try {
-          const payload: PostvStageEvent = JSON.parse(e.data);
-          if (payload.stage) {
-            setCurrentStage(payload.stage);
-            setStageStatuses((prev) => {
-              const next = { ...prev };
-              const currIdx = STAGE_ORDER.indexOf(payload.stage);
-              STAGE_ORDER.forEach((stg, i) => {
-                if (i < currIdx) next[stg] = 'done';
-                else if (i === currIdx) {
-                  next[stg] = payload.status === 'waiting_pick' ? 'running' : payload.status;
-                } else next[stg] = 'waiting';
-              });
-              return next;
-            });
-          }
-          if (typeof payload.progress === 'number') {
-            setProgressPct(payload.progress);
-          }
-          if (payload.message) {
-            setStageMessage(payload.message);
-          }
-          if (payload.data) {
-            if (payload.stage === 'pick') {
-              setPickData(payload.data);
-              if (payload.status === 'waiting_pick') {
-                setIsWaitingPick(true);
-                setManualPickData(payload.data as unknown as PostvPickData);
-                if (payload.data.comments) {
-                  setOrderedComments(payload.data.comments);
-                  setCheckedCommentIds(
-                    payload.data.comments
-                      .filter((c: PostvPickComment) => c.picked)
-                      .map((c: PostvPickComment) => c.id),
-                  );
-                }
-              }
-            } else if (payload.stage === 'done') {
-              setOutput(payload.data as CompletedOutput);
-              setIsFinished(true);
-            }
-          }
-        } catch {
-          // bỏ qua frame lỗi parse
-        }
+  const attachQuickJob = useCallback(
+    (jId: string, slugValue: string | null) => {
+      const targetSlug = slugValue || 'postv-auto';
+      renderJob.attachJob({
+        jobId: jId,
+        slug: targetSlug,
+        kind: 'postv_quick',
+        engine: 'postv',
+        title: targetSlug,
+        route: '/postv',
+        progress: 5,
+        step: 'fetch',
+        stage: T.stages.fetch,
       });
-
-      es.addEventListener('end', (e) => {
-        try {
-          const payload = JSON.parse(e.data);
-          if (payload.status === 'done') {
-            setStageStatuses({
-              fetch: 'done',
-              pick: 'done',
-              script: 'done',
-              voice: 'done',
-              render: 'done',
-              done: 'done',
-            });
-            setProgressPct(100);
-            setIsFinished(true);
-            setIsWaitingPick(false);
-            if (payload.output) {
-              setOutput(payload.output);
-            }
-            refetchProjects();
-          } else if (payload.status === 'failed') {
-            setErrorMessage(payload.error || 'Có lỗi xảy ra trong quá trình tạo video');
-          }
-        } catch {
-          // bỏ qua
-        }
-        es.close();
-      });
-
-      es.onerror = () => {
-        if (es.readyState === EventSource.CLOSED) {
-          void api
-            .getJob(jId)
-            .then((final) => {
-              if (final.status === 'done') {
-                setStageStatuses({
-                  fetch: 'done',
-                  pick: 'done',
-                  script: 'done',
-                  voice: 'done',
-                  render: 'done',
-                  done: 'done',
-                });
-                setProgressPct(100);
-                setIsFinished(true);
-                setIsWaitingPick(false);
-                if (final.output) {
-                  setOutput(final.output);
-                }
-                refetchProjects();
-              } else if (final.status === 'failed') {
-                setErrorMessage(final.error || 'Mất kết nối máy chủ');
-              } else if (final.status === 'waiting_pick') {
-                setIsWaitingPick(true);
-                void api.getPostvPickData(jId).then((data) => {
-                  setManualPickData(data);
-                  if (data.comments) {
-                    setOrderedComments(data.comments);
-                    setCheckedCommentIds(data.comments.filter((c) => c.picked).map((c) => c.id));
-                  }
-                });
-              }
-            })
-            .catch(() => undefined);
-        }
-      };
     },
-    [refetchProjects],
+    [renderJob],
   );
+
+  // Lắng nghe tiến độ từ external store (1 luồng SSE duy nhất ở RenderJobProvider -> SidebarRenderStatus)
+  useEffect(() => {
+    if (!jobId || renderJob.jobId !== jobId) return;
+    const applySnap = () => {
+      const snap = renderJob.progressStore.getSnapshot();
+      const stageKey = (snap.stage || snap.step || '') as PostvStage;
+      const payloadData = (snap.data ?? {}) as Record<string, unknown>;
+      if (stageKey && STAGE_ORDER.includes(stageKey)) {
+        setCurrentStage(stageKey);
+        setStageStatuses((prev) => {
+          const next = { ...prev };
+          const currIdx = STAGE_ORDER.indexOf(stageKey);
+          STAGE_ORDER.forEach((stg, i) => {
+            if (i < currIdx) next[stg] = 'done';
+            else if (i === currIdx) {
+              next[stg] =
+                snap.status === 'waiting_pick'
+                  ? 'running'
+                  : (snap.status as 'waiting' | 'running' | 'done' | 'failed') || 'running';
+            } else {
+              next[stg] = 'waiting';
+            }
+          });
+          return next;
+        });
+      }
+      if (typeof snap.percent === 'number' && snap.percent > 0) {
+        setProgressPct(snap.percent);
+      }
+      if (snap.message) {
+        setStageMessage(snap.message);
+      }
+      if (stageKey === 'voice' || snap.step === 'voice') {
+        const nested = payloadData as {
+          current?: number;
+          total?: number;
+          percent?: number;
+          message?: string;
+        };
+        const cur = snap.current ?? nested.current;
+        const tot = snap.total ?? nested.total;
+        const pct =
+          typeof nested.percent === 'number'
+            ? nested.percent
+            : typeof cur === 'number' && typeof tot === 'number' && tot > 0
+              ? Math.round((cur / tot) * 100)
+              : snap.percent;
+        const msg = nested.message || snap.message || '';
+        if (typeof cur === 'number' || (typeof pct === 'number' && pct > 0)) {
+          setVoiceProgress({
+            current: typeof cur === 'number' ? cur : 0,
+            total: typeof tot === 'number' && tot > 0 ? tot : 1,
+            percent:
+              typeof pct === 'number'
+                ? Math.round(pct)
+                : typeof cur === 'number' && typeof tot === 'number' && tot > 0
+                  ? Math.round((cur / tot) * 100)
+                  : 0,
+            message: msg,
+          });
+        }
+      }
+      if (snap.data) {
+        if (stageKey === 'fetch') {
+          const total = payloadData.total_comments as number | undefined;
+          const lowWarn = payloadData.low_comments_warning as string | null | undefined;
+          if (lowWarn) {
+            setLowCommentsWarning(lowWarn);
+          } else if (typeof total === 'number' && total < 10) {
+            setLowCommentsWarning(T.result.lowCommentsWarning(total));
+          }
+        } else if (stageKey === 'pick') {
+          setPickData(payloadData as unknown as PickSnippetData);
+          const total = payloadData.total_comments as number | undefined;
+          const lowWarn = payloadData.low_comments_warning as string | null | undefined;
+          if (lowWarn) {
+            setLowCommentsWarning(lowWarn);
+          } else if (typeof total === 'number' && total < 10) {
+            setLowCommentsWarning(T.result.lowCommentsWarning(total));
+          } else if (typeof total === 'number' && total >= 10) {
+            setLowCommentsWarning(null);
+          }
+          if (snap.status === 'waiting_pick') {
+            setIsWaitingPick(true);
+            setManualPickData(payloadData as unknown as PostvPickData);
+            const comments = payloadData.comments as PostvPickComment[] | undefined;
+            if (comments) {
+              setOrderedComments(comments);
+              setCheckedCommentIds(comments.filter((c) => c.picked).map((c) => c.id));
+            }
+          }
+        } else if (stageKey === 'done') {
+          setOutput(payloadData as unknown as CompletedOutput);
+          setIsFinished(true);
+        }
+      }
+    };
+    applySnap();
+    return renderJob.progressStore.subscribe(applySnap);
+  }, [jobId, renderJob.jobId, renderJob.progressStore]);
+
+  useEffect(() => {
+    if (!jobId || !renderJob.finished || renderJob.finished.id !== jobId) return;
+    const fin = renderJob.finished;
+    if (fin.status === 'done') {
+      setStageStatuses({
+        fetch: 'done',
+        pick: 'done',
+        script: 'done',
+        voice: 'done',
+        render: 'done',
+        done: 'done',
+      });
+      setProgressPct(100);
+      setIsFinished(true);
+      setIsWaitingPick(false);
+      if (fin.output) {
+        setOutput(fin.output as unknown as CompletedOutput);
+      }
+      void refetchProjects();
+    } else if (fin.status === 'failed') {
+      setErrorMessage(fin.error || 'Có lỗi xảy ra trong quá trình tạo video');
+    } else if ((fin.status as string) === 'waiting_pick') {
+      setIsWaitingPick(true);
+      void api.getPostvPickData(jobId).then((data) => {
+        setManualPickData(data);
+        if (data.comments) {
+          setOrderedComments(data.comments);
+          setCheckedCommentIds(data.comments.filter((c) => c.picked).map((c) => c.id));
+        }
+      });
+    }
+  }, [jobId, renderJob.finished, refetchProjects]);
+
+  useEffect(() => {
+    if (!jobId || !renderJob.connectionError || renderJob.jobId !== jobId) return;
+    setErrorMessage(renderJob.connectionError);
+  }, [jobId, renderJob.connectionError, renderJob.jobId]);
 
   // Phục hồi job đang chạy khi tải lại trang
   const hasRestoredJobRef = useRef(false);
   const { data: activeJobs } = useQuery({
     queryKey: ['active-jobs'],
-    queryFn: api.listActiveJobs,
-    refetchInterval: isFinished || !!errorMessage || !!jobId ? false : 3000,
+    queryFn: () => api.listActiveJobs(),
+    refetchInterval: false,
   });
 
   useEffect(() => {
@@ -378,19 +410,17 @@ export function PostvQuickPage() {
             }
           });
         }
-        connectSSE(runningJob.id);
+        attachQuickJob(runningJob.id, runningJob.slug);
       }
     }
-  }, [activeJobs, jobId, connectSSE]);
+  }, [activeJobs, jobId, attachQuickJob]);
 
-  // Dọn dẹp SSE và audio khi unmount
+  // Dọn dẹp audio mẫu khi unmount
   useEffect(() => {
+    const audioEl = audioSampleRef.current;
     return () => {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
-      if (audioSampleRef.current) {
-        audioSampleRef.current.pause();
+      if (audioEl) {
+        audioEl.pause();
       }
     };
   }, []);
@@ -439,6 +469,8 @@ export function PostvQuickPage() {
         setIsWaitingPick(false);
         setOutput(null);
         setPickData(null);
+        setLowCommentsWarning(null);
+        setVoiceProgress(null);
         setStageStatuses({
           fetch: 'running',
           pick: 'waiting',
@@ -448,7 +480,7 @@ export function PostvQuickPage() {
           done: 'waiting',
         });
         setProgressPct(5);
-        connectSSE(res.job_id);
+        attachQuickJob(res.job_id, res.project_slug);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -458,14 +490,34 @@ export function PostvQuickPage() {
     }
   };
 
+  // Huỷ tác vụ bị kẹt và mở khoá dự án khi gặp lỗi deadlock / 409
+  const isLockedError = Boolean(
+    errorMessage && /đang được dựng|đang sinh giọng|đang bận|\b409\b/i.test(errorMessage),
+  );
+  const unlockTargetSlug = projectSlug || duplicateSlug || postvProjects[0]?.slug || null;
+  const handleUnlockProject = async () => {
+    if (!unlockTargetSlug) return;
+    setIsUnlocking(true);
+    try {
+      await api.unlockProject(unlockTargetSlug);
+      setErrorMessage(null);
+      setIsWaitingPick(false);
+      setJobId(null);
+      setVoiceProgress(null);
+      void refetchProjects();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMessage(msg);
+    } finally {
+      setIsUnlocking(false);
+    }
+  };
+
   // Huỷ job đang chạy
   const handleCancel = async () => {
     if (!jobId) return;
     try {
-      await api.cancelJob(jobId);
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
+      await (renderJob.jobId === jobId ? renderJob.cancel() : api.cancelJob(jobId));
       setIsWaitingPick(false);
       setErrorMessage('Đã huỷ tác vụ');
     } catch (err: unknown) {
@@ -484,7 +536,7 @@ export function PostvQuickPage() {
       if (res.job_id) {
         hasRestoredJobRef.current = true;
         setJobId(res.job_id);
-        connectSSE(res.job_id);
+        attachQuickJob(res.job_id, res.project_slug || projectSlug);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -494,16 +546,19 @@ export function PostvQuickPage() {
     }
   };
 
-  // Người dùng xác nhận danh sách bình luận đã tự chọn
+  // Người dùng xác nhận danh sách bình luận đã tự chọn (giữ đúng thứ tự kéo thả trong orderedComments)
   const handleConfirmPick = async () => {
     if (!jobId) return;
     setIsSubmitting(true);
     try {
-      const res = await api.submitPostvPick(jobId, checkedCommentIds);
+      const checkedSet = new Set(checkedCommentIds);
+      const orderedIds = orderedComments.filter((c) => checkedSet.has(c.id)).map((c) => c.id);
+      const finalIds = orderedIds.length > 0 ? orderedIds : checkedCommentIds;
+      const res = await api.submitPostvPick(jobId, finalIds);
       setIsWaitingPick(false);
       if (res.job_id && res.job_id !== jobId) {
         setJobId(res.job_id);
-        connectSSE(res.job_id);
+        attachQuickJob(res.job_id, res.project_slug || projectSlug);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -570,9 +625,6 @@ export function PostvQuickPage() {
 
   // Reset về trạng thái khung chat ban đầu
   const handleReset = () => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-    }
     setJobId(null);
     setProjectSlug(null);
     setSubmittedInput('');
@@ -580,6 +632,8 @@ export function PostvQuickPage() {
     setIsWaitingPick(false);
     setOutput(null);
     setPickData(null);
+    setLowCommentsWarning(null);
+    setVoiceProgress(null);
     setErrorMessage(null);
     setDuplicateSlug(null);
     setProgressPct(0);
@@ -607,178 +661,42 @@ export function PostvQuickPage() {
   // Thời gian ước tính còn lại (ETA)
   const remainingEta = Math.max(5, Math.round(((100 - progressPct) / 100) * duration * 0.8));
 
-  // Cột trái: Danh sách Video gần đây
-  const RecentVideosList = (
-    <div className="flex h-full flex-col p-4">
-      <div className="mb-4 flex items-center justify-between">
-        <h2 className="text-body font-bold text-ink">{T.recentVideos}</h2>
-        <Button size="sm" tone="brand" onClick={handleReset}>
-          {T.newVideo}
-        </Button>
-      </div>
-
-      <div className="flex-1 space-y-2 overflow-y-auto pr-1">
-        {postvProjects.length === 0 ? (
-          <p className="py-6 text-center text-small text-muted">{T.noRecent}</p>
-        ) : (
-          postvProjects.map((p) => {
-            const hasVideo = Boolean(p.last_final || p.last_render);
-            const isBusy = Boolean(
-              activeJobs?.some((j) => j.slug === p.slug && j.status === 'running'),
-            );
-            return (
-              <div
-                key={p.slug}
-                className={cx(
-                  'group relative flex items-center justify-between rounded-xl border border-line bg-card p-2.5 transition-all hover:border-brand/60 hover:shadow-sm',
-                  projectSlug === p.slug && 'border-brand bg-brand/5',
-                )}
-              >
-                <div
-                  onClick={() => {
-                    setDrawerOpen(false);
-                    navigate(`/postv/${p.slug}`);
-                  }}
-                  className="flex flex-1 cursor-pointer items-center gap-3 min-w-0"
-                >
-                  <div className="relative h-14 w-9 shrink-0 overflow-hidden rounded-md bg-subtle">
-                    <img
-                      src={`/api/projects/${p.slug}/postv/preview.png?w=90`}
-                      alt=""
-                      onError={(e) => {
-                        (e.target as HTMLElement).style.display = 'none';
-                      }}
-                      className="h-full w-full object-cover"
-                    />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-small font-semibold text-ink group-hover:text-brand">
-                      {p.title || p.slug}
-                    </p>
-                    <p className="text-tiny text-muted">{hasVideo ? 'Đã hoàn tất' : 'Bản nháp'}</p>
-                  </div>
-                </div>
-
-                {/* Nút ⋮ mở menu: Mở · Tải video · Xoá */}
-                <div className="shrink-0 pl-1" onClick={(e) => e.stopPropagation()}>
-                  <Menu
-                    label="Tuỳ chọn"
-                    icon={
-                      <svg width={16} height={16} viewBox="0 0 24 24" fill="currentColor">
-                        <circle cx="12" cy="5" r="1.5" />
-                        <circle cx="12" cy="12" r="1.5" />
-                        <circle cx="12" cy="19" r="1.5" />
-                      </svg>
-                    }
-                    items={[
-                      {
-                        key: 'open',
-                        label: T.recentMenu.open,
-                        onSelect: () => {
-                          setDrawerOpen(false);
-                          navigate(`/postv/${p.slug}`);
-                        },
-                      },
-                      {
-                        key: 'download',
-                        label: T.recentMenu.download,
-                        disabled: !hasVideo,
-                        onSelect: () => {
-                          window.open(`/api/projects/${p.slug}/postv/video.mp4`, '_blank');
-                        },
-                      },
-                      {
-                        key: 'delete',
-                        label: T.recentMenu.delete,
-                        danger: true,
-                        disabled: isBusy,
-                        reason: isBusy ? T.recentMenu.busy : undefined,
-                        onSelect: () => setDeletingSlug(p.slug),
-                      },
-                    ]}
-                  />
-                </div>
-              </div>
-            );
-          })
-        )}
-      </div>
-    </div>
-  );
-
   return (
-    <div className="flex min-h-[calc(100vh-64px)] w-full overflow-hidden bg-bg">
-      {/* Cột trái: Hiện thẳng trên desktop (>= 1024px) */}
-      <aside className="hidden w-72 shrink-0 border-r border-line bg-nav lg:block">
-        {RecentVideosList}
-      </aside>
-
-      {/* Nút mở ngăn kéo cột trái trên thiết bị nhỏ (< 1024px) */}
-      <div className="fixed bottom-4 left-4 z-40 lg:hidden">
-        <Button tone="soft" size="sm" onClick={() => setDrawerOpen(true)}>
-          <FolderIcon size={16} />
-          {T.recentVideos}
-        </Button>
-      </div>
-
-      {/* Drawer ngăn kéo di động */}
-      {drawerOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
-          <div
-            className="fixed inset-0 bg-black/50 backdrop-blur-sm"
-            onClick={() => setDrawerOpen(false)}
-          />
-          <div className="relative w-80 max-w-[85vw] bg-nav shadow-2xl">{RecentVideosList}</div>
-        </div>
-      )}
-
-      {/* Hộp xác nhận xoá video gần đây */}
-      {deletingSlug && (
-        <Dialog
-          open={true}
-          onClose={() => setDeletingSlug(null)}
-          title={T.recentMenu.deleteConfirmTitle}
-          role="alertdialog"
-          footer={
-            <div className="flex justify-end gap-2">
-              <Button size="sm" tone="soft" onClick={() => setDeletingSlug(null)}>
-                {T.recentMenu.cancel}
-              </Button>
-              <Button
-                size="sm"
-                tone="danger"
-                onClick={async () => {
-                  const slug = deletingSlug;
-                  setDeletingSlug(null);
-                  try {
-                    await api.deletePostvProject(slug);
-                    void refetchProjects();
-                  } catch (e) {
-                    setErrorMessage(String(e));
-                  }
-                }}
-              >
-                {T.recentMenu.confirm}
-              </Button>
-            </div>
-          }
-        >
-          <p className="text-small text-muted">{T.recentMenu.deleteConfirmDesc}</p>
-        </Dialog>
-      )}
-
+    <div className="flex min-h-screen w-full flex-col overflow-hidden bg-bg">
+      <StudioTopBar
+        engineBadge="PostV"
+        exportProps={
+          jobId
+            ? {
+                aspect: '9:16',
+                outroEnabled: outro,
+                onOutroChange: setOutro,
+                showWatermarkControl: true,
+                onExportFinal: () => handleStartAuto(false),
+                finalLabel: isSubmitting ? T.creatingBtn : T.createBtn,
+                disabled: !input.trim() || isSubmitting || Boolean(jobId && !isFinished),
+                isSubmitting,
+                isRendering: Boolean(jobId && !isFinished),
+                subscribeGlobalProgress: Boolean(jobId && !isFinished && renderJob.jobId === jobId),
+                progressPct,
+                progressStage: stageMessage || currentStage,
+                onCancelRender: jobId && !isFinished ? () => void handleCancel() : undefined,
+              }
+            : undefined
+        }
+      />
       {/* Khu vực giữa chính */}
-      <main className="flex flex-1 flex-col items-center justify-center p-4 md:p-8">
-        <div className="w-full max-w-2xl">
+      <main className="flex flex-1 flex-col items-center justify-center p-6 lg:p-8">
+        <div className="w-full max-w-4xl">
           {/* TRƯỜNG HỢP 1: TRẠNG THÁI TRỐNG HOẶC ĐANG NHẬP */}
           {!jobId && (
-            <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-200">
+            <div className="space-y-5">
               <div className="text-center">
-                <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-brand/10 text-brand">
-                  <PlusIcon size={28} />
+                <div className="mb-2 flex justify-center">
+                  <Badge tone="postv">PostV · 60fps</Badge>
                 </div>
-                <h1 className="text-h1 font-extrabold text-ink">{T.greeting}</h1>
-                <p className="mx-auto mt-2 max-w-md text-small text-muted">{T.greetingSub}</p>
+                <h1 className="text-h1 font-bold tracking-tight text-text">{T.greeting}</h1>
+                <p className="mx-auto mt-1.5 max-w-md text-small text-muted">{T.greetingSub}</p>
               </div>
 
               {/* Thông báo trùng link đã tạo */}
@@ -813,15 +731,27 @@ export function PostvQuickPage() {
               {/* Lỗi nếu có */}
               {errorMessage && (
                 <Card className="border-danger/40 bg-danger/5 p-4 text-small text-danger">
-                  <div className="flex items-center gap-2 font-medium">
-                    <AlertIcon size={18} />
-                    <span>{errorMessage}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-3 font-medium">
+                    <div className="flex items-center gap-2">
+                      <AlertIcon size={18} />
+                      <span>{errorMessage}</span>
+                    </div>
+                    {isLockedError && unlockTargetSlug && (
+                      <Button
+                        size="sm"
+                        tone="soft"
+                        disabled={isUnlocking}
+                        onClick={handleUnlockProject}
+                      >
+                        {isUnlocking ? T.progress.unlocking : T.progress.unlock}
+                      </Button>
+                    )}
                   </div>
                 </Card>
               )}
 
               {/* Khung nhập liệu kiểu Chat */}
-              <div className="rounded-2xl border-2 border-line bg-card p-3 shadow-md transition-all focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/20">
+              <div className="rounded-card border-2 border-line bg-card p-3.5 shadow-card transition-all focus-within:border-engine-postv focus-within:ring-2 focus-within:ring-engine-postv/20">
                 <textarea
                   ref={textareaRef}
                   value={input}
@@ -856,26 +786,24 @@ export function PostvQuickPage() {
                   </Chip>
 
                   {/* Dropdown Giọng (VieNeu) & Nút ▶ nghe thử */}
-                  <div className="flex items-center gap-1.5 rounded-full border border-line bg-card pl-3 pr-1.5 py-0.5 text-tiny text-ink shadow-sm">
+                  <div className="flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-card pl-3 pr-1.5 py-0.5 text-tiny text-text shadow-sm">
                     <span className="shrink-0">🎙️ {T.voice.label}:</span>
-                    <Select
+                    <StudioSelect
                       aria-label={T.voice.label}
                       variant="compact"
                       autoWidth
                       value={selectedVoice || ''}
-                      onChange={(e) => handleVoiceChange(e.target.value)}
-                      className="border-0 bg-transparent min-h-[28px] max-w-[140px] truncate"
-                    >
-                      {voiceList?.voices && voiceList.voices.length > 0 ? (
-                        voiceList.voices.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {v.label || v.id}
-                          </option>
-                        ))
-                      ) : (
-                        <option value="">{T.voice.defaultOption}</option>
-                      )}
-                    </Select>
+                      onChange={(val) => handleVoiceChange(val)}
+                      triggerClassName="border-0 bg-transparent min-h-[28px] max-w-[180px]"
+                      options={
+                        voiceList?.voices && voiceList.voices.length > 0
+                          ? voiceList.voices.map((v) => ({
+                              value: v.id,
+                              label: (v.label || v.id).split(/\s*[–—-]\s*/)[0].trim(),
+                            }))
+                          : [{ value: '', label: T.voice.defaultOption }]
+                      }
+                    />
                     {selectedVoice && (
                       <button
                         type="button"
@@ -883,7 +811,7 @@ export function PostvQuickPage() {
                         onClick={handleToggleSample}
                         className={cx(
                           'ml-0.5 rounded-full p-1 text-muted hover:text-brand transition-colors',
-                          isPlayingSample && 'text-brand animate-pulse',
+                          isPlayingSample && 'text-brand',
                         )}
                       >
                         {isPlayingSample ? <StopIcon size={12} /> : <PlayIcon size={12} />}
@@ -892,34 +820,31 @@ export function PostvQuickPage() {
                   </div>
 
                   {/* Dropdown Thời lượng (1m - 3m) */}
-                  <div className="flex items-center gap-1.5 rounded-full border border-line bg-card pl-3 pr-1.5 py-0.5 text-tiny text-ink shadow-sm">
+                  <div className="flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-card pl-3 pr-1.5 py-0.5 text-tiny text-text shadow-sm">
                     <span className="shrink-0">⏱️ {T.options.duration}:</span>
-                    <Select
+                    <StudioSelect
                       aria-label={T.options.duration}
                       variant="compact"
                       autoWidth
                       value={String(duration)}
-                      onChange={(e) => setDuration(Number(e.target.value))}
-                      className="border-0 bg-transparent min-h-[28px]"
-                    >
-                      {DURATION_CHOICES.map((opt) => (
-                        <option key={opt.value} value={String(opt.value)}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </Select>
+                      onChange={(val) => setDuration(Number(val))}
+                      triggerClassName="border-0 bg-transparent min-h-[28px]"
+                      options={DURATION_CHOICES.map((opt) => ({
+                        value: String(opt.value),
+                        label: opt.label,
+                      }))}
+                    />
                   </div>
 
                   {/* Nhạc nền BGM (mặc định tự chọn 1 bài từ library/music/ + Playlist acrossfade) */}
-                  <div className="flex items-center gap-1.5 rounded-full border border-line bg-card pl-3 pr-1.5 py-0.5 text-tiny text-ink shadow-sm">
+                  <div className="flex items-center gap-1.5 rounded-full border border-border-subtle bg-surface-card pl-3 pr-1.5 py-0.5 text-tiny text-text shadow-sm">
                     <span className="shrink-0">🎵 {T.options.musicLabel}:</span>
-                    <Select
+                    <StudioSelect
                       aria-label={T.options.musicLabel}
                       variant="compact"
                       autoWidth
                       value={music === 'none' ? 'none' : selectedMusicId || 'auto'}
-                      onChange={(e) => {
-                        const val = e.target.value;
+                      onChange={(val) => {
                         if (val === 'none') {
                           setMusic('none');
                         } else {
@@ -927,19 +852,14 @@ export function PostvQuickPage() {
                           setSelectedMusicId(val);
                         }
                       }}
-                      className="border-0 bg-transparent min-h-[28px] max-w-[150px] truncate"
-                    >
-                      {musicList && musicList.length > 0 ? (
-                        musicList.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.title}
-                          </option>
-                        ))
-                      ) : (
-                        <option value="auto">{T.options.musicAuto}</option>
-                      )}
-                      <option value="none">{T.options.musicNone}</option>
-                    </Select>
+                      triggerClassName="border-0 bg-transparent min-h-[28px] min-w-[140px] max-w-[220px]"
+                      options={[
+                        ...(musicList && musicList.length > 0
+                          ? musicList.map((m) => ({ value: m.id, label: m.title }))
+                          : [{ value: 'auto', label: T.options.musicAuto }]),
+                        { value: 'none', label: T.options.musicNone },
+                      ]}
+                    />
                   </div>
 
                   {/* 60 fps */}
@@ -954,8 +874,9 @@ export function PostvQuickPage() {
                 </div>
               </div>
 
-              {/* Nút Tạo Video chính */}
-              <div className="flex justify-end">
+              {/* Watermark bản quyền & Nút Tạo Video chính */}
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <WatermarkControl />
                 <Button
                   size="lg"
                   tone="brand"
@@ -1018,6 +939,16 @@ export function PostvQuickPage() {
                   </div>
                 </div>
               </div>
+
+              {/* Cảnh báo khi bài viết gốc có dưới 10 bình luận */}
+              {(lowCommentsWarning || orderedComments.length < 10) && (
+                <div className="mb-4 flex items-center gap-2 rounded-xl border border-accent/40 bg-accent/10 px-3 py-2 text-tiny font-medium text-accent">
+                  <AlertIcon size={16} className="shrink-0 text-accent" />
+                  <span>
+                    {lowCommentsWarning || T.result.lowCommentsWarning(orderedComments.length)}
+                  </span>
+                </div>
+              )}
 
               {/* Danh sách TẤT CẢ bình luận */}
               <div className="max-h-[50vh] space-y-2 overflow-y-auto pr-1">
@@ -1205,6 +1136,20 @@ export function PostvQuickPage() {
                             </div>
                           )}
 
+                          {/* Thanh tiến trình sinh giọng VieNeu Bước 3 */}
+                          {stg === 'voice' && isCurrent && (
+                            <div className="mt-2 space-y-1">
+                              <Progress
+                                value={voiceProgress?.percent ?? 0}
+                                label="Tiến độ sinh giọng VieNeu"
+                              />
+                              <p className="text-tiny font-medium text-brand">
+                                {voiceProgress?.message || stageMessage || 'Đang sinh giọng…'} (
+                                {voiceProgress?.percent ?? 0}%)
+                              </p>
+                            </div>
+                          )}
+
                           {/* Thanh % ở bước dựng render */}
                           {stg === 'render' && isCurrent && (
                             <div className="mt-2">
@@ -1222,10 +1167,30 @@ export function PostvQuickPage() {
                   <p className="mt-4 text-center text-tiny text-muted">{stageMessage}</p>
                 )}
 
+                {/* Cảnh báo rõ nếu bài viết gốc có quá ít bình luận (< 10) */}
+                {lowCommentsWarning && !errorMessage && (
+                  <div className="mt-3 flex items-center gap-2 rounded-xl border border-accent/40 bg-accent/10 px-3 py-2 text-tiny font-medium text-accent">
+                    <AlertIcon size={16} className="shrink-0 text-accent" />
+                    <span>{lowCommentsWarning}</span>
+                  </div>
+                )}
+
                 {/* Báo lỗi nếu có */}
                 {errorMessage && (
                   <div className="mt-4 rounded-xl border border-danger/40 bg-danger/5 p-3 text-small text-danger">
                     <p className="font-semibold">{errorMessage}</p>
+                    {isLockedError && unlockTargetSlug && (
+                      <div className="mt-2">
+                        <Button
+                          size="sm"
+                          tone="soft"
+                          disabled={isUnlocking}
+                          onClick={handleUnlockProject}
+                        >
+                          {isUnlocking ? T.progress.unlocking : T.progress.unlock}
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1259,30 +1224,41 @@ export function PostvQuickPage() {
                     Math.round(output.duration ?? 0),
                   )}
                 </p>
-                {/* Cảnh báo nếu thời lượng thực tế hụt so với mục tiêu */}
+                {/* Cảnh báo nếu thời lượng thực tế hụt so với mục tiêu hoặc ít bình luận (< 10) */}
                 {(output.warning ||
+                  lowCommentsWarning ||
+                  (output.total_comments !== undefined && output.total_comments < 10) ||
                   (output.target_seconds &&
                     (output.duration ?? 0) < output.target_seconds - 5)) && (
                   <div className="mx-auto mt-2 flex max-w-md items-center justify-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-3 py-1.5 text-tiny font-medium text-accent">
                     <AlertIcon size={16} className="text-accent shrink-0" />
                     <span>
                       {output.warning ||
-                        T.result.durationWarning?.(
-                          output.target_seconds ?? 75,
-                          Math.round(output.duration ?? 0),
-                        )}
+                        lowCommentsWarning ||
+                        (output.total_comments !== undefined && output.total_comments < 10
+                          ? T.result.lowCommentsWarning(output.total_comments)
+                          : T.result.durationWarning?.(
+                              output.target_seconds ?? 75,
+                              Math.round(output.duration ?? 0),
+                            ))}
                     </span>
                   </div>
                 )}
               </div>
 
-              {/* Trình phát video 9:16 */}
-              <div className="mx-auto max-w-[360px] overflow-hidden rounded-2xl border border-line bg-black shadow-2xl">
+              {/* Trình phát video 9:16 nhỏ gọn đặt trung tâm */}
+              <div className="mb-2 flex justify-center">
+                <SafeZoneToolbar platform={safeZone} onChange={setSafeZone} />
+              </div>
+              <div className="relative mx-auto w-full max-w-[240px] sm:max-w-[260px] overflow-hidden rounded-2xl border border-line bg-black shadow-xl">
+                <SafeZoneOverlay platform={safeZone} />
                 {output.video ? (
                   <video
+                    ref={outputVideoRef}
                     src={fileUrl(output.video)}
                     controls
                     playsInline
+                    preload="metadata"
                     className="aspect-[9/16] w-full object-contain"
                   />
                 ) : (
@@ -1292,18 +1268,46 @@ export function PostvQuickPage() {
                 )}
               </div>
 
-              {/* Các nút hành động chính */}
+              {/* Các nút thao tác chính: Tải video, Mở thư mục, Render lại */}
               <div className="space-y-3">
-                {output.video && (
-                  <a
-                    href={fileUrl(output.video)}
-                    download
-                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand py-3.5 text-body font-bold text-ink shadow-md transition-all hover:brightness-105 active:scale-[0.99]"
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  {output.video && (
+                    <a
+                      href={fileUrl(output.video)}
+                      download
+                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand px-5 py-2.5 text-small font-bold text-ink shadow-md transition-all hover:brightness-105 active:scale-[0.99]"
+                    >
+                      <DownloadIcon size={18} />
+                      {T.result.downloadVideo}
+                    </a>
+                  )}
+                  {(output.project_slug || projectSlug) && (
+                    <Button
+                      size="md"
+                      tone="soft"
+                      onClick={() => {
+                        const targetSlug = output.project_slug || projectSlug;
+                        if (targetSlug) {
+                          void api
+                            .openPostvFolder(targetSlug)
+                            .catch((e) => setErrorMessage(String(e)));
+                        }
+                      }}
+                    >
+                      <FolderIcon size={16} />
+                      {T.result.openFolder}
+                    </Button>
+                  )}
+                  <Button
+                    size="md"
+                    tone="soft"
+                    disabled={isSubmitting || !submittedInput.trim()}
+                    onClick={() => void handleStartAuto(true)}
                   >
-                    <DownloadIcon size={20} />
-                    {T.result.downloadVideo}
-                  </a>
-                )}
+                    <PlayIcon size={16} />
+                    {T.result.reRender}
+                  </Button>
+                </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {output.publish && (

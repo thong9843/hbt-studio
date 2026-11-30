@@ -278,6 +278,12 @@ def delete_postv_project(slug: str, state: State):
     return Response(status_code=204)
 
 
+@router.post("/postv/{slug}/unlock")
+def unlock_postv_project(slug: str, state: State):
+    """Huỷ tác vụ bị kẹt và mở khoá dự án PostV."""
+    return state.jobs.unlock_project(slug)
+
+
 @router.post("/projects/{slug}/postv/script/check")
 def script_check(slug: str, state: State):
     """Ước thời lượng và nhắc từ nhạy cảm của dự án PostV (chỉ nhắc, không chặn)."""
@@ -826,3 +832,20 @@ def delete_postv_source(slug: str, state: State) -> None:
         c.text = ""
     project.source.url = ""
     state.storage.save_any(slug, project)
+
+
+@router.post("/postv/{slug}/open-folder")
+def open_postv_folder(slug: str, state: State) -> dict[str, Any]:
+    """Mở thư mục chứa video/dự án PostV trên máy local."""
+    import os
+    import sys
+
+    project_dir = state.storage.project_dir(slug)
+    renders_dir = project_dir / "renders"
+    target = renders_dir if renders_dir.is_dir() else project_dir
+    if sys.platform == "win32" and hasattr(os, "startfile"):
+        try:
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        except OSError:
+            pass
+    return {"ok": True, "path": str(target)}

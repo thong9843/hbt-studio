@@ -1,4 +1,4 @@
-import { act, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -87,25 +87,27 @@ describe('PostvQuickPage', () => {
 
     // Hàng chip tuỳ chọn
     await waitFor(() => {
-      const voiceSelect = screen.getByLabelText('Giọng');
-      expect(voiceSelect).toHaveValue('adam-bua');
-      const bgmSelect = screen.getByLabelText('Nhạc nền');
-      expect(bgmSelect).toHaveValue('lo-fi-chill');
+      const voiceSelect = screen.getByRole('combobox', { name: 'Giọng' });
+      expect(voiceSelect).toHaveAttribute('data-value', 'adam-bua');
+      const bgmSelect = screen.getByRole('combobox', { name: 'Nhạc nền' });
+      expect(bgmSelect).toHaveAttribute('data-value', 'lo-fi-chill');
     });
-    const durationSelect = screen.getByLabelText('Thời lượng');
-    expect(durationSelect).toHaveValue('90');
+    const durationSelect = screen.getByRole('combobox', { name: 'Thời lượng' });
+    expect(durationSelect).toHaveAttribute('data-value', '90');
+    fireEvent.click(durationSelect);
     expect(screen.getByRole('option', { name: '1m' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: '1m30s' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: '2m' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: '2m30s' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: '3m' })).toBeInTheDocument();
+    fireEvent.keyDown(durationSelect, { key: 'Escape' });
 
     expect(screen.getByText(/Bình luận: Tự động/)).toBeInTheDocument();
     expect(screen.getByText('60 fps')).toBeInTheDocument();
     expect(screen.getByText('Outro: Bật')).toBeInTheDocument();
 
-    // Cột trái video gần đây
-    expect(await screen.findByText('Bài cũ Threads')).toBeInTheDocument();
+    // Khu vực Video gần đây đã được chuyển sang Asset Hub
+    expect(screen.queryByText('Video gần đây')).toBeNull();
   });
 
   it('enables submit button upon typing, submits on Enter and sends options', async () => {
@@ -140,12 +142,16 @@ describe('PostvQuickPage', () => {
     const submitBtn = screen.getByRole('button', { name: 'Tạo video' });
 
     await waitFor(() => {
-      expect(screen.getByLabelText('Nhạc nền')).toHaveValue('lo-fi-chill');
+      expect(screen.getByRole('combobox', { name: 'Nhạc nền' })).toHaveAttribute(
+        'data-value',
+        'lo-fi-chill',
+      );
     });
 
     // Đổi thời lượng sang 3m (180s)
-    const durationSelect = screen.getByLabelText('Thời lượng');
-    await user.selectOptions(durationSelect, '180');
+    const durationSelect = screen.getByRole('combobox', { name: 'Thời lượng' });
+    await user.click(durationSelect);
+    await user.click(screen.getByRole('option', { name: '3m' }));
 
     // Gõ link vào
     await user.type(textarea, 'https://www.threads.net/@user/post/xyz');
@@ -455,14 +461,15 @@ describe('PostvQuickPage', () => {
     page();
 
     await waitFor(() => {
-      const voiceSelect = screen.getByLabelText('Giọng');
-      expect(voiceSelect).toHaveValue('adam-bua');
+      const voiceSelect = screen.getByRole('combobox', { name: 'Giọng' });
+      expect(voiceSelect).toHaveAttribute('data-value', 'adam-bua');
     });
-    const voiceSelect = screen.getByLabelText('Giọng');
+    const voiceSelect = screen.getByRole('combobox', { name: 'Giọng' });
 
     // Đổi giọng sang Mai Anh
-    await user.selectOptions(voiceSelect, 'mai-anh');
-    expect(voiceSelect).toHaveValue('mai-anh');
+    await user.click(voiceSelect);
+    await user.click(screen.getByRole('option', { name: 'Mai Anh' }));
+    expect(voiceSelect).toHaveAttribute('data-value', 'mai-anh');
 
     await waitFor(() => {
       expect(settingsSent.body).not.toBeNull();
@@ -474,46 +481,131 @@ describe('PostvQuickPage', () => {
     expect(previewBtn).toBeInTheDocument();
   });
 
-  it('provides three-dot menu on recent video cards with Open, Download and Delete confirmation', async () => {
-    const user = userEvent.setup();
-    let deleteCalled = false;
-
+  it('omits recent videos sidebar because history is centralized in Asset Hub', async () => {
     stubFetch({
       'GET /api/projects': defaultProjects,
       'GET /api/voices': defaultVoices,
       'GET /api/postv/settings': { voice_id: 'adam-bua' },
       'GET /api/gd2/voice/preferences': { voice_id: 'adam-bua' },
       'GET /api/jobs': [],
-      'DELETE /api/postv/bai-cu': () => {
-        deleteCalled = true;
-        return json({ ok: true });
+    });
+
+    page();
+
+    expect(await screen.findByText('Tạo video Threads')).toBeInTheDocument();
+    expect(screen.queryByText('Video gần đây')).toBeNull();
+    expect(screen.queryByText('Bài cũ Threads')).toBeNull();
+  });
+
+  it('shows immediate warning banner when fetched post has fewer than 10 comments', async () => {
+    const user = userEvent.setup();
+    stubFetch({
+      'GET /api/projects': defaultProjects,
+      'GET /api/voices': defaultVoices,
+      'GET /api/music': defaultMusic,
+      'GET /api/postv/settings': { voice_id: 'adam-bua' },
+      'GET /api/gd2/voice/preferences': { voice_id: 'adam-bua' },
+      'GET /api/jobs': [],
+      'POST /api/postv/auto': () =>
+        json({
+          project_slug: 'postv-low-cmt',
+          job_id: 'job-low-1',
+          existing_slug: null,
+        }),
+    });
+
+    page();
+
+    const textarea = await screen.findByPlaceholderText('Dán link bài Threads hoặc dán chữ bài…');
+    await user.type(textarea, 'https://www.threads.net/@author/post/LOW99');
+    await user.click(screen.getByRole('button', { name: 'Tạo video' }));
+
+    expect(await screen.findByText('Tiến trình tạo video')).toBeInTheDocument();
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+
+    const es = FakeEventSource.instances[0];
+    act(() => {
+      es.emit('progress', {
+        stage: 'pick',
+        status: 'done',
+        progress: 30,
+        message: 'Đã chọn 4/4 bình luận',
+        data: {
+          handle: 'author',
+          snippet: 'Bài viết ít bình luận',
+          picked_count: 4,
+          total_comments: 4,
+          target_seconds: 120,
+          estimated_seconds: 28,
+          low_comments_warning:
+            'Bài viết gốc chỉ có 4 bình luận (< 10), video có thể ngắn hơn mục tiêu.',
+        },
+      });
+    });
+
+    expect(await screen.findByText(/chỉ có 4 bình luận \(< 10\)/i)).toBeInTheDocument();
+  });
+
+  it('shows Step 3 VieNeu voice progress bar and unlock button on 409 lock error', async () => {
+    const user = userEvent.setup();
+    let unlockedSlug = '';
+    stubFetch({
+      'GET /api/projects': defaultProjects,
+      'GET /api/voices': defaultVoices,
+      'GET /api/music': defaultMusic,
+      'GET /api/postv/settings': { voice_id: 'adam-bua' },
+      'GET /api/gd2/voice/preferences': { voice_id: 'adam-bua' },
+      'GET /api/jobs': [],
+      'POST /api/postv/auto': () =>
+        json({
+          project_slug: 'bai-cu',
+          job_id: 'job-voice-prog',
+          existing_slug: null,
+        }),
+      'POST /api/projects/bai-cu/unlock': () => {
+        unlockedSlug = 'bai-cu';
+        return json({ ok: true, slug: 'bai-cu', unlocked: 1 });
       },
     });
 
     page();
 
-    expect(await screen.findByText('Bài cũ Threads')).toBeInTheDocument();
+    const textarea = await screen.findByPlaceholderText('Dán link bài Threads hoặc dán chữ bài…');
+    await user.type(textarea, 'Bài test tiến trình giọng');
+    await user.click(screen.getByRole('button', { name: 'Tạo video' }));
 
-    // Bấm nút ⋮ (ba chấm dọc)
-    const moreBtn = screen.getByTitle('Tuỳ chọn');
-    await user.click(moreBtn);
-
-    // Menu bung ra
-    expect(await screen.findByRole('menuitem', { name: 'Mở' })).toBeInTheDocument();
-    expect(screen.getByRole('menuitem', { name: 'Tải video' })).toBeInTheDocument();
-    const deleteBtn = screen.getByRole('menuitem', { name: 'Xoá' });
-    expect(deleteBtn).toBeInTheDocument();
-
-    // Bấm Xoá
-    await user.click(deleteBtn);
-
-    // Hộp xác nhận mở ra
-    expect(await screen.findByText('Xoá video này?')).toBeInTheDocument();
-    const confirmDeleteBtn = screen.getByRole('button', { name: 'Xoá' });
-    await user.click(confirmDeleteBtn);
-
-    await waitFor(() => {
-      expect(deleteCalled).toBe(true);
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+    const es = FakeEventSource.instances[0];
+    act(() => {
+      es.emit('progress', {
+        stage: 'voice',
+        step: 'voice',
+        status: 'running',
+        progress: 53,
+        current: 2,
+        total: 5,
+        percent: 40,
+        message: 'Đang sinh giọng bình luận 2/5...',
+      });
     });
+
+    expect(
+      await screen.findByRole('progressbar', { name: 'Tiến độ sinh giọng VieNeu' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Đang sinh giọng bình luận 2\/5\.\.\. \(40%\)/)).toBeInTheDocument();
+
+    // Khi gặp lỗi khoá dự án 409, hiện nút Huỷ tác vụ bị kẹt / Mở khoá dự án
+    act(() => {
+      es.emit('end', {
+        status: 'failed',
+        error: 'Dự án đang được dựng hoặc đang sinh giọng, hãy đợi hoặc huỷ job',
+      });
+    });
+
+    const unlockBtn = await screen.findByRole('button', {
+      name: /Huỷ tác vụ bị kẹt \/ Mở khoá dự án/i,
+    });
+    await user.click(unlockBtn);
+    await waitFor(() => expect(unlockedSlug).toBe('bai-cu'));
   });
 });

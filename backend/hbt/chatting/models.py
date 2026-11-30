@@ -25,6 +25,7 @@ class Character(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     side: Literal["left", "right"]
     voice: str = "nam_1"
+    gender: Literal["female", "male"] | None = None
     avatar: str | None = None
 
 
@@ -36,6 +37,16 @@ class Message(BaseModel):
     display_text: str | None = None
     spoken_text: str | None = None
     sticker: str | None = None
+    meme_id: str | None = None
+    beat_role: str | None = None
+    intensity: int = Field(default=2, ge=1, le=5)
+    meme_query: str | None = None
+    sfx_query: str | None = None
+    sfx_id: str | None = None
+    asset_origin: Literal["local", "online_fetched"] | None = None
+    media_type: Literal["none", "image", "video"] = "none"
+    media_path: str | None = None
+    media_hint: str | None = None
 
     @model_validator(mode="after")
     def populate_display_and_spoken(self) -> Message:
@@ -69,10 +80,24 @@ class BackgroundInfo(BaseModel):
 class ChatDoc(BaseModel):
     hbt_chat: Literal[1] = 1
     title: str = Field(min_length=1, max_length=200)
-    platform: Literal["messenger", "zalo"] = "messenger"
+    platform: Literal["messenger", "instagram"] = "messenger"
+
+    @field_validator("platform", mode="before")
+    @classmethod
+    def normalize_platform(cls, v: object) -> str:
+        s = str(v or "messenger").strip().lower()
+        if s == "zalo":
+            return "messenger"
+        if s in ("messenger", "instagram"):
+            return s
+        return str(v)
+
     source: SourceInfo = Field(default_factory=SourceInfo)
     background: BackgroundInfo = Field(default_factory=BackgroundInfo)
+    aspect_mode: Literal["fill", "fit"] = "fit"
     music: str | None = "chill_02"
+    music_mood: str | None = None
+    auto_fetch_online: bool = True
     target_duration_s: float | None = Field(default=None, ge=30.0, le=300.0)
     characters: list[Character]
     messages: list[Message]

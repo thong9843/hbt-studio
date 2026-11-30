@@ -201,23 +201,37 @@ def build_asset(
                     project_dir=project_dir,
                 )
             by_scale[k_count] = image.crop(box)
+            if k_count < 1.0:
+                image.close()
         crop = by_scale[k_count]
+        resized: Image.Image | None = None
+        frame: Image.Image | None = None
+        to_save = crop
         if bounce:
             factor = bounce_scale(at, bcfg)
+            src_img = crop
             if factor != 1.0:
-                crop = crop.resize((round(w * factor), round(h * factor)), Image.LANCZOS)
+                resized = crop.resize((round(w * factor), round(h * factor)), Image.LANCZOS)
+                src_img = resized
             frame = Image.new("RGBA", canvas, (0, 0, 0, 0))
             frame.alpha_composite(
-                crop, ((canvas[0] - crop.width) // 2, (canvas[1] - crop.height) // 2)
+                src_img, ((canvas[0] - src_img.width) // 2, (canvas[1] - src_img.height) // 2)
             )
-            crop = frame
-        raw = crop.tobytes()
-        if raw == previous:  # giống trạng thái trước: gộp vào, không thêm
-            continue
-        previous = raw
-        name = f"{key[:10]}-{k:02d}.png"
-        crop.save(out_dir / name)
-        states.append((name, at))
+            to_save = frame
+        raw = to_save.tobytes()
+        if raw != previous:  # giống trạng thái trước: gộp vào, không thêm
+            previous = raw
+            name = f"{key[:10]}-{k:02d}.png"
+            to_save.save(out_dir / name)
+            states.append((name, at))
+        if resized is not None:
+            resized.close()
+        if frame is not None:
+            frame.close()
+    for cached_img in by_scale.values():
+        cached_img.close()
+    by_scale.clear()
+    final.close()
     if bounce:  # đặt khung cố định sao cho tâm trùng tâm thẻ gốc
         x, y = x + w // 2 - canvas[0] // 2, y + h // 2 - canvas[1] // 2
     box_xywh = [x, y, *canvas]
@@ -245,10 +259,10 @@ def card_timing(span: CardSpan, tpl: dict, mode: str, total: float) -> dict:
     anim = tpl["anim"]
     smooth, bounce = anim["smooth"], anim["bounce"]
     bounced = span.fresh and (mode == "bounce" or span.kind == "hook")
-    if not span.fresh:
-        in_d, slide = smooth["change"], 0.0
-    elif bounced:
+    if bounced:
         in_d, slide = bounce["duration"], 0.0
+    elif not span.fresh:
+        in_d, slide = smooth["change"], float(smooth["slide"])
     else:
         in_d, slide = smooth["in"], float(smooth["slide"])
     out_d = smooth["change"] if span.handoff else smooth["out"]
@@ -274,7 +288,7 @@ def card_chain(
     prev: str,
     out: str,
 ) -> list[str]:
-    """Các đoạn filtergraph đưa thẻ (input số `index`) lên `prev` → `out`."""
+    """Filtergraph đưa thẻ (input số `index`) lên `prev` → `out` với Fade + Slide-up mượt."""
     t_in, s = timing["in"], span.start
     chain = [f"[{index}:v]fps={fps},format=rgba"]
     if scale != 1.0:
@@ -283,7 +297,7 @@ def card_chain(
     if timing["slide"]:
         slide = timing["slide"] * scale
         pos = (
-            f"x={_num(x0)}:y='{_num(y0)}-{_num(slide)}*pow(max(1-(t-{_num(s)})/{_num(t_in)},0),3)'"
+            f"x={_num(x0)}:y='{_num(y0)}+{_num(slide)}*pow(max(1-(t-{_num(s)})/{_num(t_in)},0),3)'"
         )
     else:
         pos = f"x={_num(x0)}:y={_num(y0)}"
@@ -292,5 +306,5 @@ def card_chain(
     chain.append(f"setpts=PTS+{_num(s)}/TB[{label}]")
     return [
         ",".join(chain),
-        f"[{prev}][{label}]overlay={pos}:eval=frame:eof_action=pass:repeatlast=0[{out}]",
+        f"[{prev}][{label}]overlay={pos}:eval=frame:eof_action=pass:repeatlast=0:format=auto[{out}]",
     ]
