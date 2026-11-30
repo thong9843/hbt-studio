@@ -162,6 +162,15 @@ def test_render_problems():
     )
     assert ready.render_problems() == []
 
+    video_only = PostvProject.model_validate(
+        postv(
+            post={"text": "", "media": ["media/clip.mp4"]},
+            segments=[{"role": "post", "voice": "Xem đoạn clip đang gây chú ý này nhé."}],
+            voice={"engine": "file", "file": "voice.wav"},
+        )
+    )
+    assert video_only.render_problems() == []
+
 
 def test_missing_commentary_is_not_a_problem():
     """Chủ dự án chốt chỉ nhắc (K-24): thiếu commentary không chặn dựng."""

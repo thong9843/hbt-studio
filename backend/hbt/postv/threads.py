@@ -7,7 +7,6 @@ không tốn RAM, không cần mở trình duyệt và không cần token API ch
 from __future__ import annotations
 
 import html
-import io
 import json
 import logging
 import re
@@ -19,9 +18,14 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from PIL import Image
 
 from hbt.postv.parse import ParsedComment, ParsedPost, ParseResult, parse_threads_text
+from hbt.shared.scrapers import (
+    download_media_assets,
+    extract_best_video_url,
+    extract_threads_node_media,
+    merge_dom_video_urls,
+)
 
 log = logging.getLogger(__name__)
 
@@ -259,6 +263,8 @@ def extract_threads_post(
         warnings.append("Bài viết không có chữ hoặc chỉ chứa hình ảnh.")
 
     media_urls = _extract_post_media_urls_from_blobs(all_json_blobs, og.get("og:image"))
+    if isinstance(browser_data, dict):
+        media_urls = merge_dom_video_urls(media_urls, browser_data.get("dom_video_urls"))
     post = ParsedPost(handle=handle, age="vừa xong", text=caption)
 
     comments = (
@@ -371,6 +377,19 @@ def _is_avatar_url(url: str) -> bool:
     return "profile" in low or "t51.2885-19" in low or "s150x150" in low or "150x150" in low
 
 
+def _is_non_content_og_image(url: str) -> bool:
+    low = url.lower()
+    return _is_avatar_url(url) or "static.cdninstagram.com" in low or "/rsrc.php/" in low
+
+
+def _media_dedup_key(url: str) -> str:
+    try:
+        name = Path(urlparse(url).path.rstrip("/")).name.lower()
+        return name if "." in name else url
+    except Exception:
+        return url
+
+
 def _best_candidate_url(image_versions2: Any) -> str | None:
     if not isinstance(image_versions2, dict):
         return None
@@ -396,52 +415,12 @@ def _best_candidate_url(image_versions2: Any) -> str | None:
 
 def _best_video_url(video_versions: Any) -> str | None:
     """Chọn URL video .mp4 có độ phân giải tốt nhất từ video_versions."""
-    if not isinstance(video_versions, list) or not video_versions:
-        return None
-    best_url: str | None = None
-    best_score = -1
-    for item in video_versions:
-        if not isinstance(item, dict):
-            continue
-        url = item.get("url")
-        if not isinstance(url, str) or not url.strip():
-            continue
-        w = int(item.get("width") or 0)
-        h = int(item.get("height") or 0)
-        score = w * h
-        if score > best_score:
-            best_score = score
-            best_url = url
-    return best_url
+    return extract_best_video_url(video_versions)
 
 
 def _node_media_urls(node: dict[str, Any]) -> list[str]:
     """Trích xuất ảnh, GIF và video (.mp4) đính kèm trên 1 node bài viết/bình luận Threads."""
-    urls: list[str] = []
-
-    def _add(u: str | None) -> None:
-        if not u or not isinstance(u, str):
-            return
-        clean = u.replace("\\/", "/").strip()
-        if clean.startswith("http") and not _is_avatar_url(clean) and clean not in urls:
-            urls.append(clean)
-
-    carousel = node.get("carousel_media")
-    if isinstance(carousel, list) and carousel:
-        for item in carousel:
-            if isinstance(item, dict):
-                _add(_best_video_url(item.get("video_versions")))
-                _add(_best_candidate_url(item.get("image_versions2")))
-                if isinstance(item.get("display_url"), str):
-                    _add(item.get("display_url"))
-    _add(_best_video_url(node.get("video_versions")))
-    if isinstance(node.get("gif_url"), str):
-        _add(node.get("gif_url"))
-    if "image_versions2" in node:
-        _add(_best_candidate_url(node.get("image_versions2")))
-    if isinstance(node.get("display_url"), str):
-        _add(node.get("display_url"))
-    return urls
+    return extract_threads_node_media(node)
 
 
 def _extract_post_media_urls_from_blobs(
@@ -465,12 +444,19 @@ def _extract_post_media_urls_from_blobs(
         }
     )
 
+    seen_keys: set[str] = set()
+
     def _add(u: str | None) -> None:
         if not u or not isinstance(u, str):
             return
         clean = u.replace("\\/", "/").strip()
-        if clean.startswith("http") and not _is_avatar_url(clean) and clean not in urls:
-            urls.append(clean)
+        if not clean.startswith("http") or _is_avatar_url(clean) or clean in urls:
+            return
+        key = _media_dedup_key(clean)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        urls.append(clean)
 
     def _walk_media(node: Any) -> None:
         if isinstance(node, dict):
@@ -490,7 +476,17 @@ def _extract_post_media_urls_from_blobs(
 
     cdn_pattern = re.compile(r'https://[^"\',\s\\]+(?:cdninstagram|fbcdn)[^"\',\s\\]+')
     for script in json_blobs:
-        if any(k in script for k in ("carousel_media", "image_versions2", "display_url")):
+        if any(
+            k in script
+            for k in (
+                "carousel_media",
+                "image_versions2",
+                "display_url",
+                "video_versions",
+                "video_dash_manifest",
+                "gif_url",
+            )
+        ):
             try:
                 _walk_media(json.loads(script))
             except Exception:
@@ -499,11 +495,8 @@ def _extract_post_media_urls_from_blobs(
                     if "640x640" not in u:
                         _add(u)
 
-    if not urls and og_img:
+    if not urls and og_img and not _is_non_content_og_image(og_img):
         _add(og_img)
-    elif og_img and not _is_avatar_url(og_img):
-        if og_img not in urls and "640x640" not in og_img:
-            urls.insert(0, og_img)
 
     return urls
 
@@ -516,47 +509,19 @@ def _extract_post_media_urls(raw_html: str, og_img: str | None = None) -> list[s
 def download_post_media(
     urls: Sequence[str],
     media_dir: Path,
-    timeout: float = 15.0,
+    timeout: float = 10.0,
     max_items: int = 30,
     prefix: str = "img",
 ) -> list[Path]:
-    """Tải danh sách ảnh đính kèm về `media_dir` đầy đủ đuôi mở rộng, xác thực bằng Pillow."""
-    if not urls:
-        return []
-    media_dir.mkdir(parents=True, exist_ok=True)
-    saved: list[Path] = []
-    fmt_ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
-
-    try:
-        with httpx.Client(follow_redirects=True, timeout=timeout, headers=BOT_HEADERS) as client:
-            for idx, url in enumerate(urls[:max_items], 1):
-                clean_u = (url or "").strip()
-                if not clean_u.startswith(("http://", "https://")):
-                    continue
-                try:
-                    resp = client.get(clean_u)
-                    if resp.status_code != 200 or not resp.content:
-                        continue
-                    ctype = (resp.headers.get("content-type") or "").lower()
-                    path_lower = urlparse(clean_u).path.lower()
-                    if "video/mp4" in ctype or path_lower.endswith(".mp4"):
-                        ext = ".mp4"
-                    elif "image/gif" in ctype or path_lower.endswith(".gif"):
-                        ext = ".gif"
-                    else:
-                        with Image.open(io.BytesIO(resp.content)) as im:
-                            im.verify()
-                        with Image.open(io.BytesIO(resp.content)) as im2:
-                            ext = fmt_ext.get((im2.format or "").upper(), ".jpg")
-                    target = media_dir / f"{prefix}_{idx:02d}{ext}"
-                    target.write_bytes(resp.content)
-                    saved.append(target)
-                except Exception as exc:
-                    log.debug("Không tải được ảnh bài viết (%s): %s", clean_u, exc)
-                    continue
-    except Exception as exc:
-        log.warning("Lỗi tải media bài viết: %s", exc)
-    return saved
+    """Tải danh sách video/GIF/ảnh đính kèm về `media_dir` an toàn qua `shared.scrapers`."""
+    return download_media_assets(
+        urls,
+        media_dir,
+        headers=BOT_HEADERS,
+        timeout=timeout,
+        max_items=max_items,
+        prefix=prefix,
+    )
 
 
 def _extract_post_node_fields(node: dict[str, Any]) -> tuple[str, str, int, int] | None:

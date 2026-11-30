@@ -13,17 +13,19 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import random
 import re
 import threading
 import unicodedata
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from hbt.pipeline.cancel import RenderCancelled
 from hbt.pipeline.render import RenderOptions
 from hbt.postv.audio import pick_default_bgm
-from hbt.postv.auto_script import clean_voice_text
+from hbt.postv.auto_script import clean_voice_text, default_media_post_voice
 from hbt.postv.backgrounds import BackgroundLibrary
 from hbt.postv.models import PostvComment, PostvPost, PostvProject, PostvSegment
 from hbt.postv.parse import parse_threads_text
@@ -40,6 +42,7 @@ from hbt.postv.timeline import (
     estimate_tts_seconds,
 )
 from hbt.postv.voice import VoiceUnavailable, build_plan, synthesize_plan
+from hbt.shared.llm import GEMINI_MODEL, GeminiClientError, generate_structured_json
 from hbt.storage import Storage
 
 log = logging.getLogger(__name__)
@@ -374,11 +377,20 @@ def _step_fetch(job_manager: Any, job: Any, raw_input: str, logger: logging.Logg
 MIN_COMMENT_LENGTH = 8
 MAX_AUTO_COMMENTS = 200
 LOW_COMMENTS_THRESHOLD = 10
+TIER1_CANDIDATE_LIMIT = 15
+COMMENT_CURATOR_MODEL = GEMINI_MODEL
 SPAM_COMMENT_RE = re.compile(
     r"(?:^|\b)(?:check\s+bio|link\s+(?:ở|trong|dưới)?\s*bio|ib\s+zalo|"
     r"tương\s+tác\s+chéo|follow\s+chéo|fl\s+chéo|mua\s+ngay\s+tại|shopee\.vn|lazada\.vn)(?:\b|$)"
-    r"|^https?://\S+$"
+    r"|(?:https?://\S+|www\.\S+)"
     r"|^(?:@[A-Za-z0-9._]+\s*)+$",
+    re.IGNORECASE,
+)
+FILLER_COMMENT_RE = re.compile(
+    r"^(?:hóng|chấm|xin\s*link(?:\s+(?:với|nha|nhé|ạ|bạn|mình|ad|ơi))*|"
+    r"xin\s*in4|xin\s*info|kkk+|haha+|hihi+|hehe+|oke+|ok+|up|"
+    r"cmt\s*dạo|comment\s*dạo|đẩy\s*tương\s*tác|first|tem|xin\s*vía|"
+    r"hay\s*quá|đỉnh|xỉu|chịu|quá\s*đỉnh|chuẩn)$",
     re.IGNORECASE,
 )
 HUMOR_CUE_RE = re.compile(
@@ -387,25 +399,86 @@ HUMOR_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
+COMMENT_CURATOR_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "selected": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "id": {"type": "STRING"},
+                    "lead_in": {"type": "STRING"},
+                    "reason": {"type": "STRING"},
+                },
+                "required": ["id", "lead_in", "reason"],
+            },
+        }
+    },
+    "required": ["selected"],
+}
+
+_CURATOR_SYSTEM_PROMPT = (
+    "Bạn là biên tập viên video ngắn Threads tiếng Việt (kênh Hay Biết Tuốt).\n"
+    "Nhiệm vụ: đọc bài gốc và ứng viên bình luận đã lọc rác (gồm id, likes, replies), "
+    "rồi chọn đúng 3–5 bình luận đắt giá nhất (thông minh, hài hước/mặn, phản biện sắc bén), "
+    "loại bỏ bình luận xàm hoặc lặp ý dù nằm ở đầu danh sách.\n"
+    "Sắp xếp các bình luận được chọn theo mạch cảm xúc tăng dần: "
+    "1) mở góc nhìn gần gũi -> 2) bổ sung hoặc phản biện sắc -> 3) chốt mặn / punchline.\n"
+    "Với mỗi bình luận được chọn, viết 1 câu dẫn nối tiếng Việt tự nhiên thật ngắn (5–14 từ, "
+    "KHÔNG dùng ký tự `{`, `}`, `|`, không xưng hô thô, dùng cho giọng đọc VieNeu).\n"
+    "CHỈ được dùng đúng `id` có trong danh sách ứng viên, trả về JSON theo schema."
+)
+
+
+@dataclass(frozen=True)
+class CuratedCommentPlan:
+    selected_ids: list[str]
+    lead_ins: dict[str, str] = field(default_factory=dict)
+    reasons: dict[str, str] = field(default_factory=dict)
+    tier2_used: bool = False
+    model: str = COMMENT_CURATOR_MODEL
+    fallback_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class TwoTierSelectionResult:
+    selected: list[PostvComment]
+    tier1_candidates: list[PostvComment]
+    rejected: list[dict[str, Any]]
+    plan: CuratedCommentPlan
+
 
 def _is_spam_comment(text: str) -> bool:
     return bool(SPAM_COMMENT_RE.search(text.strip()))
 
 
+def _strip_noise_for_substance(text: str) -> str:
+    s = re.sub(r"https?://\S+|www\.\S+", " ", text)
+    s = re.sub(r"@[A-Za-z0-9._]+", " ", s)
+    s = re.sub(r"[^\w\s]", " ", s, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def score_comment(comment: PostvComment, child_count: int = 0) -> float:
-    """Chấm điểm bình luận theo tương tác (like/reply), độ dài có nghĩa và độ hài hước/cao trào."""
+    """Chấm điểm tổng hợp: log1p(likes)*1.0 + log1p(replies)*1.4 + thưởng/phạt độ sâu câu."""
     likes = float(comment.likes or 0)
     replies = float(comment.replies or 0) + float(child_count)
     text = comment.text.strip()
     clean_len = len(re.sub(r"\s+", " ", text))
 
-    # Tương tác cao luôn là tín hiệu hàng đầu nhưng không áp đảo hoàn toàn comment dài/hài hước
-    like_score = math.log1p(max(likes, 0.0)) * 12.0 + min(likes, 5000.0) * 0.02
-    reply_score = replies * 8.0
-    length_bonus = min(max(clean_len - 12, 0), 220) * 0.08
+    like_score = math.log1p(max(likes, 0.0)) * 1.0
+    reply_score = math.log1p(max(replies, 0.0)) * 1.4
+    if 25 <= clean_len <= 220:
+        length_bonus = 1.2
+    elif clean_len < 25:
+        length_bonus = max(clean_len - MIN_COMMENT_LENGTH, 0) / 17.0 * 1.0
+    else:
+        length_bonus = 1.2 - min((clean_len - 220) * 0.006, 1.4)
+
     humor_hits = len(HUMOR_CUE_RE.findall(text))
-    humor_bonus = min(humor_hits, 3) * 6.0
-    punct_bonus = 2.0 if ("!" in text or "?" in text) else 0.0
+    humor_bonus = min(humor_hits, 2) * 0.35
+    punct_bonus = 0.2 if ("!" in text or "?" in text) else 0.0
     return like_score + reply_score + length_bonus + humor_bonus + punct_bonus
 
 
@@ -416,10 +489,14 @@ def inspect_comment_filter(
 ) -> str | None:
     """Trả về lý do không đạt ('ngắn', 'trùng', 'từ nhạy cảm', 'rác'), None nếu hợp lệ."""
     raw = comment.text.strip()
-    if len(raw) < MIN_COMMENT_LENGTH or not any(ch.isalnum() for ch in raw):
-        return "ngắn"
     if _is_spam_comment(raw):
         return "rác"
+    substance = _strip_noise_for_substance(raw)
+    if FILLER_COMMENT_RE.match(substance):
+        return "rác"
+    alnum_chars = sum(1 for ch in substance if ch.isalnum())
+    if alnum_chars < MIN_COMMENT_LENGTH:
+        return "ngắn"
     norm = re.sub(r"\s+", " ", unicodedata.normalize("NFC", raw).casefold()).strip()
     if norm in seen:
         return "trùng"
@@ -437,8 +514,8 @@ def _filter_comments(
     censor_matchers: list[Any] | None = None,
 ) -> list[PostvComment]:
     """Lọc bình luận trước khi xếp hạng:
-    - >= 8 ký tự (MIN_COMMENT_LENGTH)
-    - không chỉ toàn emoji / ký hiệu (phải chứa ít nhất 1 chữ hoặc số)
+    - >= 8 ký tự có nghĩa (MIN_COMMENT_LENGTH), không rác/link/tag/filler
+    - không chỉ toàn emoji / ký hiệu
     - không trùng lặp nội dung
     - không chứa từ mức chặn (censor block)
     """
@@ -451,6 +528,179 @@ def _filter_comments(
             valid.append(c)
 
     return valid
+
+
+def _group_comment_tree(
+    valid_comments: list[PostvComment],
+) -> tuple[list[PostvComment], dict[str, list[PostvComment]], Any]:
+    valid_ids = {c.id for c in valid_comments}
+    children_by_parent: dict[str, list[PostvComment]] = {}
+    top_level: list[PostvComment] = []
+    for c in valid_comments:
+        if c.parent and c.parent in valid_ids and c.parent != c.id:
+            children_by_parent.setdefault(c.parent, []).append(c)
+        else:
+            top_level.append(c)
+
+    def _subtree_count(cid: str, _visited: set[str] | None = None) -> int:
+        visited = _visited if _visited is not None else set()
+        if cid in visited:
+            return 0
+        visited.add(cid)
+        kids = children_by_parent.get(cid, [])
+        return len(kids) + sum(_subtree_count(k.id, visited) for k in kids)
+
+    return top_level, children_by_parent, _subtree_count
+
+
+def rank_comments_tier1(
+    comments: list[PostvComment],
+    *,
+    censor_matchers: list[Any] | None = None,
+    top_n: int = TIER1_CANDIDATE_LIMIT,
+) -> tuple[list[PostvComment], list[dict[str, Any]]]:
+    """Tầng 1: lọc rác, xếp hạng tương tác log + chất lượng, trả Top N và danh sách loại."""
+    valid: list[PostvComment] = []
+    rejected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for c in comments:
+        reason = inspect_comment_filter(c, seen, censor_matchers)
+        if reason is None:
+            valid.append(c)
+        else:
+            rejected.append({"id": c.id, "handle": c.handle, "text": c.text, "reason": reason})
+
+    top_level, _, _subtree_count = _group_comment_tree(valid)
+    ranked_roots = sorted(
+        top_level,
+        key=lambda c: (-score_comment(c, _subtree_count(c.id)), c.id),
+    )
+    return ranked_roots[: max(1, top_n)], rejected
+
+
+def curate_comments_tier2(
+    post_text: str,
+    candidates: list[PostvComment],
+    *,
+    target_count: int = 5,
+    model: str = COMMENT_CURATOR_MODEL,
+    timeout: float = 12.0,
+    api_key: str | None = None,
+) -> CuratedCommentPlan:
+    """Tầng 2: dùng Gemini `gemini-3.1-flash-lite` chọn 3–5 bình luận đắt giá & sinh lời dẫn nối."""
+    if not candidates:
+        return CuratedCommentPlan(selected_ids=[], tier2_used=False, model=model)
+
+    limit = max(1, min(int(target_count), len(candidates)))
+    fallback_ids = [c.id for c in candidates[:limit]]
+    cand_lines = [
+        f'- id="{c.id}" | likes={c.likes or 0} | replies={c.replies or 0} | text="{c.text.strip()}"'
+        for c in candidates
+    ]
+    user_prompt = (
+        f"Bài viết gốc:\n{post_text.strip() or '(Bài đăng video/hình ảnh)'}\n\n"
+        f"Số lượng bình luận cần chọn: {min(3, limit)} đến {limit} bình luận.\n"
+        "Danh sách ứng viên:\n" + "\n".join(cand_lines)
+    )
+
+    try:
+        parsed, timings = generate_structured_json(
+            _CURATOR_SYSTEM_PROMPT,
+            user_prompt,
+            model=model,
+            models=[model],
+            api_key=api_key,
+            temperature=0.35,
+            timeout=timeout,
+            response_schema=COMMENT_CURATOR_SCHEMA,
+        )
+        raw_items = parsed.get("selected") if isinstance(parsed, dict) else None
+        if not isinstance(raw_items, list):
+            raise ValueError("Thiếu mảng 'selected' từ Gemini")
+
+        valid_ids = {c.id for c in candidates}
+        selected_ids: list[str] = []
+        lead_ins: dict[str, str] = {}
+        reasons: dict[str, str] = {}
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            if cid not in valid_ids or cid in selected_ids:
+                continue
+            selected_ids.append(cid)
+            lead_clean = clean_voice_text(str(item.get("lead_in") or ""))
+            if lead_clean:
+                lead_ins[cid] = lead_clean
+            reasons[cid] = str(item.get("reason") or "").strip()
+            if len(selected_ids) >= limit:
+                break
+
+        if not selected_ids:
+            raise ValueError("Gemini không trả về id bình luận hợp lệ nào")
+
+        return CuratedCommentPlan(
+            selected_ids=selected_ids,
+            lead_ins=lead_ins,
+            reasons=reasons,
+            tier2_used=True,
+            model=str(timings.get("model") or model),
+        )
+    except (GeminiClientError, Exception) as exc:
+        log.warning("Tier-2 Gemini comment curator fallback về Tier-1 (%s)", exc)
+        return CuratedCommentPlan(
+            selected_ids=fallback_ids,
+            lead_ins={},
+            reasons={},
+            tier2_used=False,
+            model=model,
+            fallback_reason=str(exc),
+        )
+
+
+def select_comments_two_tier(
+    post_text: str,
+    comments: list[PostvComment],
+    *,
+    target_count: int = 5,
+    censor_matchers: list[Any] | None = None,
+    use_tier2: bool = True,
+    model: str = COMMENT_CURATOR_MODEL,
+    timeout: float = 12.0,
+    api_key: str | None = None,
+) -> TwoTierSelectionResult:
+    """Chạy trọn quy trình 2 tầng: Tầng 1 lọc & xếp hạng -> Tầng 2 AI chọn mạch truyện & lead-in."""
+    tier1_candidates, rejected = rank_comments_tier1(
+        comments, censor_matchers=censor_matchers, top_n=TIER1_CANDIDATE_LIMIT
+    )
+    if use_tier2 and tier1_candidates:
+        plan = curate_comments_tier2(
+            post_text,
+            tier1_candidates,
+            target_count=target_count,
+            model=model,
+            timeout=timeout,
+            api_key=api_key,
+        )
+    else:
+        limit = max(1, min(int(target_count), len(tier1_candidates)))
+        plan = CuratedCommentPlan(
+            selected_ids=[c.id for c in tier1_candidates[:limit]],
+            tier2_used=False,
+            model=model,
+        )
+
+    by_id = {c.id: c for c in tier1_candidates}
+    selected = [by_id[cid] for cid in plan.selected_ids if cid in by_id]
+    for c in selected:
+        c.lead_in = plan.lead_ins.get(c.id, "")
+    return TwoTierSelectionResult(
+        selected=selected,
+        tier1_candidates=tier1_candidates,
+        rejected=rejected,
+        plan=plan,
+    )
 
 
 def _has_meme_library(library_dir: Path | str | None) -> bool:
@@ -470,7 +720,7 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
         stage=STAGE_PICK,
         status="running",
         progress=20.0,
-        message="Đang chọn bình luận hay nhất…",
+        message="Đang lọc & chọn bình luận nổi bật…",
         logger=logger,
     )
 
@@ -496,36 +746,43 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
     valid_comments = _filter_comments(project.comments, matchers)
 
     # Thuật toán Ngân sách thời gian: T_post + Sum(T_comments+T_replies) + Sum(T_memes)
-    current_sec = estimate_tts_seconds(project.post.text)
+    current_sec = estimate_tts_seconds(default_media_post_voice(project.post))
     has_memes = _has_meme_library(getattr(job_manager, "library_dir", None))
 
     # Nhóm cấu trúc Threaded Tree: cha ở trên, reply con giữ đúng thứ tự hội thoại bám ngay dưới cha
-    valid_ids = {c.id for c in valid_comments}
-    children_by_parent: dict[str, list[PostvComment]] = {}
-    top_level: list[PostvComment] = []
-    for c in valid_comments:
-        if c.parent and c.parent in valid_ids and c.parent != c.id:
-            children_by_parent.setdefault(c.parent, []).append(c)
-        else:
-            top_level.append(c)
-
-    def _subtree_count(cid: str, _visited: set[str] | None = None) -> int:
-        visited = _visited if _visited is not None else set()
-        if cid in visited:
-            return 0
-        visited.add(cid)
-        kids = children_by_parent.get(cid, [])
-        return len(kids) + sum(_subtree_count(k.id, visited) for k in kids)
+    top_level, children_by_parent, _subtree_count = _group_comment_tree(valid_comments)
 
     sorted_roots = sorted(
         top_level,
         key=lambda c: (-score_comment(c, _subtree_count(c.id)), c.id),
     )
 
-    picked_ordered: list[PostvComment] = []
-    picked_ids: set[str] = set()
+    # Tầng 2 AI Curator (mặc định bật ngoài pytest, hoặc khi caller truyền use_ai_ranker=True)
+    explicit_ai = options.get("use_ai_ranker")
+    use_ai = (
+        bool(explicit_ai) if explicit_ai is not None else (not os.getenv("PYTEST_CURRENT_TEST"))
+    )
     explicit_max = options.get("max_comments")
     max_pick = int(explicit_max) if explicit_max is not None else MAX_AUTO_COMMENTS
+
+    curated_plan = CuratedCommentPlan(selected_ids=[], tier2_used=False)
+    ordered_roots = list(sorted_roots)
+    if use_ai and sorted_roots:
+        tier1_pool = sorted_roots[:TIER1_CANDIDATE_LIMIT]
+        curate_target = min(5, max_pick, len(tier1_pool))
+        curated_plan = curate_comments_tier2(
+            project.post.text, tier1_pool, target_count=curate_target
+        )
+        curated_set = set(curated_plan.selected_ids)
+        by_id_root = {c.id: c for c in sorted_roots}
+        curated_roots = [by_id_root[cid] for cid in curated_plan.selected_ids if cid in by_id_root]
+        for cr in curated_roots:
+            cr.lead_in = curated_plan.lead_ins.get(cr.id, "")
+        remaining_roots = [c for c in sorted_roots if c.id not in curated_set]
+        ordered_roots = curated_roots + remaining_roots
+
+    picked_ordered: list[PostvComment] = []
+    picked_ids: set[str] = set()
 
     def _add_with_budget(item: PostvComment) -> None:
         nonlocal current_sec
@@ -533,6 +790,8 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
             return
         picked_ids.add(item.id)
         picked_ordered.append(item)
+        if item.lead_in.strip():
+            current_sec += estimate_tts_seconds(item.lead_in)
         current_sec += estimate_tts_seconds(item.text)
         # Ước tính phần cut-in meme (~3.0s) cho bình luận cao trào khi kho meme sẵn sàng
         if has_memes and item.parent is None and len(picked_ordered) % 3 == 1:
@@ -553,7 +812,7 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
             if current_sec >= target_seconds + 5.0:
                 break
 
-    for root in sorted_roots:
+    for root in ordered_roots:
         if _should_stop():
             break
         _add_with_budget(root)
@@ -627,6 +886,7 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
         "target_seconds": target_seconds,
         "estimated_seconds": current_sec,
         "low_comments_warning": low_comments_warning,
+        "tier2_used": curated_plan.tier2_used,
     }
 
     if pick_mode == "manual":
@@ -667,67 +927,32 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
         )
 
 
-def _infer_meme_tag(text: str) -> str | None:
-    low = text.lower()
-    if any(k in low for k in ("haha", "hihi", "cười", "chết cười", "hài", "vãi", "vl", "vcl")):
-        return "cuoi"
-    if any(k in low for k in ("sốc", "ảo", "lú", "wtf", "ủa", "trời ơi", "thật sự", "!")):
-        return "soc"
-    if any(k in low for k in ("tức", "bực", "điên", "ghét", "cay", "phẫn nộ")):
-        return "gian"
-    if any(k in low for k in ("khóc", "huhu", "buồn", "thương", "tội")):
-        return "khoc"
-    if any(k in low for k in ("bất lực", "chịu", "toang", "hết cứu", "bó tay")):
-        return "bat_luc"
-    return None
-
-
 def _assign_climax_memes(
     segments: list[PostvSegment],
     comments_by_id: dict[str, PostvComment],
     library_dir: Path | str | None,
-) -> None:
-    """Nạp toàn bộ kho meme cục bộ (library/memes/) vào vòng xoay tua Round-Robin Shuffle."""
+    *,
+    workspace_dir: Path | str | None = None,
+    auto_fetch_online: bool = False,
+) -> Any:
+    """Điều phối meme cao trào cho PostV qua Smart Asset Director dùng chung."""
     if not isinstance(library_dir, (str, Path)):
-        return
-    try:
-        from hbt.postv.memes import RoundRobinMemePool
-    except Exception:
-        return
+        return None
+    from hbt.shared.asset_director import AssetDirector
 
-    pool = RoundRobinMemePool(library_dir)
-    if pool.size == 0:
-        return
-
-    comment_segs = [(i, s) for i, s in enumerate(segments) if s.role == "comment" and s.ref]
-    if not comment_segs:
-        return
-
-    # Ưu tiên các bình luận điểm cao / cao trào, cách nhau ít nhất 1 đoạn, xoay vòng toàn kho cục bộ
-    ranked = sorted(
-        comment_segs,
-        key=lambda pair: (
-            score_comment(comments_by_id[pair[1].ref]) if pair[1].ref in comments_by_id else 0.0
-        ),
-        reverse=True,
+    lib_path = Path(library_dir)
+    ws_path = (
+        Path(workspace_dir)
+        if isinstance(workspace_dir, (str, Path))
+        else (lib_path.parent / ".postv_asset_director")
     )
-    max_memes = max(1, min(12, (len(comment_segs) + 2) // 3))
-    assigned_indices: set[int] = set()
-
-    for seg_idx, seg in ranked:
-        if len(assigned_indices) >= max_memes:
-            break
-        # Tránh gắn 2 meme liền kề nhau liên tiếp
-        if (seg_idx - 1) in assigned_indices or (seg_idx + 1) in assigned_indices:
-            continue
-        comment = comments_by_id.get(seg.ref or "")
-        text = comment.text if comment else seg.voice
-        tag = _infer_meme_tag(text)
-        chosen_path = pool.next_meme(preferred_emojis_text=text, preferred_tag=tag)
-        if chosen_path is not None and chosen_path.is_file():
-            seg.meme_id = chosen_path.name
-            seg.meme_pos = "center"
-            assigned_indices.add(seg_idx)
+    director = AssetDirector(lib_path, ws_path, engine="postv")
+    return director.direct_postv_segments(
+        segments,
+        comments_by_id,
+        auto_fetch_online=auto_fetch_online,
+        default_meme_pos="center",
+    )
 
 
 def _step_script(
@@ -746,34 +971,50 @@ def _step_script(
     if not isinstance(project, PostvProject):
         raise RuntimeError(f"'{job.slug}' không phải dự án PostV")
 
-    hook_text = get_hook_text(project.post.text, max_len=160)
+    # Mở đầu video là Thẻ Bài Gốc hoàn chỉnh & TTS đọc thẳng nội dung bài gốc ngay từ giây 0
+    post_voice = default_media_post_voice(project.post)
+    hook_text = get_hook_text(project.post.text or post_voice, max_len=160)
     project.publish.hook = hook_text
     project.hook.text = ""  # Không dùng màn hình Tiêu đề rời
 
-    # Mở đầu video là Thẻ Bài Gốc hoàn chỉnh & TTS đọc thẳng nội dung bài gốc ngay từ giây 0
-    post_voice = clean_voice_text(project.post.text) or project.post.text
     segments: list[PostvSegment] = [
         PostvSegment(role="post", card="post", voice=post_voice, speaker="post"),
     ]
 
     picked_comments = [c for c in project.comments if c.picked]
     for c in picked_comments:
+        lead_voice = clean_voice_text(getattr(c, "lead_in", ""))
+        if lead_voice:
+            segments.append(
+                PostvSegment(
+                    role="comment",
+                    card="comment",
+                    voice=lead_voice,
+                    ref=c.id,
+                    speaker="narrator",
+                )
+            )
         c_voice = clean_voice_text(c.text) or c.text
         segments.append(
             PostvSegment(role="comment", card="comment", voice=c_voice, ref=c.id, speaker=c.id)
         )
 
-    comments_by_id = {c.id: c for c in picked_comments}
-    _assign_climax_memes(segments, comments_by_id, getattr(job_manager, "library_dir", None))
-
-    project.segments = segments
-
-    # Giọng đọc: tuỳ chọn voice_id hoặc giọng nhớ gần nhất
     ws_dir = (
         job_manager.storage.workspace_dir
         if hasattr(job_manager.storage, "workspace_dir") and job_manager.storage.workspace_dir
         else None
     )
+    comments_by_id = {c.id: c for c in picked_comments}
+    _assign_climax_memes(
+        segments,
+        comments_by_id,
+        getattr(job_manager, "library_dir", None),
+        workspace_dir=ws_dir,
+    )
+
+    project.segments = segments
+
+    # Giọng đọc: tuỳ chọn voice_id hoặc giọng nhớ gần nhất
     chosen_voice = options.get("voice_id")
     if not chosen_voice and ws_dir:
         try:

@@ -47,6 +47,7 @@ interface PickSnippetData {
   total_comments?: number;
   estimated_seconds?: number;
   low_comments_warning?: string | null;
+  tier2_used?: boolean;
 }
 
 interface CompletedOutput {
@@ -1122,9 +1123,19 @@ export function PostvQuickPage() {
                           </p>
 
                           {/* Xem trước nhỏ khi ở bước pick */}
+                          {stg === 'pick' && isCurrent && !pickData && !stageMessage && (
+                            <p className="mt-1 text-tiny font-medium text-brand">
+                              {T.progress.pickingSmart}
+                            </p>
+                          )}
                           {stg === 'pick' && pickData && (
                             <div className="mt-2 rounded-xl bg-subtle/80 p-3 text-tiny">
-                              <p className="font-bold text-ink">@{pickData.handle}</p>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="font-bold text-ink">@{pickData.handle}</p>
+                                {pickData.tier2_used && (
+                                  <Badge tone="postv">{T.progress.aiCuratedBadge}</Badge>
+                                )}
+                              </div>
                               {pickData.snippet && (
                                 <p className="mt-0.5 line-clamp-2 text-muted">
                                   &ldquo;{pickData.snippet}&rdquo;

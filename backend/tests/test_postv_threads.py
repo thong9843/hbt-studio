@@ -522,3 +522,53 @@ def test_extract_threads_playwright_rescues_http_error():
     assert res.post.handle == "tacgia"
     assert len(res.comments) == 1
     assert res.comments[0].handle == "reader_1"
+
+
+def test_extract_threads_video_versions_gif_and_dom_videos():
+
+    ssr_html = """
+    <html><head>
+      <meta property="og:title" content="TacGia (@tacgia) on Threads" />
+      <meta property="og:description" content="Bài viết có clip và gif nè!" />
+      <meta property="og:image" content="https://scontent.cdninstagram.com/v/fallback_poster.jpg" />
+    </head><body>
+      <script type="application/json">
+      {
+        "post": {
+          "video_versions": [
+            {"url": "https://scontent.cdninstagram.com/v/c_480.mp4", "width": 480, "height": 600},
+            {"url": "https://scontent.cdninstagram.com/v/c_720.mp4", "width": 720, "height": 900}
+          ],
+          "gif_url": "https://scontent.cdninstagram.com/v/react.gif"
+        }
+      }
+      </script>
+    </body></html>
+    """
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.text = ssr_html
+
+    browser_payload = {
+        "final_url": "https://www.threads.com/@tacgia/post/VID1",
+        "og": {},
+        "scripts": [],
+        "graphql_payloads": [],
+        "child_reply_blobs": [],
+        "dom_text": "",
+        "dom_video_urls": [
+            "https://scontent.cdninstagram.com/v/dom_clip.mp4",
+            "https://scontent.cdninstagram.com/t51.2885-19/avatar.mp4",
+        ],
+    }
+
+    with (
+        patch("httpx.Client.get", return_value=mock_resp),
+        patch("hbt.postv.threads._scrape_threads_with_playwright", return_value=browser_payload),
+    ):
+        res = extract_threads_post("https://www.threads.com/@tacgia/post/VID1")
+
+    assert res.media_urls[0] == "https://scontent.cdninstagram.com/v/dom_clip.mp4"
+    assert "https://scontent.cdninstagram.com/v/c_720.mp4" in res.media_urls
+    assert "https://scontent.cdninstagram.com/v/react.gif" in res.media_urls
+    assert all("avatar" not in u for u in res.media_urls)
