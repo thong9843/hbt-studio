@@ -984,12 +984,12 @@ POSE_PRESETS: dict[str, dict[str, Any]] = {
         "eye_gaze": (2.0, 0.0),
     },
     "guide_zoom_focus": {
-        "shoulder_l": -32.0,
-        "elbow_l": -46.0,
-        "shoulder_r": 32.0,
-        "elbow_r": 46.0,
+        "shoulder_l": -42.0,
+        "elbow_l": -34.0,
+        "shoulder_r": -58.0,
+        "elbow_r": -26.0,
         "head_deg": -2.0,
-        "torso_deg": 1.5,
+        "torso_deg": 1.8,
         "dy_px": 0.0,
         "eye_override": None,
         "eye_gaze": (5.0, -1.0),
@@ -1203,7 +1203,7 @@ class EyeController:
                 ox = round(5.0 * (1.0 - tail_u), 2)
 
         # Prosody Micro-Brows: nhướng nhẹ cụm mắt (+4% chiều cao, nâng 2.5px) ở đỉnh nhấn giọng
-        if not blinking and env_val > 0.65:
+        if not blinking and env_val > 0.62:
             eye_scale_y = round(eye_scale_y * 1.04, 4)
             oy -= 2.5
 
@@ -2183,8 +2183,8 @@ class PuppetRig:
         ecx_l = pad_x + hw * 0.34
         ecx_r = pad_x + hw * 0.66
         brow_w = max(8, hw * 0.13)
-        # Prosody Micro-Brows: nâng nhẹ chân mày 2.5px ở đỉnh nhấn giọng nói (env > 0.65)
-        brow_lift = 2.5 if env_val > 0.65 else 0.0
+        # Prosody Micro-Brows: nâng nhẹ chân mày 2.5px ở đỉnh nhấn giọng nói (env > 0.62)
+        brow_lift = 2.5 if env_val > 0.62 else 0.0
         brow_y = pad_top + hh * 0.25 - brow_lift
 
         # 1. Lông mày biểu cảm
@@ -2241,16 +2241,30 @@ class PuppetRig:
                     width=stroke,
                 )
 
-        # 2. Ký hiệu cảm xúc vẽ trên vùng đệm quanh đầu (xoay mượt cùng cổ)
+        # 2. Ký hiệu cảm xúc trên vùng Crown Halo đỉnh đầu (xoay mượt cùng cổ, 0 đè găng tay)
         if emo == "curious":
-            bob = math.sin(4.0 * t_sec) * 3.5
-            qx = pad_x + hw + max(8, int(hw * 0.14))
-            qy = pad_top + hh * 0.14 + bob
-            r = max(6, int(hw * 0.08))
+            bob = math.sin(4.0 * t_sec) * 2.5
+            r = max(7, int(hw * 0.085))
+            qx = pad_x + hw * 0.80
+            qy = max(float(r) + 5.0, pad_top - hh * 0.35) + bob
             amber = (245, 158, 11, 255)
-            d.arc((qx - r, qy - r, qx + r, qy + r), start=180, end=40, fill=amber, width=stroke + 1)
-            d.line([(qx, qy + r - 1), (qx, qy + r + 5)], fill=amber, width=stroke + 1)
-            d.ellipse((qx - 2, qy + r + 8, qx + 2, qy + r + 12), fill=amber)
+            w_q = stroke + 1
+            for pad_c, col_c in ((w_q + 2, ink), (w_q, amber)):
+                d.arc(
+                    (qx - r, qy - r, qx + r, qy + r * 0.85),
+                    start=185,
+                    end=60,
+                    fill=col_c,
+                    width=pad_c,
+                )
+                d.line([(qx, qy + r * 0.7), (qx, qy + r + 3)], fill=col_c, width=pad_c)
+            dot_r = max(2.2, hh * 0.020)
+            dy_q = qy + r + 7
+            d.ellipse(
+                (qx - dot_r - 1.2, dy_q - 1.2, qx + dot_r + 1.2, dy_q + dot_r * 2.0 + 1.2),
+                fill=ink,
+            )
+            d.ellipse((qx - dot_r, dy_q, qx + dot_r, dy_q + dot_r * 2.0), fill=amber)
         elif emo == "idea":
             pop = min(1.0, max(0.35, t_sec / 0.25)) if t_sec < 0.25 else 1.0
             bx = pad_x + hw * 0.5
@@ -2275,18 +2289,25 @@ class PuppetRig:
         elif emo == "shock":
             red = (217, 35, 46, 255)
             jit = math.sin(18.0 * t_sec) * 2.0
-            for side_x in (pad_x - max(10, int(hw * 0.16)), pad_x + hw + max(10, int(hw * 0.16))):
-                ey0 = pad_top + hh * 0.08 + jit
-                d.line(
-                    [(side_x, ey0), (side_x, ey0 + max(14, hh * 0.22))], fill=red, width=stroke + 1
-                )
+            stem_h = max(12.0, hh * 0.20)
+            dot_gap = max(4.0, hh * 0.04)
+            dot_d = max(4.5, hh * 0.042)
+            ey0 = max(6.0, pad_top - hh * 0.40) + jit
+            for side_x in (pad_x + hw * 0.24, pad_x + hw * 0.76):
+                d.line([(side_x, ey0), (side_x, ey0 + stem_h)], fill=ink, width=stroke + 3)
+                d.line([(side_x, ey0), (side_x, ey0 + stem_h)], fill=red, width=stroke + 1)
+                dy0 = ey0 + stem_h + dot_gap
                 d.ellipse(
                     (
-                        side_x - 3,
-                        ey0 + max(18, hh * 0.27),
-                        side_x + 3,
-                        ey0 + max(18, hh * 0.27) + 6,
+                        side_x - dot_d * 0.62 - 1.0,
+                        dy0 - 1.0,
+                        side_x + dot_d * 0.62 + 1.0,
+                        dy0 + dot_d + 1.0,
                     ),
+                    fill=ink,
+                )
+                d.ellipse(
+                    (side_x - dot_d * 0.62, dy0, side_x + dot_d * 0.62, dy0 + dot_d),
                     fill=red,
                 )
         elif emo == "sad":
@@ -2317,7 +2338,7 @@ class PuppetRig:
         head_raw = self.parts["head_blank"]
         hw, hh = head_raw.size
         pad_x = max(24, int(round(hw * 0.40)))
-        pad_top = max(28, int(round(hh * 0.42)))
+        pad_top = max(38, int(round(hh * 0.52)))
         pad_bot = 4
         head = Image.new("RGBA", (hw + 2 * pad_x, hh + pad_top + pad_bot), (0, 0, 0, 0))
         head.alpha_composite(head_raw, (pad_x, pad_top))
@@ -2537,69 +2558,143 @@ class PuppetRig:
     def _choreography_offsets(
         self, t_sec: float, slow_env_val: float
     ) -> tuple[float, float, float, float, float, float]:
-        """Nhịp cử chỉ người dẫn chuyện điềm tĩnh (tối đa 2 điểm neo/beat, giữ >= 1.2-1.8s):
-        - Nhịp thở sin siêu chậm 0.35 Hz (biên độ 3-5px) + cộng hưởng slow_env <= 6px.
-        - Tuyệt đối không bật/tắt đổi tay trái <-> phải 4-5 lần/giây.
+        """Nhịp cử chỉ 6 dáng Presenter & nhịp nhấn giọng `rms_peaks` (mượt C1 60fps, 0 nhảy khấc).
+
         Trả về `(head_extra_deg, torso_extra_deg, l_dx, l_dy, r_dx, r_dy)`.
         """
         dur = max(1.2, self.duration_sec)
+        progress = max(0.0, min(1.0, t_sec / dur))
         amp_scale = max(0.75, min(1.4, self.target_height / 420.0))
         gt = self.global_t_offset + t_sec
 
-        # Nhịp thở siêu chậm 0.35 Hz (3-5px) + lực nhấn slow_env cực nhẹ (<= 6px)
+        # Nhịp thở 0.35 Hz + lắc hông chuyển trọng tâm theo nhịp nói (~0.42 Hz)
         breath = math.sin(2.0 * math.pi * 0.35 * gt)
         breath_l = math.sin(2.0 * math.pi * 0.35 * gt + 0.6)
+        speaking_gain = 1.45 if slow_env_val > 0.12 else 0.55
+        cadence_sway = math.sin(2.0 * math.pi * 0.42 * gt + 0.35) * speaking_gain
         slow_lift = min(6.0, max(0.0, float(slow_env_val)) * 5.5) * amp_scale
 
-        # Tối đa 2 điểm neo có chủ đích trong 1 beat (giữ mỗi điểm >= 1.2-1.8s)
-        anchor2 = 1.0 if (dur >= 2.4 and t_sec >= dur * 0.52) else 0.0
-        # Thay thế lật gương FLIP_LEFT_RIGHT tức thì bằng hướng tay dẫn êm ái
-        lead_left = self.facing == "left"
+        # Xung nhấn giọng C1 từ `self.rms_peaks` (bell cosin nâng rộng 0.48s, <= 9px)
+        peak_pulse = 0.0
+        for pk_t in self.rms_peaks:
+            dt_pk = t_sec - pk_t
+            if -0.18 <= dt_pk <= 0.30:
+                u = (dt_pk + 0.18) / 0.48
+                val = 0.5 * (1.0 - math.cos(2.0 * math.pi * u))
+                if val > peak_pulse:
+                    peak_pulse = val
+        peak_lift = 8.5 * peak_pulse * amp_scale
 
-        is_cta = (
-            self.board_type == "recap_card"
+        # Chuyển pha mở -> nhấn -> lắng (smoothstep trong beat, 0 bước nhảy)
+        open_u = min(1.0, t_sec / min(0.50, dur * 0.24))
+        open_ease = 0.5 - 0.5 * math.cos(math.pi * open_u)
+        settle_u = min(1.0, max(0.0, (progress - 0.78) / 0.22))
+        settle_ease = 0.5 - 0.5 * math.cos(math.pi * settle_u)
+        beat_drive = open_ease * (1.0 - 0.45 * settle_ease)
+
+        p2_u = min(1.0, max(0.0, (progress - 0.40) / 0.20)) if dur >= 2.0 else 0.0
+        phase2 = 0.5 - 0.5 * math.cos(math.pi * p2_u)
+
+        lead_left = self.facing == "left"
+        lean_sign = -1.0 if lead_left else 1.0
+        pose = self.pose
+
+        if (
+            pose == "welcome_open"
+            or self.board_type == "recap_card"
             or self.face_mood == "warm_cta"
-            or self.pose == "welcome_open"
-        )
-        if is_cta:
-            head_deg = 2.0 * breath
-            torso_deg = 1.0 * breath
-            l_dx = (-6.0 - 3.5 * abs(breath_l)) * amp_scale
-            l_dy = (-4.0 * anchor2 + 4.0 * breath_l - slow_lift * 0.5) * amp_scale
-            r_dx = (8.0 + 3.5 * abs(breath)) * amp_scale
-            r_dy = (-8.0 * anchor2 + 4.5 * breath - slow_lift * 0.7) * amp_scale
+        ):
+            head_deg = 1.8 * breath + 1.4 * peak_pulse
+            torso_deg = cadence_sway * 0.85
+            spread = (7.5 + 4.0 * beat_drive + 2.5 * abs(breath)) * amp_scale
+            l_dx = -spread
+            r_dx = spread
+            lift = (-6.0 * beat_drive - slow_lift * 0.55 - peak_lift * 0.65) * amp_scale
+            l_dy = lift + 4.0 * breath_l * amp_scale
+            r_dy = lift + 4.0 * breath * amp_scale
             return head_deg, torso_deg, l_dx, l_dy, r_dx, r_dy
 
-        if self.board_type in ("comparison", "myth_vs_fact"):
-            # Chuyển trọng tâm từ tay 1 (nửa đầu beat) sang tay 2 (nửa sau beat) ĐÚNG 1 LẦN
-            if anchor2 < 0.5:
-                l_dx, l_dy = -10.0 * amp_scale, (-12.0 - slow_lift + 3.5 * breath_l) * amp_scale
-                r_dx, r_dy = 4.0 * amp_scale, (4.0 + 3.0 * breath) * amp_scale
-                head_deg, torso_deg = -2.2 + 1.0 * breath, -1.2
-            else:
-                l_dx, l_dy = -4.0 * amp_scale, (4.0 + 3.0 * breath_l) * amp_scale
-                r_dx, r_dy = 10.0 * amp_scale, (-12.0 - slow_lift + 3.5 * breath) * amp_scale
-                head_deg, torso_deg = 2.2 + 1.0 * breath, 1.2
-        elif self.board_type in ("bullets", "flow_steps"):
-            lift_main = (-14.0 if anchor2 < 0.5 else -6.0) * amp_scale - slow_lift
+        if pose == "guide_two_sides":
+            # Chuyển trọng tâm mượt từ bên trái sang bên phải qua đường cong smoothstep phase2
+            w_l = 1.0 - phase2
+            w_r = phase2
+            l_dx = (-5.0 - 6.0 * w_l) * amp_scale
+            r_dx = (5.0 + 6.0 * w_r) * amp_scale
+            l_dy = (
+                (-12.0 * w_l + 3.0 * w_r) * beat_drive
+                - slow_lift * w_l
+                - peak_lift * w_l
+                + 3.2 * breath_l
+            ) * amp_scale
+            r_dy = (
+                (-12.0 * w_r + 3.0 * w_l) * beat_drive
+                - slow_lift * w_r
+                - peak_lift * w_r
+                + 3.2 * breath
+            ) * amp_scale
+            head_deg = (-2.0 * w_l + 2.0 * w_r) * beat_drive + 1.0 * breath + 1.3 * peak_pulse
+            torso_deg = (-1.6 * w_l + 1.6 * w_r) + cadence_sway * 0.55
+            return head_deg, torso_deg, l_dx, l_dy, r_dx, r_dy
+
+        if pose == "guide_sweep_board":
+            sweep_x = (5.0 + 8.5 * math.sin(math.pi * min(1.0, progress / 0.85))) * amp_scale
+            head_deg = -1.6 * lean_sign + 1.1 * breath + 1.5 * peak_pulse
+            torso_deg = 1.8 * lean_sign + cadence_sway * 0.65 + 0.7 * lean_sign * peak_pulse
+            base_sweep_y = -11.0 * beat_drive - slow_lift - peak_lift
             if lead_left:
-                l_dx, l_dy = -10.0 * amp_scale, lift_main + 3.5 * breath_l * amp_scale
-                r_dx, r_dy = 5.0 * amp_scale, 3.5 * breath * amp_scale
-                head_deg, torso_deg = -1.8 + 1.0 * breath, -1.0
+                l_dx = -sweep_x
+                l_dy = (base_sweep_y + 3.5 * breath_l) * amp_scale
+                r_dx, r_dy = 4.5 * amp_scale, 3.0 * breath * amp_scale
             else:
-                r_dx, r_dy = 10.0 * amp_scale, lift_main + 3.5 * breath * amp_scale
-                l_dx, l_dy = -5.0 * amp_scale, 3.5 * breath_l * amp_scale
-                head_deg, torso_deg = 1.8 + 1.0 * breath, 1.0
+                r_dx = sweep_x
+                r_dy = (base_sweep_y + 3.5 * breath) * amp_scale
+                l_dx, l_dy = -4.5 * amp_scale, 3.0 * breath_l * amp_scale
+            return head_deg, torso_deg, l_dx, l_dy, r_dx, r_dy
+
+        if pose == "guide_step_count":
+            count_pulse = 0.5 - 0.5 * math.cos(2.0 * math.pi * progress * 2.0)
+            base_step = (-7.0 - 6.5 * count_pulse) * beat_drive * amp_scale
+            step_lift = base_step - slow_lift * 0.6 - peak_lift
+            head_deg = -1.4 + 1.6 * count_pulse + 1.6 * peak_pulse
+            torso_deg = 1.2 * lean_sign + cadence_sway * 0.70
+            if lead_left:
+                l_dx, l_dy = -8.5 * amp_scale, step_lift + 3.0 * breath_l * amp_scale
+                r_dx, r_dy = 4.5 * amp_scale, 3.2 * breath * amp_scale
+            else:
+                r_dx, r_dy = 8.5 * amp_scale, step_lift + 3.0 * breath * amp_scale
+                l_dx, l_dy = -4.5 * amp_scale, 3.2 * breath_l * amp_scale
+            return head_deg, torso_deg, l_dx, l_dy, r_dx, r_dy
+
+        if pose == "guide_zoom_focus":
+            focus_lift = (-8.5 * beat_drive - slow_lift * 0.6 - peak_lift * 0.75) * amp_scale
+            head_deg = -1.2 * lean_sign + 1.0 * breath + 1.4 * peak_pulse
+            torso_deg = 2.0 * lean_sign + cadence_sway * 0.60 + 0.6 * lean_sign * peak_pulse
+            l_dx = -6.0 * amp_scale
+            r_dx = 6.0 * amp_scale
+            l_dy = focus_lift + 3.0 * breath_l * amp_scale
+            r_dy = focus_lift + 3.0 * breath * amp_scale
+            return head_deg, torso_deg, l_dx, l_dy, r_dx, r_dy
+
+        if pose == "lean_curious":
+            head_deg = 2.4 + 1.2 * breath + 1.5 * peak_pulse
+            torso_deg = 2.1 * lean_sign + cadence_sway * 0.65 + 0.6 * lean_sign * peak_pulse
+            l_dx = -5.0 * amp_scale
+            l_dy = 3.0 * breath_l * amp_scale
+            r_dx = 6.5 * amp_scale
+            curious_y = -9.0 * beat_drive - slow_lift * 0.6 - peak_lift * 0.8 + 3.0 * breath
+            r_dy = curious_y * amp_scale
+            return head_deg, torso_deg, l_dx, l_dy, r_dx, r_dy
+
+        # Mặc định cho các dáng khác: nâng tay dẫn mở -> nhấn `rms_peaks` -> lắng cuối beat
+        lift_main = ((-9.5 - 4.0 * phase2) * beat_drive - slow_lift - peak_lift) * amp_scale
+        head_deg = -1.3 * lean_sign + 1.0 * breath + 1.5 * peak_pulse
+        torso_deg = 0.9 * lean_sign + cadence_sway * 0.75 + 0.6 * lean_sign * peak_pulse
+        if lead_left:
+            l_dx, l_dy = -9.0 * amp_scale, lift_main + 3.5 * breath_l * amp_scale
+            r_dx, r_dy = 5.0 * amp_scale, (3.0 + 3.0 * breath) * amp_scale
         else:
-            lift_main = (-10.0 if anchor2 < 0.5 else -15.0) * amp_scale - slow_lift
-            if lead_left:
-                l_dx, l_dy = -9.0 * amp_scale, lift_main + 3.5 * breath_l * amp_scale
-                r_dx, r_dy = 5.0 * amp_scale, (3.0 + 3.0 * breath) * amp_scale
-                head_deg, torso_deg = -1.5 + 1.0 * breath, -0.8
-            else:
-                r_dx, r_dy = 9.0 * amp_scale, lift_main + 3.5 * breath * amp_scale
-                l_dx, l_dy = -5.0 * amp_scale, (3.0 + 3.0 * breath_l) * amp_scale
-                head_deg, torso_deg = 1.5 + 1.0 * breath, 0.8
+            r_dx, r_dy = 9.0 * amp_scale, lift_main + 3.5 * breath * amp_scale
+            l_dx, l_dy = -5.0 * amp_scale, (3.0 + 3.0 * breath_l) * amp_scale
         return head_deg, torso_deg, l_dx, l_dy, r_dx, r_dy
 
     def _composite_custom_or_vector_hand(
@@ -2677,12 +2772,17 @@ class PuppetRig:
         try:
             ground_y = float(ch - 8)
             eff_scale_y = 1.0 + (st.torso_scale_y - 1.0) * 0.30
-            eff_torso_angle = max(-3.2, min(3.2, st.torso_angle * 0.50 + torso_extra_deg * 0.35))
-            eff_head_angle = max(-4.5, min(4.5, st.head_angle + head_extra_deg * 0.40))
+            # Khóa đôi giày vàng 100% bám sàn; chuyển trọng tâm hông/nghiêng bảng qua góc thân
+            # quanh trục sàn (tạo độ lắc phần trên ±4-6px, 0px trượt giày).
+            eff_torso_angle = max(
+                -3.5,
+                min(3.5, st.torso_angle * 0.55 + torso_extra_deg * 0.45 + st.torso_dx * 0.20),
+            )
+            eff_head_angle = max(-5.0, min(5.0, st.head_angle + head_extra_deg * 0.45))
 
             t_w = torso_base.width
             t_h = max(16, int(round(torso_base.height * eff_scale_y)))
-            foot_center_x = cw * 0.5 + st.torso_dx * 0.30
+            foot_center_x = cw * 0.5
             foot_center_y = ground_y
             torso_pivot_local = (t_w * 0.5, float(t_h))
 

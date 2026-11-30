@@ -25,7 +25,7 @@ from hbt.stickv.stage import BeatStageState
 
 
 def test_beat_cache_schema_version_visual_first_hip_rest() -> None:
-    assert BEAT_CACHE_SCHEMA_VERSION == "visual_first_v3_zero_jitter"
+    assert BEAT_CACHE_SCHEMA_VERSION == "visual_first_v4_puppet_diversity"
 
 
 def test_stage_state_roundtrip_preserves_all_6_spring_velocities() -> None:
