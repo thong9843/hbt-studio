@@ -47,9 +47,12 @@ class PacingPolicy(BaseModel):
         if key == "postv":
             return cls(
                 max_visual_memes=4,
-                visual_ratio_cap=0.22,
+                visual_ratio_cap=0.30,
+                target_seconds_per_meme=12.0,
                 min_gap_beats=3,
                 min_gap_seconds=8.0,
+                forbid_consecutive=True,
+                skip_opening_setup=True,
                 opening_skip_beats=1,
                 max_punch_sfx=4,
                 min_sfx_gap_seconds=6.0,

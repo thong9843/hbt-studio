@@ -13,9 +13,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from hbt.postv.models import PostvComment, PostvHook, PostvProject, PostvSegment
+from hbt.postv.models import PostvComment, PostvHook, PostvPost, PostvProject, PostvSegment
 
 log = logging.getLogger(__name__)
+
+_VIDEO_MEDIA_EXTS = (".mp4", ".mov", ".webm", ".m4v", ".gif")
 
 DEFAULT_STYLES_PATH = Path(__file__).resolve().parent / "data" / "script_styles.json"
 
@@ -223,6 +225,19 @@ def extract_hook_text(post_text: str, max_chars: int = 60) -> str:
     return cleaned[:max_chars].strip()
 
 
+def default_media_post_voice(post: PostvPost) -> str:
+    """Sinh lời đọc VieNeu tự nhiên cho bài gốc, kể cả bài chỉ có video/ảnh mà chữ rất ngắn/rỗng."""
+    cleaned = clean_voice_text(post.text)
+    if len(cleaned) >= 4:
+        return cleaned
+    all_media = [*(post.media or ()), *(post.media_urls or ())]
+    if all_media:
+        if any(any(ext in str(m).lower() for ext in _VIDEO_MEDIA_EXTS) for m in all_media):
+            return "Xem đoạn clip đang gây chú ý này nhé."
+        return "Xem bức ảnh đang gây chú ý này nhé."
+    return cleaned
+
+
 def build_auto_script(
     project: PostvProject,
     style_id: str = "ke-chuyen",
@@ -243,14 +258,14 @@ def build_auto_script(
 
     rng = random.Random(seed)
 
-    # 1. Hook
-    hook_text = extract_hook_text(project.post.text)
+    # 1. Hook & Bài gốc
+    post_cleaned = default_media_post_voice(project.post)
+    hook_text = extract_hook_text(project.post.text) or extract_hook_text(post_cleaned)
     hook_template = rng.choice(style.hook) if style.hook else "{text}"
-    hook_voice = hook_template.replace("{text}", hook_text)
+    hook_voice = clean_voice_text(hook_template.replace("{text}", hook_text)) or hook_text
 
-    # 2. Bài gốc
+    # 2. Dẫn bài gốc
     intro_post = rng.choice(style.intro_post) if style.intro_post else "Một bạn chia sẻ:"
-    post_cleaned = clean_voice_text(project.post.text)
 
     # 3. Bình luận
     chosen_comments = filter_comments(project.comments, max_comments=comments_count)
@@ -296,7 +311,8 @@ def build_auto_script(
     # Đoạn 4+: Từng bình luận
     intros = style.intro_comment or ["Bình luận bên dưới:"]
     for i, c in enumerate(chosen_comments):
-        intro_text = intros[i % len(intros)]
+        custom_lead = clean_voice_text(getattr(c, "lead_in", ""))
+        intro_text = custom_lead or intros[i % len(intros)]
         segments.append(
             PostvSegment(
                 role="comment",

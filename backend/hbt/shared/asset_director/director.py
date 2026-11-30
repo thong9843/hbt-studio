@@ -54,6 +54,40 @@ def _infer_sticker_tag(query: str, existing: str | None = None) -> str:
     return "soc"
 
 
+def _infer_postv_meme_query(text: str) -> str:
+    """Suy ra từ khóa tìm meme từ lời bình luận PostV tiếng Việt/emoji."""
+    low = (text or "").lower()
+    if any(
+        k in low
+        for k in ("haha", "hihi", "cười", "chết cười", "hài", "vãi", "vl", "vcl", "😂", "🤣")
+    ):
+        return "cuoi"
+    if any(
+        k in low for k in ("sốc", "ảo", "lú", "wtf", "ủa", "trời ơi", "thật sự", "😱", "🤯", "!")
+    ):
+        return "soc"
+    if any(k in low for k in ("tức", "bực", "điên", "ghét", "cay", "phẫn nộ", "🤬", "😡")):
+        return "gian"
+    if any(k in low for k in ("khóc", "huhu", "buồn", "thương", "tội", "😭")):
+        return "khoc"
+    if any(k in low for k in ("bất lực", "chịu", "toang", "hết cứu", "bó tay", "💀")):
+        return "bat_luc"
+    return "reaction funny"
+
+
+def _postv_comment_climax_score(comment: Any, text: str) -> float:
+    """Điểm cao trào tất định cho một segment bình luận PostV (offline-safe)."""
+    import math
+
+    likes = float(getattr(comment, "likes", 0) or 0)
+    replies = float(getattr(comment, "replies", 0) or 0)
+    base = math.log1p(max(0.0, likes)) + math.log1p(max(0.0, replies)) * 1.4
+    low = (text or "").lower()
+    if any(k in low for k in ("😂", "🤣", "💀", "😭", "😱", "🤯", "!", "?")):
+        base += 0.6
+    return base
+
+
 class AssetDirector:
     """Điều phối 3 lớp: Prompt Signals -> PacingGovernor -> Freshness + Local/Online Resolver."""
 
@@ -276,6 +310,143 @@ class AssetDirector:
             doc.warnings = existing
         return doc, report
 
+    def direct_postv_segments(
+        self,
+        segments: list[Any],
+        comments_by_id: dict[str, Any] | None = None,
+        *,
+        auto_fetch_online: bool | None = None,
+        default_meme_pos: str = "center",
+    ) -> DirectorReport:
+        """Điều phối meme cao trào cho danh sách phân đoạn PostV qua PacingGovernor & Freshness."""
+        if not segments:
+            return DirectorReport()
+
+        allow_online = (
+            self.config.auto_fetch_online if auto_fetch_online is None else auto_fetch_online
+        )
+        by_id = comments_by_id or {}
+
+        comment_scores: dict[int, float] = {}
+        last_comment_idx = -1
+        for idx, seg in enumerate(segments):
+            role = str(getattr(seg, "role", "") or "").strip().lower()
+            card = str(getattr(seg, "card", "") or "").strip().lower()
+            speaker = str(getattr(seg, "speaker", "") or "").strip().lower()
+            if idx == 0 or role in ("hook", "post") or card == "post" or speaker == "narrator":
+                continue
+            ref = str(getattr(seg, "ref", None) or "")
+            comment = by_id.get(ref)
+            text = str(getattr(comment, "text", "") or getattr(seg, "voice", "") or "").strip()
+            comment_scores[idx] = _postv_comment_climax_score(comment, text)
+            last_comment_idx = idx
+
+        top_climax_indices = set(
+            sorted(comment_scores, key=lambda i: comment_scores[i], reverse=True)[:2]
+        )
+
+        est_t = 0.0
+        cues: list[BeatCue] = []
+        raw_visual_count = 0
+        for idx, seg in enumerate(segments):
+            role = str(getattr(seg, "role", "") or "").strip().lower()
+            card = str(getattr(seg, "card", "") or "").strip().lower()
+            speaker = str(getattr(seg, "speaker", "") or "").strip().lower()
+            voice = str(getattr(seg, "voice", "") or getattr(seg, "text", "") or "").strip()
+            if getattr(seg, "meme_id", None):
+                raw_visual_count += 1
+
+            if idx == 0 or role in ("hook", "post") or card == "post":
+                beat_role = "setup"
+                intensity = 2
+                meme_query = None
+            elif speaker == "narrator":
+                beat_role = "build"
+                intensity = 2
+                meme_query = None
+            else:
+                ref = str(getattr(seg, "ref", None) or "")
+                comment = by_id.get(ref)
+                text = str(getattr(comment, "text", "") or voice).strip()
+                meme_query = _infer_postv_meme_query(text)
+                if idx == last_comment_idx:
+                    beat_role = "punchline"
+                    intensity = 5
+                elif idx in top_climax_indices:
+                    beat_role = "twist"
+                    intensity = 5
+                else:
+                    beat_role = "turn"
+                    intensity = 4
+
+            cues.append(
+                BeatCue(
+                    index=idx,
+                    text=voice,
+                    beat_role=beat_role,
+                    intensity=intensity,
+                    meme_query=meme_query,
+                    est_time_s=round(est_t, 2),
+                )
+            )
+            est_t += max(2.0, min(9.0, len(voice) / 11.5)) + 0.9
+
+        kept_visual = self.governor.select_visual_beats(cues)
+        for seg in segments:
+            seg.meme_id = None
+
+        video_seq = (
+            self.memory.advance_video_seq() if kept_visual else self.memory.current_video_seq()
+        )
+        budget = FetchBudget()
+        used_visual_ids: set[str] = set()
+        kept_indices: list[int] = []
+        fetched_online = 0
+
+        for idx in kept_visual:
+            cue = cues[idx]
+            resolved = self.resolver.resolve_visual(
+                cue.meme_query or "reaction funny",
+                exclude_ids=used_visual_ids,
+                auto_fetch_online=allow_online,
+                prefer_greenmeme=True,
+                budget=budget,
+                video_seq=video_seq,
+            )
+            if resolved is None:
+                continue
+            used_visual_ids.add(resolved.asset_id)
+            used_visual_ids.add(resolved.file)
+            seg = segments[idx]
+            seg.meme_id = resolved.file or resolved.asset_id
+            seg.meme_pos = default_meme_pos
+            self.memory.record_usage(
+                resolved.category,
+                resolved.asset_id,
+                source=resolved.source,
+                source_id=resolved.source_id,
+                video_seq=video_seq,
+            )
+            kept_indices.append(idx)
+            if resolved.origin == "online_fetched":
+                fetched_online += 1
+
+        memes_stripped = max(0, raw_visual_count - len(kept_indices))
+        warnings: list[str] = []
+        if memes_stripped > 0:
+            warnings.append(
+                f"Smart Asset Director đã điều tiết từ {raw_visual_count} "
+                f"còn {len(kept_indices)} meme cao trào cho PostV."
+            )
+
+        return DirectorReport(
+            memes_kept=len(kept_indices),
+            memes_stripped=memes_stripped,
+            fetched_online_count=fetched_online,
+            kept_visual_indices=sorted(kept_indices),
+            warnings=warnings,
+        )
+
     def reroll_asset(
         self,
         category: AssetCategory | str,
@@ -340,3 +511,22 @@ def direct_chat_assets(
     """Hàm tiện ích 1 dòng cho Chatting."""
     director = AssetDirector(library_dir, workspace_dir, engine="chatting")
     return director.direct_chat_doc(doc, auto_fetch_online=auto_fetch_online)
+
+
+def direct_postv_assets(
+    segments: list[Any],
+    comments_by_id: dict[str, Any] | None,
+    library_dir: Path,
+    workspace_dir: Path,
+    *,
+    auto_fetch_online: bool = False,
+    default_meme_pos: str = "center",
+) -> DirectorReport:
+    """Hàm tiện ích 1 dòng cho PostV."""
+    director = AssetDirector(library_dir, workspace_dir, engine="postv")
+    return director.direct_postv_segments(
+        segments,
+        comments_by_id,
+        auto_fetch_online=auto_fetch_online,
+        default_meme_pos=default_meme_pos,
+    )

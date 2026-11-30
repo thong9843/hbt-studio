@@ -307,7 +307,7 @@ def test_compose_postv_caps_threads_crf_and_muxing_queue(tmp_path, monkeypatch):
     for flag, val in (
         ("-threads", str(R.POSTV_FFMPEG_THREADS)),
         ("-filter_threads", str(R.POSTV_FFMPEG_THREADS)),
-        ("-filter_complex_threads", str(R.POSTV_FFMPEG_THREADS)),
+        ("-filter_complex_threads", "1"),
         ("-max_muxing_queue_size", str(R.POSTV_MAX_MUXING_QUEUE)),
         ("-preset", "veryfast"),
         ("-crf", "22"),
@@ -352,3 +352,152 @@ def test_resolve_meme_file_and_pad_voice_for_manual_memes(tmp_path):
     with wave.open(str(out_wav), "rb") as wf:
         dur = wf.getnframes() / wf.getframerate()
     assert dur >= 5.2
+
+
+def test_compose_postv_enforces_encode_clamp_48khz_and_static_vs_video_memes(tmp_path, monkeypatch):
+    import subprocess
+
+    from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, WINDOWS_LOW_PRIO_FLAGS
+
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, total, on_frac, partial):
+        captured.append([str(a) for a in cmd])
+        partial.write_bytes(b"mp4")
+
+    bg = tmp_path / "bg.mp4"
+    cap = tmp_path / "cap.ffconcat"
+    aud = tmp_path / "audio.wav"
+    m_vid = tmp_path / "cat.mp4"
+    m_img = tmp_path / "shock.png"
+    out = tmp_path / "out.mp4"
+    for f in (bg, aud, m_vid):
+        f.write_bytes(b"x")
+    cap.write_text("ffconcat version 1.0\n", encoding="utf-8")
+    Image.new("RGBA", (200, 200), (255, 0, 0, 255)).save(m_img)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(R, "_run_with_progress", fake_run)
+        R.compose_postv(
+            bg=bg,
+            caption_concat=cap,
+            caption_y=1500,
+            cards=[],
+            tpl={"card": {"x": 72, "top": 282, "w": 936}},
+            fps=60,
+            width=1080,
+            height=1920,
+            frames=300,
+            outro_clip=None,
+            audio_wav=aud,
+            out_seconds=5.0,
+            preset="veryfast",
+            crf=22,
+            audio_bitrate="192k",
+            out=out,
+            on_frac=lambda _f: None,
+            memes=[
+                (m_vid, 1.0, 2.5, "center", 0.0, False),
+                (m_img, 4.0, 2.0, "bottom_right", 0.0, True),
+            ],
+        )
+
+    cmd = captured[0]
+    for tok in FFMPEG_RESOURCE_CLAMP:
+        assert tok in cmd
+    x264_params = cmd[cmd.index("-x264-params") + 1]
+    assert x264_params.startswith("threads=2:lookahead_threads=1")
+    assert "sync-lookahead=0" in x264_params
+    assert cmd[cmd.index("-pix_fmt") + 1] == "yuv420p"
+    assert cmd[cmd.index("-ar") + 1] == "48000"
+    assert cmd[cmd.index("-ac") + 1] == "2"
+
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "colorkey=0x00FF00:0.35:0.15" in fc
+    assert (
+        "[2:v]fps=60,setsar=1,scale=720:900:force_original_aspect_ratio=decrease:flags=bilinear,format=rgba,colorkey=0x00FF00:0.35:0.15"
+        in fc
+    )
+    assert (
+        "[3:v]fps=60,setsar=1,scale=420:520:force_original_aspect_ratio=decrease:flags=bilinear,format=rgba,setpts=PTS-STARTPTS+4.0000/TB[m1]"
+        in fc
+    )
+    # Meme ảnh tĩnh dùng -loop 1, không colorkey
+    img_idx = cmd.index(str(m_img))
+    assert cmd[img_idx - 5 : img_idx] == ["-loop", "1", "-t", "2.00", "-i"]
+
+    popen_kwargs: list[dict] = []
+
+    class FakeProc:
+        stdout = iter([])
+        returncode = 0
+
+        def wait(self):
+            return 0
+
+        def poll(self):
+            return 0
+
+        def kill(self):
+            pass
+
+    def fake_popen(popen_cmd, **kwargs):
+        popen_kwargs.append(kwargs)
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    R._run_with_progress(["ffmpeg"], 1.0, lambda _f: None, tmp_path / "p.part.mp4")
+    assert popen_kwargs[0]["creationflags"] == WINDOWS_LOW_PRIO_FLAGS
+
+
+def test_resolve_segment_memes_reads_voice_field_and_supports_video_and_static_images(tmp_path):
+    from hbt.postv.models import PostvProject
+
+    lib = tmp_path / "lib"
+    memes_dir = lib / "memes"
+    memes_dir.mkdir(parents=True)
+    vid_meme = memes_dir / "cat-shock.mp4"
+    vid_meme.write_bytes(b"mp4")
+    img_meme = memes_dir / "facepalm.png"
+    Image.new("RGBA", (128, 128), (10, 20, 30, 255)).save(img_meme)
+    (memes_dir / "index.json").write_text(
+        json.dumps(
+            [
+                {"id": "cat-shock", "title": "Cat Shock", "file": "cat-shock.mp4", "duration": 2.8},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    proj = PostvProject.model_validate(
+        {
+            "slug": "meme-voice",
+            "title": "Meme Voice",
+            "post": {"handle": "tac_gia", "text": "Bài viết mẫu."},
+            "comments": [{"id": "c1", "handle": "nguoi_xem", "text": "Bình luận 1"}],
+            "segments": [
+                {"role": "hook", "voice": "Mở đầu cực sốc."},
+                {
+                    "role": "post",
+                    "voice": "Nội dung bài viết.",
+                    "meme_id": "cat-shock",
+                    "meme_pos": "center",
+                },
+                {
+                    "role": "comment",
+                    "ref": "c1",
+                    "voice": "Bình luận đầu tiên.",
+                    "meme_id": "facepalm",
+                    "meme_pos": "bottom_right",
+                },
+                {"role": "commentary", "voice": "Kết thúc."},
+            ],
+        }
+    )
+    segs = R.voiced_segments(proj)
+    resolved, durations = R._resolve_segment_memes(segs, proj, lib)
+    assert set(resolved.keys()) == {1, 2}
+    assert resolved[1][0] == vid_meme and resolved[1][3] == "center"
+    assert durations[1] == pytest.approx(2.8, abs=0.01)
+    assert resolved[2][0] == img_meme and resolved[2][3] == "bottom_right"
+    assert resolved[2][2] == 0.0 and resolved[2][4] is True

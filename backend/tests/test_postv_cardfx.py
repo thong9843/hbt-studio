@@ -299,3 +299,30 @@ def test_fixed_card_template_sits_higher_and_has_the_same_keys():
     assert fixed.keys() == TPL.keys() and fixed["anim"] == TPL["anim"]
     with pytest.raises(ValueError):
         load_template("khong-co")
+
+
+def test_build_asset_and_card_chain_emit_zero_geq_for_video_hole(tmp_path):
+    gif_path = tmp_path / "loop.gif"
+    f1 = Image.new("RGB", (640, 360), (240, 80, 30))
+    f2 = Image.new("RGB", (640, 360), (30, 160, 240))
+    f1.save(gif_path, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+
+    proj = project(media=[str(gif_path)], likes=500)
+    span = post_span(1.0, 4.0)
+    asset = build_asset(proj, span, FEW, None, "blur", False, tmp_path / "cards")
+    assert asset.video_media == gif_path.resolve()
+    assert asset.video_box is not None
+    rx, ry, vw, vh = asset.video_box
+    assert rx > 0 and ry > 0 and vw > 80 and vh > 80
+
+    # Đọc lại từ cache vẫn giữ nguyên metadata video_media & video_box
+    cached = build_asset(proj, span, FEW, None, "blur", False, tmp_path / "cards")
+    assert cached.video_media == asset.video_media and cached.video_box == asset.video_box
+
+    timing = card_timing(span, TPL, "smooth", 8.0)
+    filters = card_chain(2, "c1", asset, span, timing, TPL, 60, 1.0, "b0", "b1", video_index=3)
+    joined = ";".join(filters)
+    assert "geq" not in joined
+    assert "[3:v]fps=60,setsar=1,scale=" in joined
+    assert "[b0][c1_vid]overlay=" in joined
+    assert "[c1_bg][c1]overlay=" in joined

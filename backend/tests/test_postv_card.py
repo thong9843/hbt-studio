@@ -405,3 +405,144 @@ def test_card_media_respects_840x550_fit_and_comment_images(tmp_path):
     c_no_img, low_no_img = render_card("viewer", "", "Kèm ảnh minh hoạ đây nè!")
     assert bbox(c_card)[3] > low_no_img + 150
     assert diff(c_no_img, c_card) is not None
+
+
+def test_single_hero_image_ignores_grid_even_with_four_media_files(tmp_path):
+    from hbt.postv.card import _build_media_block
+
+    im1 = Image.new("RGB", (1200, 800), (240, 120, 30))
+    im2 = Image.new("RGB", (800, 800), (220, 20, 20))
+    im3 = Image.new("RGB", (800, 800), (20, 200, 40))
+    im4 = Image.new("RGB", (800, 800), (30, 80, 240))
+    block_one = _build_media_block([im1], 864, 550)
+    block_four = _build_media_block([im1, im2, im3, im4], 864, 550)
+    assert block_one is not None and block_four is not None
+    assert block_one.size == block_four.size
+    assert diff(block_one, block_four) is None
+    assert count_color(block_four, (220, 20, 20, 255)) == 0
+    assert count_color(block_four, (20, 200, 40, 255)) == 0
+    assert count_color(block_four, (30, 80, 240, 255)) == 0
+
+    paths = [tmp_path / f"img_{i}.png" for i in range(1, 5)]
+    for im, p in zip((im1, im2, im3, im4), paths, strict=True):
+        im.save(p)
+    single_card, single_low = render_card(
+        "user_a", "1h", "Một ảnh trọng tâm.", media_paths=[paths[0]]
+    )
+    four_card, four_low = render_card("user_a", "1h", "Một ảnh trọng tâm.", media_paths=paths)
+    assert single_low == four_low
+    assert diff(single_card, four_card) is None
+
+    # Nếu ảnh đầu bị thiếu thì rơi về ảnh hợp lệ đầu tiên thay vì chia lưới
+    fallback_card, _ = render_card(
+        "user_a", "1h", "Một ảnh trọng tâm.", media_paths=[tmp_path / "missing.png", *paths[1:]]
+    )
+    second_only, _ = render_card("user_a", "1h", "Một ảnh trọng tâm.", media_paths=[paths[1]])
+    assert diff(fallback_card, second_only) is None
+
+
+def test_card_uses_shared_font_cache_not_direct_truetype():
+    from pathlib import Path
+
+    from hbt.postv import card as card_mod
+
+    f1 = card_mod._font("BeVietnamPro-Bold.ttf", 38)
+    f2 = card_mod._font("BeVietnamPro-Bold.ttf", 38)
+    assert f1 is f2
+    card_src = Path(card_mod.__file__).read_text(encoding="utf-8")
+    assert "ImageFont.truetype(" not in card_src
+
+
+def test_threads_og_image_is_fallback_only_when_content_images_exist():
+    import json
+
+    from hbt.postv.threads import _extract_post_media_urls_from_blobs
+
+    blob = json.dumps(
+        {
+            "carousel_media": [
+                {
+                    "image_versions2": {
+                        "candidates": [
+                            {
+                                "url": "https://scontent.cdninstagram.com/v/hero_hd.jpg?stp=dst-jpg",
+                                "width": 1080,
+                                "height": 1350,
+                            }
+                        ]
+                    }
+                },
+                {
+                    "image_versions2": {
+                        "candidates": [
+                            {
+                                "url": "https://scontent.cdninstagram.com/v/hero_hd.jpg?stp=s640",
+                                "width": 640,
+                                "height": 800,
+                            },
+                            {
+                                "url": "https://scontent.cdninstagram.com/v/second_hd.jpg",
+                                "width": 1080,
+                                "height": 1080,
+                            },
+                        ]
+                    }
+                },
+            ]
+        }
+    )
+    og_thumb = "https://scontent.cdninstagram.com/v/og_thumb.jpg"
+    urls = _extract_post_media_urls_from_blobs([blob], og_img=og_thumb)
+    assert urls == [
+        "https://scontent.cdninstagram.com/v/hero_hd.jpg?stp=dst-jpg",
+        "https://scontent.cdninstagram.com/v/second_hd.jpg",
+    ]
+    assert og_thumb not in urls
+
+    # Fallback khi bài không trích được ảnh nội dung thật từ JSON, đồng thời bỏ qua logo tĩnh
+    assert _extract_post_media_urls_from_blobs([], og_img=og_thumb) == [og_thumb]
+    assert (
+        _extract_post_media_urls_from_blobs(
+            [], og_img="https://static.cdninstagram.com/rsrc.php/v3/threads_logo.png"
+        )
+        == []
+    )
+
+
+def test_dynamic_video_and_gif_media_punch_rounded_alpha_hole(tmp_path):
+    from hbt.postv.card import render_project_card_with_media
+    from hbt.postv.models import PostvProject
+
+    gif_path = tmp_path / "anim.gif"
+    f1 = Image.new("RGB", (640, 360), (240, 60, 40))
+    f2 = Image.new("RGB", (640, 360), (40, 120, 240))
+    f1.save(gif_path, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+
+    proj = PostvProject.model_validate(
+        {
+            "slug": "vid-card",
+            "title": "VidCard",
+            "post": {
+                "handle": "tacgia",
+                "text": "Bài viết có video/GIF chạy trong ô bo góc 16px.",
+                "likes": 120,
+                "media": [str(gif_path)],
+            },
+        }
+    )
+    card_img, hole = render_project_card_with_media(proj, "post", None, TPL, None, "blur")
+    assert hole is not None
+    assert hole.path == gif_path
+    assert hole.radius == 16 and hole.w <= 840 and hole.h <= 550
+    assert hole.w % 2 == 0 and hole.h % 2 == 0
+    # Tâm lỗ trong suốt hoàn toàn (alpha == 0), góc ngoài hộp media vẫn trắng đục (alpha == 255)
+    assert card_img.getpixel((hole.x + hole.w // 2, hole.y + hole.h // 2))[3] == 0
+    assert card_img.getpixel((hole.x + 1, hole.y + 1))[3] == 255
+
+    # File .mp4 không bị mở nhầm bằng PIL.Image.open mà vẫn đục lỗ chuẩn
+    mp4_path = tmp_path / "clip.mp4"
+    mp4_path.write_bytes(b"not-a-real-mp4-header")
+    proj.post.media = [str(mp4_path)]
+    card_mp4, hole_mp4 = render_project_card_with_media(proj, "post", None, TPL, None, "blur")
+    assert hole_mp4 is not None and hole_mp4.path == mp4_path
+    assert card_mp4.getpixel((hole_mp4.x + hole_mp4.w // 2, hole_mp4.y + hole_mp4.h // 2))[3] == 0
