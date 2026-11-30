@@ -13,12 +13,12 @@ from hbt.shared.asset_director import (
 
 
 def test_pacing_governor_strips_15_msg_spam_and_keeps_climax() -> None:
-    """15 tin nhắn (~45s) bị LLM nhồi meme cả 15 -> siết còn <= 4 tin, cấm liền kề, bỏ setup đầu."""
+    """15 tin (~45s) bị nhồi meme -> siết còn <= 2-3 tin, bỏ mở đầu, gap >= 3 & >= 10s."""
     cues = [
         BeatCue(
             index=i,
             text=f"Tin nhắn {i}",
-            beat_role="setup" if i == 0 else ("punchline" if i in (6, 13) else "build"),
+            beat_role="setup" if i <= 1 else ("punchline" if i in (6, 13) else "build"),
             intensity=5 if i in (6, 13) else 4,
             meme_query=f"reaction {i}",
             est_time_s=i * 3.0,
@@ -28,44 +28,48 @@ def test_pacing_governor_strips_15_msg_spam_and_keeps_climax() -> None:
     gov = PacingGovernor(PacingPolicy.for_engine("chatting"))
     kept = gov.select_visual_beats(cues)
 
-    # 45s -> round(45/16) = 3 meme
-    assert 2 <= len(kept) <= 4
-    assert 0 not in kept
+    # 15 tin (~45s) -> floor(15/6) = 2 meme cao trào
+    assert 1 <= len(kept) <= 3
+    assert 0 not in kept and 1 not in kept
     assert 6 in kept and 13 in kept
     for a, b in zip(kept, kept[1:], strict=False):
-        assert b - a >= 2
-        assert cues[b].est_time_s - cues[a].est_time_s >= 6.5
+        assert b - a >= 3
+        assert cues[b].est_time_s - cues[a].est_time_s >= 10.0
 
 
 def test_pacing_governor_enforces_time_gap_and_no_consecutive() -> None:
-    """Dù intensity=5 liên tiếp, không bao giờ chọn 2 tin sát nhau hoặc cách < 6.5s."""
+    """Dù intensity=5 liên tiếp, không chọn mở đầu (<=1), cách nhau >= 3 tin và >= 10s."""
     cues = [
         BeatCue(
             index=i,
-            beat_role="punchline" if i > 0 else "setup",
+            beat_role="punchline" if i >= 2 else "setup",
             intensity=5,
             meme_query="cat shocked",
-            est_time_s=i * 1.5,
+            est_time_s=i * 2.5,
         )
         for i in range(18)
     ]
     gov = PacingGovernor(PacingPolicy.for_engine("chatting"))
     kept = gov.select_visual_beats(cues)
 
-    assert 2 <= len(kept) <= 5
-    assert 0 not in kept
+    assert 1 <= len(kept) <= 3
+    assert 0 not in kept and 1 not in kept
     for a, b in zip(kept, kept[1:], strict=False):
-        assert b - a >= 2
-        assert cues[b].est_time_s - cues[a].est_time_s >= 6.5
+        assert b - a >= 3
+        assert cues[b].est_time_s - cues[a].est_time_s >= 10.0
 
 
-def test_pacing_governor_targets_5_to_6_memes_for_84s_video() -> None:
-    """Video ~84s (21 tin) phải phân bổ 5-6 meme đều từ đầu->cuối, cấm 2 tin liền kề."""
+def test_pacing_governor_enforces_ratio_and_peak_priority_for_84s_video() -> None:
+    """Video ~84s (21 tin) giữ đúng đỉnh intensity >= 4 (tối đa 3), không bù tin <= 3."""
     cues = [
         BeatCue(
             index=i,
             text=f"Câu chuyện {i}",
-            beat_role="setup" if i == 0 else ("punchline" if i in (5, 12, 19) else "reaction"),
+            beat_role=(
+                "setup"
+                if i <= 1
+                else ("punchline" if i in (5, 19) else ("twist" if i == 12 else "build"))
+            ),
             intensity=5 if i in (5, 12, 19) else 3,
             meme_query=f"meme {i}" if i > 0 else None,
             est_time_s=i * 4.0,  # 21 * 4s = 84s
@@ -74,11 +78,10 @@ def test_pacing_governor_targets_5_to_6_memes_for_84s_video() -> None:
     ]
     gov = PacingGovernor(PacingPolicy.for_engine("chatting"))
     kept = gov.select_visual_beats(cues)
-    assert 5 <= len(kept) <= 6
-    assert 0 not in kept
+    assert kept == [5, 12, 19]
     for a, b in zip(kept, kept[1:], strict=False):
-        assert b - a >= 2
-        assert cues[b].est_time_s - cues[a].est_time_s >= 6.5
+        assert b - a >= 3
+        assert cues[b].est_time_s - cues[a].est_time_s >= 10.0
 
 
 def test_pacing_governor_fallback_to_single_intensity_3_punchline() -> None:
@@ -109,9 +112,9 @@ def test_pacing_governor_sfx_and_duration_clamps() -> None:
     gov = PacingGovernor(PacingPolicy.for_engine("chatting"))
     sfx_kept = gov.select_sfx_beats(cues)
     assert 1 <= len(sfx_kept) <= 4
-    assert 0 not in sfx_kept
+    assert 0 not in sfx_kept and 1 not in sfx_kept
     for a, b in zip(sfx_kept, sfx_kept[1:], strict=False):
-        assert cues[b].est_time_s - cues[a].est_time_s >= 6.5
+        assert cues[b].est_time_s - cues[a].est_time_s >= 10.0
 
     assert gov.clamp_video_meme_duration(0.4) == 1.2
     assert gov.clamp_video_meme_duration(9.5) == 3.8
@@ -378,3 +381,69 @@ def test_resolver_falls_back_gracefully_on_network_timeout(tmp_path: Path, monke
     asset = resolver.resolve_visual("something completely new", video_seq=1)
     assert asset is not None
     assert asset.origin == "local"
+
+
+def test_director_report_summary_and_two_video_freshness_no_repeat(tmp_path: Path) -> None:
+    """2 kịch bản sinh liên tiếp không lặp cùng meme; DirectorReport trả summary minh bạch."""
+    from hbt.shared.asset_director import AssetDirector
+
+    lib = tmp_path / "library"
+    ws = tmp_path / "workspace"
+    _seed_local_library(lib)
+
+    def _make_msgs() -> list[dict]:
+        return [
+            {
+                "from": "a",
+                "text": "Mở đầu 1",
+                "beat_role": "setup",
+                "intensity": 5,
+                "emotion_cue": "calm",
+                "meme_query": "cat shocked",
+            },
+            {
+                "from": "me",
+                "text": "Mở đầu 2",
+                "beat_role": "setup",
+                "intensity": 5,
+                "emotion_cue": "calm",
+                "meme_query": "cat shocked",
+            },
+            {"from": "a", "text": "Dẫn 1", "beat_role": "build", "intensity": 2},
+            {"from": "me", "text": "Dẫn 2", "beat_role": "build", "intensity": 2},
+            {
+                "from": "a",
+                "text": "Bất ngờ quá!",
+                "beat_role": "twist",
+                "intensity": 5,
+                "emotion_cue": "shock",
+                "meme_query": "cat shocked",
+                "sfx_query": "vine boom",
+            },
+            {"from": "me", "text": "Dẫn 3", "beat_role": "build", "intensity": 2},
+            {"from": "a", "text": "Dẫn 4", "beat_role": "build", "intensity": 2},
+            {"from": "me", "text": "Dẫn 5", "beat_role": "build", "intensity": 2},
+            {
+                "from": "a",
+                "text": "Kết thúc chấn động",
+                "beat_role": "punchline",
+                "intensity": 5,
+                "emotion_cue": "mic_drop",
+                "meme_query": "cat shocked",
+            },
+        ]
+
+    d1 = AssetDirector(lib, ws, engine="chatting")
+    out1, rep1 = d1.direct_chat_messages(_make_msgs(), auto_fetch_online=False)
+    summary1 = rep1.to_summary()
+    assert summary1["memes_kept"] == len(summary1["kept_indices"])
+    assert summary1["memes_stripped"] >= 2  # Mở đầu bị cắt sạch
+    assert 0 not in summary1["kept_indices"] and 1 not in summary1["kept_indices"]
+    first_memes = {m["meme_id"] for m in out1 if m.get("meme_id")}
+
+    d2 = AssetDirector(lib, ws, engine="chatting")
+    out2, rep2 = d2.direct_chat_messages(_make_msgs(), auto_fetch_online=False)
+    second_memes = {m["meme_id"] for m in out2 if m.get("meme_id")}
+    assert rep2.kept_indices
+    # Do cat-shocked vừa dùng ở video 1 (cooldown penalty 0.65), video 2 ưu tiên chọn side-eye
+    assert second_memes != first_memes or "side-eye" in second_memes

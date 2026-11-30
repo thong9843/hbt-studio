@@ -15,7 +15,6 @@ from typing import Any
 from hbt.chatting.prompt import SYSTEM_PROMPT, build_user_prompt
 from hbt.shared.llm import (
     AVAILABLE_GEMINI_MODELS,
-    GEMINI_MODEL,
     generate_structured_json,
     is_valid_gemini_api_key,
     load_gemini_api_key,
@@ -24,7 +23,7 @@ from hbt.shared.llm import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = GEMINI_MODEL
+DEFAULT_MODEL = "gemini-3.1-flash-lite"
 CHATTING_MAX_OUTPUT_TOKENS = 8192
 
 _WRAPPER_KEYS = (
@@ -70,15 +69,29 @@ CHAT_JSON_SCHEMA = {
                     "text": {"type": "STRING"},
                     "beat_role": {
                         "type": "STRING",
-                        "nullable": True,
-                        "enum": ["setup", "build", "twist", "punchline", "reaction"],
+                        "enum": ["setup", "build", "turn", "twist", "punchline", "outro"],
                     },
                     "intensity": {"type": "INTEGER"},
+                    "emotion_cue": {
+                        "type": "STRING",
+                        "enum": [
+                            "calm",
+                            "suspicious",
+                            "shock",
+                            "laugh",
+                            "awkward",
+                            "rage",
+                            "plot_twist",
+                            "mic_drop",
+                            "sad",
+                            "neutral",
+                        ],
+                    },
                     "meme_query": {"type": "STRING", "nullable": True},
                     "sfx_query": {"type": "STRING", "nullable": True},
                     "sticker": {"type": "STRING", "nullable": True},
                 },
-                "required": ["from", "text"],
+                "required": ["from", "text", "beat_role", "intensity", "emotion_cue"],
             },
         },
     },
@@ -98,6 +111,7 @@ MOCK_CHAT_RESPONSE = {
             "text": "Còn thức không ông ơi?",
             "beat_role": "setup",
             "intensity": 2,
+            "emotion_cue": "calm",
             "sticker": None,
         },
         {
@@ -105,6 +119,7 @@ MOCK_CHAT_RESPONSE = {
             "text": "Sao thế, có chuyện gì à?",
             "beat_role": "build",
             "intensity": 2,
+            "emotion_cue": "suspicious",
             "sticker": None,
         },
         {
@@ -112,6 +127,7 @@ MOCK_CHAT_RESPONSE = {
             "text": "Vừa thấy ví ông để quên ở quán!",
             "beat_role": "twist",
             "intensity": 5,
+            "emotion_cue": "shock",
             "meme_query": "cat shocked",
             "sfx_query": "vine boom",
             "sticker": "soc",
@@ -119,8 +135,9 @@ MOCK_CHAT_RESPONSE = {
         {
             "from": "me",
             "text": "Ủa thật hả trời ơi?",
-            "beat_role": "reaction",
+            "beat_role": "turn",
             "intensity": 3,
+            "emotion_cue": "shock",
             "sticker": None,
         },
         {
@@ -128,6 +145,7 @@ MOCK_CHAT_RESPONSE = {
             "text": "Thật mà, nhân viên đang giữ này.",
             "beat_role": "build",
             "intensity": 2,
+            "emotion_cue": "calm",
             "sticker": None,
         },
         {
@@ -135,6 +153,7 @@ MOCK_CHAT_RESPONSE = {
             "text": "May quá, cảm ơn ông nhiều nha!",
             "beat_role": "build",
             "intensity": 2,
+            "emotion_cue": "calm",
             "sticker": None,
         },
         {
@@ -142,6 +161,7 @@ MOCK_CHAT_RESPONSE = {
             "text": "Mai nhớ bao trà sữa là được haha.",
             "beat_role": "build",
             "intensity": 3,
+            "emotion_cue": "laugh",
             "sticker": None,
         },
         {
@@ -149,6 +169,7 @@ MOCK_CHAT_RESPONSE = {
             "text": "Ok chốt luôn bạn ơi!",
             "beat_role": "punchline",
             "intensity": 4,
+            "emotion_cue": "laugh",
             "meme_query": "thumbs up happy",
             "sticker": "ok",
         },
@@ -164,7 +185,7 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
     - Cắt tin để tổng <= 5000 ký tự (ưu tiên giữ tin đầu + 2 tin cuối).
     - Cảnh báo: trả danh sách warnings để hiển thị trên UI.
     """
-    from hbt.chatting.models import VALID_STICKER_TAGS
+    from hbt.chatting.models import VALID_BEAT_ROLES, VALID_STICKER_TAGS
 
     data = dict(parsed)
     warnings: list[str] = []
@@ -245,9 +266,9 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
                 st = None
 
         raw_role = str(m.get("beat_role") or "").strip().lower()
-        beat_role = (
-            raw_role if raw_role in ("setup", "build", "twist", "punchline", "reaction") else None
-        )
+        if raw_role == "reaction":
+            raw_role = "turn"
+        beat_role = raw_role if raw_role in VALID_BEAT_ROLES else None
         raw_int = m.get("intensity")
         if raw_int is None:
             intensity = 4 if (st or m.get("meme_query") or m.get("sfx_query")) else 2
@@ -257,6 +278,7 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
             except (TypeError, ValueError):
                 intensity = 2
 
+        emotion_cue = str(m.get("emotion_cue") or "").strip().lower()[:40] or None
         meme_q = str(m.get("meme_query") or "").strip()[:80] or None
         sfx_q = str(m.get("sfx_query") or "").strip()[:60] or None
 
@@ -266,6 +288,7 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
             "sticker": st,
             "beat_role": beat_role,
             "intensity": intensity,
+            "emotion_cue": emotion_cue,
             "meme_query": meme_q,
             "sfx_query": sfx_q,
         }
@@ -338,12 +361,15 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
     cues: list[BeatCue] = []
     for idx, m in enumerate(clean_msgs):
         txt = str(m.get("text") or "")
+        role = m.get("beat_role") or ("setup" if idx <= 1 else "build")
+        m["beat_role"] = role
         cues.append(
             BeatCue(
                 index=idx,
                 text=txt,
-                beat_role=m.get("beat_role") or ("setup" if idx == 0 else "reaction"),
+                beat_role=role,
                 intensity=int(m.get("intensity", 2)),
+                emotion_cue=m.get("emotion_cue"),
                 meme_query=m.get("meme_query"),
                 sticker_tag=m.get("sticker"),
                 sfx_query=m.get("sfx_query"),
@@ -352,21 +378,49 @@ def sanitize_chat_raw(parsed: dict[str, Any]) -> dict[str, Any]:
         )
         est_t += max(1.3, min(5.5, len(txt) / 14.0)) + 0.85
 
-    chosen_set = set(governor.select_visual_beats(cues))
-    chosen_sfx_set = set(governor.select_sfx_beats(cues))
+    kept_visual = governor.select_visual_beats(cues)
+    kept_sfx = governor.select_sfx_beats(cues)
+    chosen_set = set(kept_visual)
+    chosen_sfx_set = set(kept_sfx)
 
+    raw_visual_total = 0
+    raw_sfx_total = 0
     dropped_stickers = 0
+    dropped_sfx = 0
     for idx, m in enumerate(clean_msgs):
         had_visual = bool(m.get("sticker") or m.get("meme_query") or m.get("meme_id"))
+        had_sfx = bool(m.get("sfx_query") or m.get("sfx_id"))
+        if had_visual:
+            raw_visual_total += 1
+        if had_sfx:
+            raw_sfx_total += 1
         if had_visual and idx not in chosen_set:
             m["sticker"] = None
             m["meme_query"] = None
             m["meme_id"] = None
             m["asset_origin"] = None
             dropped_stickers += 1
-        if idx not in chosen_sfx_set:
+        if had_sfx and idx not in chosen_sfx_set:
             m["sfx_query"] = None
             m["sfx_id"] = None
+            dropped_sfx += 1
+
+    kept_visual_actual = [
+        i
+        for i, m in enumerate(clean_msgs)
+        if (m.get("sticker") or m.get("meme_query") or m.get("meme_id"))
+    ]
+    kept_sfx_actual = [
+        i for i, m in enumerate(clean_msgs) if (m.get("sfx_query") or m.get("sfx_id"))
+    ]
+    data["director_summary"] = {
+        "memes_kept": len(kept_visual_actual),
+        "memes_stripped": dropped_stickers,
+        "sfx_kept": len(kept_sfx_actual),
+        "sfx_stripped": dropped_sfx,
+        "kept_indices": kept_visual_actual,
+        "kept_sfx_indices": kept_sfx_actual,
+    }
 
     # 4. Tạo cảnh báo (warnings)
     if cut_msgs_count > 0:
