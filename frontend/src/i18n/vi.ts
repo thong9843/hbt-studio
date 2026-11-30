@@ -1168,6 +1168,8 @@ export const vi = {
       unlocking: 'Đang mở khoá…',
       eta: (s: number) => `Còn ≈ ${s} giây`,
       pickSnippet: (handle: string, count: number) => `@${handle} · Đã chọn ${count} bình luận`,
+      pickingSmart: 'Đang lọc & chọn bình luận nổi bật…',
+      aiCuratedBadge: 'AI chọn lọc',
     },
     result: {
       title: 'Video đã hoàn tất!',

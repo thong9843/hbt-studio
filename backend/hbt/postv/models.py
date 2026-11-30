@@ -66,6 +66,7 @@ class PostvComment(PostvStats):
     text: str = ""
     parent: str | None = None
     picked: bool = True
+    lead_in: str = ""
     media: list[str] = Field(default_factory=list)
     media_urls: list[str] = Field(default_factory=list)
 
@@ -208,7 +209,8 @@ class PostvProject(_Model):
     def render_problems(self) -> list[str]:
         """Những thứ còn thiếu để dựng được video PostV (rỗng nếu đủ). Kiểm tra nền: PV3."""
         problems = []
-        if not self.post.text.strip():
+        has_post_media = bool(self.post.media or self.post.media_urls)
+        if not self.post.text.strip() and not has_post_media:
             problems.append("Chưa có chữ bài gốc")
         if not any(s.voice.strip() for s in self.segments):
             problems.append("Chưa có đoạn nào có lời đọc")

@@ -199,7 +199,9 @@ async function main() {
           txt &&
           (txt.includes('direct_replies') ||
             txt.includes('thread_items') ||
-            txt.includes('"caption"')) &&
+            txt.includes('"caption"') ||
+            txt.includes('video_versions') ||
+            txt.includes('gif_url')) &&
           !seenPayloads.has(txt)
         ) {
           seenPayloads.add(txt);
@@ -299,11 +301,22 @@ async function main() {
       const scripts = Array.from(document.querySelectorAll('script[type="application/json"]'))
         .map((s) => s.textContent || '')
         .filter(Boolean);
+      const domVideoSet = new Set();
+      for (const el of document.querySelectorAll('video, video source')) {
+        const rawSrc = (el.currentSrc || el.getAttribute('src') || '').trim();
+        if (
+          /^https?:\/\//i.test(rawSrc) &&
+          !/profile|t51\.2885-19|s150x150|150x150|static\.cdninstagram\.com/i.test(rawSrc)
+        ) {
+          domVideoSet.add(rawSrc);
+        }
+      }
       return {
         final_url: window.location.href,
         title: document.title,
         og,
         scripts,
+        dom_video_urls: Array.from(domVideoSet),
       };
     });
 
