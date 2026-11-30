@@ -7,13 +7,18 @@ import os
 import uuid
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from hbt.api.deps import State
 from hbt.chatting.llm import DEFAULT_MODEL, GeminiChatClient, sanitize_chat_raw
 from hbt.chatting.models import ChatDoc, Message
+from hbt.chatting.service import (
+    detect_chat_media_type,
+    download_and_attach_chat_media,
+    search_chat_media_online,
+)
 from hbt.chatting.stickers import count_stickers_per_tag
 from hbt.chatting.store import (
     delete_project,
@@ -53,6 +58,11 @@ class RerollAssetBody(BaseModel):
 class RenderChatBody(BaseModel):
     preview: bool = False
     aspect_mode: Literal["fill", "fit"] | None = None
+
+
+class MediaAttachBody(BaseModel):
+    download_url: str = Field(min_length=8, max_length=2000)
+    media_type: Literal["image", "video"] | None = None
 
 
 @router.get("/chatting/status")
@@ -521,6 +531,66 @@ def serve_chatting_preview(slug: str, state: State):
     return FileResponse(str(p_path), media_type="video/mp4")
 
 
+@router.get("/chatting/{slug}/media-search")
+async def search_chatting_online_media(
+    slug: str,
+    state: State,
+    q: str = Query(default=""),
+    kind: Literal["all", "image", "video"] = Query(default="all"),
+    limit: int = Query(default=12, ge=1, le=24),
+) -> dict[str, Any]:
+    """Tìm ảnh tĩnh / GIF / clip ngắn online cho bong bóng chat (fail-safe khi offline)."""
+    project_dir = get_project_dir(state.settings.workspace_dir, slug)
+    if not project_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}")
+    items = await search_chat_media_online(
+        q,
+        kind=kind,
+        limit=limit,
+        workspace_dir=state.settings.workspace_dir,
+    )
+    return {"items": items, "query": q.strip(), "kind": kind}
+
+
+@router.post("/chatting/{slug}/messages/{msg_id}/media-attach")
+def attach_chatting_online_media(
+    slug: str,
+    msg_id: int,
+    body: MediaAttachBody,
+    state: State,
+) -> dict[str, Any]:
+    """Tải media online vào workspace/chatting/<slug>/media/ và gắn cho tin nhắn."""
+    try:
+        return download_and_attach_chat_media(
+            state.settings.workspace_dir,
+            slug,
+            msg_id,
+            download_url=body.download_url,
+            media_type_hint=body.media_type,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except IndexError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Không tải được media online: {e}") from e
+
+
+@router.get("/chatting/{slug}/media/{filename}")
+def serve_chatting_media(slug: str, filename: str, state: State):
+    """Phục vụ ảnh/GIF/video đính kèm trong bong bóng chat cho giao diện xem trước."""
+    from pathlib import Path
+
+    if Path(filename).name != filename:
+        raise HTTPException(status_code=400, detail="Tên tệp không hợp lệ")
+    media_path = get_project_dir(state.settings.workspace_dir, slug) / "media" / filename
+    if not media_path.is_file():
+        raise HTTPException(status_code=404, detail="Tệp media không tồn tại")
+    return FileResponse(str(media_path))
+
+
 @router.post("/chatting/{slug}/media")
 async def upload_chatting_media(
     slug: str,
@@ -535,18 +605,18 @@ async def upload_chatting_media(
         raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}")
 
     ext = Path(file.filename or "media.png").suffix.lower()
-    if ext in (".png", ".jpg", ".jpeg", ".webp"):
-        media_type = "image"
-    elif ext in (".mp4", ".mov", ".gif"):
-        media_type = "video"
-    else:
-        raise HTTPException(status_code=422, detail=f"Định dạng media không hỗ trợ: {ext}")
+    content = await file.read()
+    try:
+        media_type = detect_chat_media_type(content, ext)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Tệp ảnh không hợp lệ: {e}") from e
 
     media_dir = project_dir / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
     target_name = f"{uuid.uuid4().hex[:8]}{ext}"
     target_path = media_dir / target_name
-    content = await file.read()
     target_path.write_bytes(content)
 
     return {

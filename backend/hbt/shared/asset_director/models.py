@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-BeatRole = Literal["setup", "build", "twist", "punchline", "reaction"]
+BeatRole = Literal["setup", "build", "turn", "twist", "punchline", "outro", "reaction"]
 AssetCategory = Literal["memes", "stickers", "sfx", "music"]
 AssetOrigin = Literal["local", "online_fetched"]
 
@@ -18,6 +18,7 @@ class BeatCue(BaseModel):
     text: str = ""
     beat_role: str | None = None
     intensity: int = Field(default=2, ge=1, le=5)
+    emotion_cue: str | None = None
     meme_query: str | None = None
     sticker_tag: str | None = None
     sfx_query: str | None = None
@@ -27,15 +28,16 @@ class BeatCue(BaseModel):
 class PacingPolicy(BaseModel):
     """Luật khóa cứng mật độ meme/sticker/SFX cho từng động cơ."""
 
-    max_visual_memes: int = 7
-    visual_ratio_cap: float = 0.30
+    max_visual_memes: int = 4
+    visual_ratio_cap: float = 1.0 / 6.0
     target_seconds_per_meme: float = 16.0
-    min_gap_beats: int = 2
-    min_gap_seconds: float = 6.5
+    min_gap_beats: int = 3
+    min_gap_seconds: float = 10.0
     forbid_consecutive: bool = True
     skip_opening_setup: bool = True
-    max_punch_sfx: int = 5
-    min_sfx_gap_seconds: float = 6.0
+    opening_skip_beats: int = 2
+    max_punch_sfx: int = 4
+    min_sfx_gap_seconds: float = 10.0
     video_meme_duration_range: tuple[float, float] = (1.2, 3.8)
     static_sticker_duration_range: tuple[float, float] = (0.9, 1.6)
 
@@ -48,6 +50,7 @@ class PacingPolicy(BaseModel):
                 visual_ratio_cap=0.22,
                 min_gap_beats=3,
                 min_gap_seconds=8.0,
+                opening_skip_beats=1,
                 max_punch_sfx=4,
                 min_sfx_gap_seconds=6.0,
             )
@@ -57,6 +60,7 @@ class PacingPolicy(BaseModel):
                 visual_ratio_cap=0.20,
                 min_gap_beats=3,
                 min_gap_seconds=8.0,
+                opening_skip_beats=1,
                 max_punch_sfx=4,
                 min_sfx_gap_seconds=6.0,
             )
@@ -118,3 +122,17 @@ class DirectorReport(BaseModel):
     kept_visual_indices: list[int] = Field(default_factory=list)
     kept_sfx_indices: list[int] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+    @property
+    def kept_indices(self) -> list[int]:
+        return list(self.kept_visual_indices)
+
+    def to_summary(self) -> dict[str, Any]:
+        return {
+            "memes_kept": self.memes_kept,
+            "memes_stripped": self.memes_stripped,
+            "sfx_kept": self.sfx_kept,
+            "sfx_stripped": self.sfx_stripped,
+            "kept_indices": list(self.kept_visual_indices),
+            "kept_sfx_indices": list(self.kept_sfx_indices),
+        }

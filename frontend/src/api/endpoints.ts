@@ -41,6 +41,7 @@ import type {
   SensitiveWords,
   Theme,
   ChatDoc,
+  ChatMediaSearchItem,
   ChatMessage,
   ChatProjectDetail,
   ChatProjectSummary,
@@ -110,6 +111,32 @@ export const api = {
       `/chatting/${enc(slug)}/messages/${msgId}/reroll-asset`,
       { json: body },
     ),
+  searchChattingMedia: (
+    slug: string,
+    q: string,
+    kind: 'all' | 'image' | 'video' = 'all',
+    limit = 12,
+  ) =>
+    apiGet<{ items: ChatMediaSearchItem[]; query: string; kind: string }>(
+      `/chatting/${enc(slug)}/media-search?q=${enc(q)}&kind=${enc(kind)}&limit=${limit}`,
+    ),
+  attachChattingOnlineMedia: (
+    slug: string,
+    msgId: number,
+    body: { download_url: string; media_type?: 'image' | 'video' },
+  ) =>
+    apiRequest<{
+      ok: boolean;
+      msg_id: number;
+      media_type: 'image' | 'video';
+      media_path: string;
+      message: ChatMessage;
+      doc: ChatDoc;
+    }>('POST', `/chatting/${enc(slug)}/messages/${msgId}/media-attach`, { json: body }),
+  chattingMediaUrl: (slug: string, mediaPath: string) => {
+    const clean = mediaPath.replace(/^\/+/, '').replace(/^media\//, '');
+    return `/api/chatting/${enc(slug)}/media/${enc(clean)}`;
+  },
   renderChattingProject: (slug: string, preview: boolean, aspect_mode?: 'fill' | 'fit') =>
     apiRequest<{ job_id: string; slug: string; preview: boolean }>(
       'POST',

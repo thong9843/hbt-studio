@@ -9,7 +9,11 @@ from pathlib import Path
 from hbt.chatting.audio import build_bgm_playlist, render_bgm_playlist_wav
 from hbt.chatting.draw import ChatFrameRenderer
 from hbt.chatting.models import Character, Message
-from hbt.chatting.render import cubic_ease_out, spring_scale_curve
+from hbt.chatting.render import (
+    cubic_ease_out,
+    spring_scale_curve,
+    step_critically_damped_spring,
+)
 from hbt.chatting.stickers import find_meme_by_emojis, pick_sticker
 from hbt.chatting.themes import get_theme
 from hbt.pipeline.ffutil import media_duration
@@ -86,19 +90,27 @@ def test_bgm_playlist_acrossfade_covers_long_duration(tmp_path: Path):
 
 
 def test_60fps_spring_and_cubic_ease_out_and_float_scroll():
-    # 1. Spring curve 18 sub-frames: 0.80 -> 0.92 -> 1.03 -> 0.99 -> 1.0
-    curve = spring_scale_curve(18)
-    assert len(curve) == 18
-    assert curve[0] == 0.80
-    assert max(curve) >= 1.029
+    # 1. Spring curve 16 sub-frames: 0.78 -> 0.99 -> 1.02 -> 1.00
+    curve = spring_scale_curve(16)
+    assert len(curve) == 16
+    assert curve[0] == 0.78
+    assert 1.015 <= max(curve) <= 1.025
     assert curve[-1] == 1.0
 
-    # 2. Cubic Ease-Out: 1 - (1 - t)^3
+    # 2. Lò xo cuộn giảm chấn tới hạn: đơn điệu, không vượt target, hội tụ êm
+    pos, vel = 0.0, 0.0
+    for _ in range(45):
+        next_pos, vel = step_critically_damped_spring(pos, vel, 180.0, 1.0 / 60.0)
+        assert pos <= next_pos <= 180.0
+        pos = next_pos
+    assert pos > 175.0
+
+    # 3. Cubic Ease-Out: 1 - (1 - t)^3
     assert cubic_ease_out(0.0) == 0.0
     assert cubic_ease_out(0.5) == 0.875
     assert cubic_ease_out(1.0) == 1.0
 
-    # 3. Draw nhận toạ độ cuộn float và làm tròn bước vẽ cuối cùng
+    # 4. Draw nhận toạ độ cuộn float và làm tròn bước vẽ cuối cùng
     chars = [
         Character(id="me", name="Nam", side="right"),
         Character(id="c1", name="Khánh", side="left"),
@@ -108,3 +120,4 @@ def test_60fps_spring_and_cubic_ease_out_and_float_scroll():
     img = renderer.render_chat_view(msgs, scroll_offset_override=45.67)
     assert img.size == (1080, 1920)
     img.close()
+    renderer.close()

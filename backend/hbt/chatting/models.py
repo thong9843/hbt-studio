@@ -6,6 +6,16 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+VALID_BEAT_ROLES: tuple[str, ...] = (
+    "setup",
+    "build",
+    "turn",
+    "twist",
+    "punchline",
+    "outro",
+)
+BeatRole = Literal["setup", "build", "turn", "twist", "punchline", "outro"]
+
 VALID_STICKER_TAGS = {
     "soc",
     "cuoi",
@@ -38,8 +48,9 @@ class Message(BaseModel):
     spoken_text: str | None = None
     sticker: str | None = None
     meme_id: str | None = None
-    beat_role: str | None = None
+    beat_role: BeatRole | None = None
     intensity: int = Field(default=2, ge=1, le=5)
+    emotion_cue: str | None = None
     meme_query: str | None = None
     sfx_query: str | None = None
     sfx_id: str | None = None
@@ -47,6 +58,36 @@ class Message(BaseModel):
     media_type: Literal["none", "image", "video"] = "none"
     media_path: str | None = None
     media_hint: str | None = None
+
+    @field_validator("beat_role", mode="before")
+    @classmethod
+    def normalize_beat_role(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        if not s:
+            return None
+        if s == "reaction":
+            return "turn"
+        return s if s in VALID_BEAT_ROLES else None
+
+    @field_validator("intensity", mode="before")
+    @classmethod
+    def clamp_intensity(cls, v: object) -> int:
+        if v is None:
+            return 2
+        try:
+            return max(1, min(5, int(v)))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 2
+
+    @field_validator("emotion_cue", mode="before")
+    @classmethod
+    def normalize_emotion_cue(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        s = str(v).strip().lower()[:40]
+        return s or None
 
     @model_validator(mode="after")
     def populate_display_and_spoken(self) -> Message:

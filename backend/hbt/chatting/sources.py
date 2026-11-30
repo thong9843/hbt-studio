@@ -316,14 +316,14 @@ def parse_direct_script(text: str) -> dict[str, Any]:
                     beat_role = "punchline"
                     speech = sticker_paren_pat.sub("", speech).strip()
 
-        # 4. Nhận diện cụm emoji ở cuối câu (vd: 🤬🔨🔥, 🤣🤣🤣, 👁️👄👁️) -> mức 4 (reaction)
+        # 4. Nhận diện cụm emoji ở cuối câu (vd: 🤬🔨🔥, 🤣🤣🤣, 👁️👄👁️) -> mức 4 (turn)
         if not sticker and speech:
             from hbt.chatting.stickers import EMOJI_TAG_MAP
 
             if "👁️👄👁️" in speech or "👁👄👁" in speech:
                 sticker = "soc"
                 intensity = 4
-                beat_role = "reaction"
+                beat_role = "turn"
             else:
                 em_scores = {}
                 for tag, emojis in EMOJI_TAG_MAP.items():
@@ -333,10 +333,10 @@ def parse_direct_script(text: str) -> dict[str, Any]:
                 if em_scores:
                     sticker = max(em_scores.items(), key=lambda x: x[1])[0]
                     intensity = 4
-                    beat_role = "reaction"
+                    beat_role = "turn"
 
-        # 5. Từ khóa cảm xúc nhẹ: chỉ gắn mức 3 ("build") để PacingGovernor lọc chống spam
-        if not sticker and speech:
+        # 5. Từ khóa cảm xúc nhẹ: bỏ qua 2 tin mở đầu, gắn mức 3 ("build") để PacingGovernor lọc
+        if not sticker and speech and len(raw_dialogues) >= 2:
             detected = detect_emotion_tag(speech)
             if detected and detected in VALID_STICKER_TAGS:
                 sticker = detected
@@ -382,13 +382,27 @@ def parse_direct_script(text: str) -> dict[str, Any]:
 
     from hbt.chatting.voice import clean_spoken_text
 
+    tag_to_emotion = {
+        "cuoi": "laugh",
+        "soc": "shock",
+        "gian": "rage",
+        "ngai": "awkward",
+        "khoc": "sad",
+        "bat_luc": "awkward",
+        "nghi": "suspicious",
+        "can": "awkward",
+        "yeu": "calm",
+        "ok": "calm",
+    }
+
     messages: list[dict[str, Any]] = []
-    for speaker, speech, sticker, intensity, beat_role in raw_dialogues:
+    for idx, (speaker, speech, sticker, intensity, beat_role) in enumerate(raw_dialogues):
         cid = char_id_map.get(speaker, char_id_map.get(char_names[0], "me") if char_names else "me")
         display_txt = (speech or "...").strip()
         if len(display_txt) > 300:
             display_txt = display_txt[:297] + "..."
         spoken_txt = clean_spoken_text(display_txt)
+        eff_role = "setup" if idx <= 1 else beat_role
         messages.append(
             {
                 "from": cid,
@@ -397,14 +411,50 @@ def parse_direct_script(text: str) -> dict[str, Any]:
                 "spoken_text": spoken_txt,
                 "sticker": sticker,
                 "intensity": intensity,
-                "beat_role": beat_role,
+                "beat_role": eff_role,
+                "emotion_cue": tag_to_emotion.get(sticker or "", "calm"),
             }
         )
+
+    warnings: list[str] = []
+    if len(messages) >= 8:
+        from hbt.shared.asset_director.models import BeatCue, PacingPolicy
+        from hbt.shared.asset_director.pacing import PacingGovernor
+
+        governor = PacingGovernor(PacingPolicy.for_engine("chatting"))
+        est_t = 0.4
+        cues: list[BeatCue] = []
+        for idx, m in enumerate(messages):
+            txt = str(m.get("text") or "")
+            cues.append(
+                BeatCue(
+                    index=idx,
+                    text=txt,
+                    beat_role=str(m.get("beat_role") or "build"),
+                    intensity=int(m.get("intensity", 2)),
+                    emotion_cue=m.get("emotion_cue"),
+                    sticker_tag=m.get("sticker"),
+                    est_time_s=round(est_t, 2),
+                )
+            )
+            est_t += max(1.3, min(5.5, len(txt) / 14.0)) + 0.85
+
+        kept_set = set(governor.select_visual_beats(cues))
+        stripped = 0
+        for idx, m in enumerate(messages):
+            if m.get("sticker") and idx not in kept_set:
+                m["sticker"] = None
+                stripped += 1
+        if stripped > 0:
+            warnings.append(
+                f"Đã lược bỏ {stripped} sticker thừa từ kịch bản dán trực tiếp "
+                f"(giữ tối đa {len(kept_set)} cao trào)."
+            )
 
     title = f"Đoạn chat của {char_names[0]}" if char_names else "Kịch bản trực tiếp"
     return {
         "title": title,
         "characters": characters,
         "messages": messages,
-        "warnings": [],
+        "warnings": warnings,
     }

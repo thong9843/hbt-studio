@@ -108,11 +108,16 @@ class AssetDirector:
                     intensity = max(1, min(5, int(raw_int)))
                 except (TypeError, ValueError):
                     intensity = 2
-            beat_role = m.get("beat_role")
-            if not beat_role:
-                beat_role = (
-                    "setup" if idx == 0 else ("reaction" if (meme_q or sticker) else "build")
-                )
+            raw_role = str(m.get("beat_role") or "").strip().lower()
+            if raw_role == "reaction":
+                raw_role = "turn"
+            beat_role = raw_role or (
+                "setup" if idx == 0 else ("turn" if (meme_q or sticker) else "build")
+            )
+            raw_emo = m.get("emotion_cue")
+            emotion_cue = (
+                (str(raw_emo).strip().lower()[:40] or None) if raw_emo is not None else None
+            )
 
             if meme_q or sticker:
                 raw_visual_count += 1
@@ -125,6 +130,7 @@ class AssetDirector:
                     text=text,
                     beat_role=str(beat_role),
                     intensity=intensity,
+                    emotion_cue=emotion_cue,
                     meme_query=meme_q,
                     sticker_tag=sticker,
                     sfx_query=sfx_q,
@@ -153,6 +159,7 @@ class AssetDirector:
             cue = cues[idx]
             m["beat_role"] = cue.beat_role
             m["intensity"] = cue.intensity
+            m["emotion_cue"] = cue.emotion_cue
 
             if idx in kept_visual:
                 q = cue.meme_query or cue.sticker_tag or cue.text
