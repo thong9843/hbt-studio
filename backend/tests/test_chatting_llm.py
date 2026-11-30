@@ -12,7 +12,9 @@ from hbt.chatting.prompt import SYSTEM_PROMPT, build_user_prompt
 def test_system_prompt_rules():
     assert "Bạn là biên kịch video ngắn tiếng Việt" in SYSTEM_PROMPT
     assert "me" in SYSTEM_PROMPT
-    assert "gemini" in GeminiChatClient().model
+    assert "emotion_cue" in SYSTEM_PROMPT
+    client = GeminiChatClient()
+    assert client.model == "gemini-3.1-flash-lite"
 
 
 def test_build_user_prompt():
@@ -112,11 +114,16 @@ def test_sanitize_chat_raw_excess_stickers():
 
     clean = sanitize_chat_raw(raw)
     sticker_indices = [i for i, m in enumerate(clean["messages"]) if m["sticker"] is not None]
-    # Giới hạn cứng theo PacingGovernor: cấm 2 tin liền kề và bỏ tin mở đầu
-    assert 1 <= len(sticker_indices) <= 3
+    # Giới hạn cứng theo PacingGovernor: cấm 2 tin liền kề và bỏ 2 tin mở đầu
+    assert 1 <= len(sticker_indices) <= 2
+    assert 0 not in sticker_indices and 1 not in sticker_indices
     for a, b in zip(sticker_indices, sticker_indices[1:], strict=False):
-        assert b - a >= 2
+        assert b - a >= 3
     assert any("lược bỏ" in w for w in clean["warnings"])
+    assert "director_summary" in clean
+    assert clean["director_summary"]["memes_kept"] == len(sticker_indices)
+    assert clean["director_summary"]["memes_stripped"] >= 8
+    assert clean["director_summary"]["kept_indices"] == sticker_indices
 
     # Và ChatDoc validate thành công mà không bị quăng lỗi
     doc = ChatDoc.model_validate(clean)
@@ -206,13 +213,20 @@ def test_direct_script_keyword_spam_stripped_by_pacing_governor():
         "Linh: Ok chốt luôn",
     ]
     parsed = parse_direct_script("\n".join(lines))
+    # parse_direct_script tự áp PacingGovernor ngay từ đầu vào dán trực tiếp
+    direct_kept = [i for i, m in enumerate(parsed["messages"]) if m.get("sticker")]
+    assert 1 <= len(direct_kept) <= 2
+    assert 0 not in direct_kept and 1 not in direct_kept
+    assert 4 in direct_kept
+    for a, b in zip(direct_kept, direct_kept[1:], strict=False):
+        assert b - a >= 3
+
     clean = sanitize_chat_raw(parsed)
     kept = [i for i, m in enumerate(clean["messages"]) if m.get("sticker")]
-    # Chỉ giữ điểm cao trào tường minh (cách nhau >= 2 tin), loại sạch câu từ khóa yếu
     assert 1 <= len(kept) <= 2
     assert 4 in kept
     for a, b in zip(kept, kept[1:], strict=False):
-        assert b - a >= 2
+        assert b - a >= 3
 
 
 def test_chatdoc_backward_compatible_with_legacy_chat_json():
@@ -322,3 +336,83 @@ def test_gemini_generate_chat_retries_once_when_missing_messages():
         assert timings["llm_retry"] >= 1
         assert doc["title"] == "Chủ đề dự phòng"
         assert len(doc["messages"]) == 8
+
+
+def test_chat_schema_and_message_emotion_cue_and_role_normalization():
+    from hbt.chatting.llm import CHAT_JSON_SCHEMA, sanitize_chat_raw
+    from hbt.chatting.models import ChatDoc, Message
+
+    msg_props = CHAT_JSON_SCHEMA["properties"]["messages"]["items"]["properties"]
+    assert "emotion_cue" in msg_props
+    assert msg_props["beat_role"]["enum"] == [
+        "setup",
+        "build",
+        "turn",
+        "twist",
+        "punchline",
+        "outro",
+    ]
+
+    # Tương thích ngược role cũ 'reaction' -> 'turn', kẹp intensity vào [1, 5]
+    m_legacy = Message(
+        from_="a", text="Ủa thiệt hả?", beat_role="reaction", intensity=99, emotion_cue="  SHOCK "
+    )
+    assert m_legacy.beat_role == "turn"
+    assert m_legacy.intensity == 5
+    assert m_legacy.emotion_cue == "shock"
+
+    m_low = Message(from_="a", text="Bình tĩnh", intensity=-3)
+    assert m_low.intensity == 1
+
+    # sanitize_chat_raw ưu tiên giữ twist/punchline intensity >= 4, bỏ setup & build yếu
+    msgs = [
+        {
+            "from": "a",
+            "text": "Alo 0",
+            "beat_role": "setup",
+            "intensity": 5,
+            "emotion_cue": "calm",
+            "meme_query": "hi",
+            "sticker": "ok",
+        },
+        {
+            "from": "me",
+            "text": "Alo 1",
+            "beat_role": "setup",
+            "intensity": 4,
+            "emotion_cue": "calm",
+            "meme_query": "hi2",
+            "sticker": "ok",
+        },
+    ]
+    for i in range(2, 14):
+        is_peak = i in (6, 12)
+        msgs.append(
+            {
+                "from": "a" if i % 2 == 0 else "me",
+                "text": f"Lời thoại {i}",
+                "beat_role": "twist" if i == 6 else ("punchline" if i == 12 else "build"),
+                "intensity": 5 if is_peak else 3,
+                "emotion_cue": "plot_twist" if i == 6 else ("mic_drop" if i == 12 else "calm"),
+                "meme_query": f"query {i}",
+                "sfx_query": "vine boom" if is_peak else None,
+                "sticker": "soc" if is_peak else "ok",
+            }
+        )
+    clean = sanitize_chat_raw(
+        {
+            "title": "Test Peak Director",
+            "characters": [
+                {"id": "me", "name": "Tôi", "side": "right"},
+                {"id": "a", "name": "Nam", "side": "left"},
+            ],
+            "messages": msgs,
+        }
+    )
+    summary = clean["director_summary"]
+    assert summary["kept_indices"] == [6, 12]
+    assert clean["messages"][6]["emotion_cue"] == "plot_twist"
+    assert clean["messages"][12]["emotion_cue"] == "mic_drop"
+    doc = ChatDoc.model_validate(clean)
+    assert doc.messages[6].beat_role == "twist"
+    assert doc.messages[12].beat_role == "punchline"

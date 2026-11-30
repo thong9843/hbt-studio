@@ -89,3 +89,17 @@ def test_render_chat_video_with_colorkey_meme(tmp_path):
 
     assert out_video.is_file()
     assert out_video.stat().st_size > 1000
+
+
+def test_render_module_removes_chromium_and_uses_ffmpeg_clamp():
+    import inspect
+
+    from hbt.chatting import render as chat_render
+
+    src = inspect.getsource(chat_render)
+    assert "HtmlChatSession" not in src
+    assert "paginate_messages" not in src
+    assert "Image.blend" not in src
+    assert "FFMPEG_ENCODE_CLAMP" in src
+    assert "run_ffmpeg_low_prio" in src
+    assert '"48000"' in src

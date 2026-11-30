@@ -796,6 +796,16 @@ export interface ChatMessage {
   media_hint?: string | null;
 }
 
+export interface ChatMediaSearchItem {
+  id: string;
+  title: string;
+  thumb_url: string;
+  download_url: string;
+  media_type: 'image' | 'video';
+  ext: string;
+  source: string;
+}
+
 export interface ChatDoc {
   hbt_chat: number;
   slug?: string;
