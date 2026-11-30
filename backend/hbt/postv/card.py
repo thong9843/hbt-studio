@@ -226,7 +226,9 @@ def _even_dim(val: int, minimum: int = 2) -> int:
     return v if v % 2 == 0 else v - 1 if v > minimum else v + 1
 
 
-def _pick_hero_media(paths: Sequence[Path | str] | None) -> tuple[Path | None, bool, Image.Image | None]:
+def _pick_hero_media(
+    paths: Sequence[Path | str] | None,
+) -> tuple[Path | None, bool, Image.Image | None]:
     """Chọn đúng 1 media trọng tâm đầu tiên hợp lệ, phân biệt media động vs ảnh tĩnh."""
     if not paths:
         return None, False, None
