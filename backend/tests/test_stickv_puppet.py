@@ -995,3 +995,179 @@ def test_p11_no_frame0_blink_and_smooth_expression_carry_across_beats(tmp_path: 
             h_full.close()
     finally:
         rig2.close()
+
+
+def test_p13_crown_halo_emotions_rms_accents_and_six_presenter_gestures(tmp_path: Path) -> None:
+    """INV-14: `!`/`?` trên Crown Halo (0 đè găng), `rms_peaks` mượt & 6 Presenter đạt INV-09."""
+    import math
+
+    from hbt.stickv.puppet import PuppetAssetCache
+
+    lib = tmp_path / "lib"
+    assets = tmp_path / "assets"
+    _make_full_puppet_dir(lib / "stickman" / "puppet")
+    cache = PuppetAssetCache()
+    try:
+        # 1. Crown Halo: `!` (shock) & `?` (curious) nằm phía trên đỉnh đầu (`y < pad_top`)
+        for pose_name, emo, color_pred in (
+            (
+                "shock_hands_up",
+                "shock",
+                lambda a: (
+                    (a[..., 0] > 180) & (a[..., 1] < 70) & (a[..., 2] < 70) & (a[..., 3] > 200)
+                ),
+            ),
+            (
+                "lean_curious",
+                "curious",
+                lambda a: (
+                    (a[..., 0] > 210)
+                    & (a[..., 1] > 120)
+                    & (a[..., 1] < 190)
+                    & (a[..., 2] < 40)
+                    & (a[..., 3] > 200)
+                ),
+            ),
+        ):
+            rig = PuppetRig(
+                library_dir=lib,
+                assets_dir=assets,
+                target_height=420,
+                pose=pose_name,
+                emotion=emo,
+                fps=60,
+                duration_sec=1.5,
+                rms_env=[0.5] * 90,
+                asset_cache=cache,
+            )
+            try:
+                hh = rig.parts["head_blank"].height
+                pad_top = max(38, int(round(hh * 0.52)))
+                head_im, _ = rig._build_head_layer(15, 0.5, t_sec=0.25)
+                try:
+                    h_arr = np.asarray(head_im)
+                    # Kiểm tra nửa trên đầu + vòng halo: toàn bộ ký hiệu phải nằm trên pad_top
+                    upper_zone = h_arr[: pad_top + int(hh * 0.28), :]
+                    ys, _ = np.where(color_pred(upper_zone))
+                    assert len(ys) >= 12, f"Thiếu ký hiệu Crown Halo cho {emo}"
+                    assert int(ys.max()) < pad_top, (
+                        f"{emo}: ký hiệu tụt xuống y={int(ys.max())} >= pad_top={pad_top}"
+                    )
+                finally:
+                    head_im.close()
+            finally:
+                rig.close()
+
+        # 2. Nhịp nhấn `rms_peaks` tạo xung C1 mượt (env > 0.62 cũng kích hoạt micro-brows)
+        ec = EyeController(pose="guide_sweep_board", face_mood="explaining", beat_id="b013", fps=60)
+        _, sy_low, _, oy_low = ec.state_at(10, env_val=0.40, progress=0.4)
+        _, sy_hi, _, oy_hi = ec.state_at(10, env_val=0.64, progress=0.4)
+        assert sy_hi > sy_low and oy_hi < oy_low
+
+        # 3. Toàn bộ 6 dáng Presenter + shock: 0px tay cắt cà vạt, khuỷu ngoài & mượt 60fps INV-09
+        presenter_poses = (
+            "guide_sweep_board",
+            "guide_two_sides",
+            "guide_step_count",
+            "guide_zoom_focus",
+            "welcome_open",
+            "lean_curious",
+            "shock_hands_up",
+        )
+        rms_peak_env = [0.22] * 60 + [0.92] * 14 + [0.25] * 106  # 3.0s @ 60fps có 1 đỉnh RMS rõ
+        for p in presenter_poses:
+            rig = PuppetRig(
+                library_dir=lib,
+                assets_dir=assets,
+                target_height=360,
+                pose=p,
+                emotion=("shock" if p == "shock_hands_up" else "auto"),
+                facing="right",
+                fps=60,
+                duration_sec=3.0,
+                speech_end=2.8,
+                rms_env=rms_peak_env,
+            )
+            try:
+                assert len(rig.rms_peaks) >= 1
+                # Đọc offset ở giữa đỉnh RMS vs ngoài đỉnh để xác nhận phản hồi rms_peaks
+                pk_t = rig.rms_peaks[0]
+                off_peak = rig._choreography_offsets(pk_t, 0.5)
+                off_idle = rig._choreography_offsets(max(0.05, pk_t - 0.35), 0.5)
+                assert off_peak != off_idle
+
+                t_size = rig.parts["body_torso"].size
+                rig.parts["body_torso"].close()
+                torso_img = Image.new("RGBA", t_size, (245, 245, 245, 255))
+                td = ImageDraw.Draw(torso_img)
+                cx = t_size[0] // 2
+                tie_top = int(round(t_size[1] * 0.08))
+                tie_bot = int(round(t_size[1] * 0.36))
+                td.rectangle((cx - 4, tie_top, cx + 4, tie_bot), fill=(217, 35, 46, 255))
+                rig.parts["body_torso"] = torso_img
+                if rig._torso_2x is not None:
+                    rig._torso_2x.close()
+                    rig._torso_2x = None
+                rig._torso_rot_cache.clear()
+
+                traj_l: list[tuple[float, float]] = []
+                traj_r: list[tuple[float, float]] = []
+                last_fr = None
+                for fi in range(180):
+                    if last_fr is not None:
+                        last_fr.close()
+                    last_fr = rig.render_frame(fi, fi / 60.0)
+                    traj_l.append(rig.last_wrists[0])
+                    traj_r.append(rig.last_wrists[1])
+
+                steps = [
+                    math.hypot(tr[i][0] - tr[i - 1][0], tr[i][1] - tr[i - 1][1])
+                    for tr in (traj_l, traj_r)
+                    for i in range(1, len(tr))
+                ]
+                steady_steps = [
+                    math.hypot(tr[i][0] - tr[i - 1][0], tr[i][1] - tr[i - 1][1])
+                    for tr in (traj_l, traj_r)
+                    for i in range(42, len(tr))
+                ]
+                assert max(steps) <= 10.0, f"{p}: max_step={max(steps):.2f} > 10.0"
+                assert float(np.percentile(steady_steps, 95)) <= 3.5, (
+                    f"{p}: p95={float(np.percentile(steady_steps, 95)):.2f} > 3.5"
+                )
+
+                assert last_fr is not None
+                try:
+                    arr = np.asarray(last_fr)
+                    cw, ch = rig.canvas_size
+                    ground_y = float(ch - 8)
+                    t_h = t_size[1]
+                    y0 = max(0, int(round(ground_y - t_h + tie_top + 4)))
+                    y1 = min(ch, int(round(ground_y - t_h + tie_bot - 4)))
+                    x0 = max(0, cw // 2 - 18)
+                    x1 = min(cw, cw // 2 + 19)
+                    strip = arr[y0:y1, x0:x1]
+                    red_mask = (
+                        (strip[..., 0] > 180)
+                        & (strip[..., 1] < 70)
+                        & (strip[..., 2] < 70)
+                        & (strip[..., 3] > 200)
+                    )
+                    ys, xs = np.where(red_mask)
+                    assert len(xs) >= 40, f"{p}: red tie missing"
+                    tie_bbox = arr[
+                        y0 + int(ys.min()) : y0 + int(ys.max()) + 1,
+                        x0 + int(xs.min()) : x0 + int(xs.max()) + 1,
+                    ]
+                    dark_on_tie = (
+                        (tie_bbox[..., 0] < 60)
+                        & (tie_bbox[..., 1] < 60)
+                        & (tie_bbox[..., 2] < 60)
+                        & (tie_bbox[..., 3] > 120)
+                    )
+                    assert int(np.sum(dark_on_tie)) == 0, f"{p}: tay cắt ngang cà vạt đỏ"
+                finally:
+                    last_fr.close()
+            finally:
+                rig.close()
+    finally:
+        cache.close()

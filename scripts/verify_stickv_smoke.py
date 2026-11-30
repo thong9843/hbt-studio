@@ -182,6 +182,129 @@ def _measure_wrist_kinematics(
     }
 
 
+def _verify_puppet_diversity_and_crown_halo() -> list[str]:
+    """Đo pixel 6 dáng Presenter + `shock_hands_up`: 0 tay cắt cà vạt, `!` nằm trên đỉnh đầu."""
+    import numpy as np
+
+    from hbt.stickv.puppet import PuppetAssetCache, PuppetRig
+
+    poses = (
+        "guide_sweep_board",
+        "guide_two_sides",
+        "guide_step_count",
+        "guide_zoom_focus",
+        "welcome_open",
+        "lean_curious",
+        "shock_hands_up",
+    )
+    errs: list[str] = []
+    cache = PuppetAssetCache()
+    try:
+        for p in poses:
+            emo = "shock" if p == "shock_hands_up" else "auto"
+            rig = PuppetRig(
+                library_dir=REPO_ROOT / "library",
+                assets_dir=REPO_ROOT / "assets",
+                target_height=360,
+                pose=p,
+                emotion=emo,
+                facing="right",
+                fps=60,
+                duration_sec=1.5,
+                rms_env=[0.55] * 90,
+                asset_cache=cache,
+            )
+            try:
+                last_fr = None
+                for fi in range(45):
+                    if last_fr is not None:
+                        last_fr.close()
+                    last_fr = rig.render_frame(fi, fi / 60.0)
+                assert last_fr is not None
+                try:
+                    arr = np.asarray(last_fr)
+                    bt_arr = np.asarray(rig.parts["body_torso"])
+                    cw, ch = rig.canvas_size
+                    ground_y = float(ch - 8)
+                    t_h = rig.parts["body_torso"].height
+                    bt_y0 = int(round(t_h * 0.09))
+                    bt_y1 = int(round(t_h * 0.34))
+                    bt_slice = bt_arr[bt_y0:bt_y1, :]
+                    base_red = int(
+                        np.sum(
+                            (bt_slice[..., 0] > 170)
+                            & (bt_slice[..., 1] < 80)
+                            & (bt_slice[..., 2] < 80)
+                            & (bt_slice[..., 3] > 200)
+                        )
+                    )
+                    y0 = max(0, int(round(ground_y - t_h + bt_y0)))
+                    y1 = min(ch, int(round(ground_y - t_h + bt_y1)))
+                    x0 = max(0, cw // 2 - 22)
+                    x1 = min(cw, cw // 2 + 23)
+                    strip = arr[y0:y1, x0:x1]
+                    red_tie = (
+                        (strip[..., 0] > 170)
+                        & (strip[..., 1] < 80)
+                        & (strip[..., 2] < 80)
+                        & (strip[..., 3] > 200)
+                    )
+                    vis_red = int(np.sum(red_tie))
+                    ratio = vis_red / float(max(1, base_red))
+                    el_sp = rig._elbow_springs
+                    wr_l, wr_r = rig.last_wrists
+                    if base_red < 60 or ratio < 0.90:
+                        errs.append(
+                            f"P1.3 FAIL ({p}): cà vạt đỏ bị che ({vis_red}/{base_red} = {ratio:.2f} < 0.90)"
+                        )
+                    elif el_sp is not None and (
+                        el_sp["el_lx"].pos >= cw * 0.5 - 12
+                        or el_sp["el_rx"].pos <= cw * 0.5 + 12
+                    ):
+                        errs.append(f"P1.3 FAIL ({p}): khuỷu tay gập vào trong ngực")
+                    elif wr_l[0] >= cw * 0.5 - 6 or wr_r[0] <= cw * 0.5 + 6:
+                        errs.append(f"P1.3 FAIL ({p}): cổ tay cắt vào vùng cà vạt")
+
+                    if p == "shock_hands_up":
+                        neck_y = (
+                            ground_y
+                            - t_h
+                            + float(rig.rig_cfg["neck_anchor_torso"][1]) * t_h
+                        )
+                        hh = rig.parts["head_blank"].height
+                        head_top_y = (
+                            neck_y - float(rig.rig_cfg["neck_pivot_head"][1]) * hh
+                        )
+                        upper_zone = arr[: max(1, int(round(neck_y - hh * 0.45))), :]
+                        red_bang = (
+                            (upper_zone[..., 0] > 180)
+                            & (upper_zone[..., 1] < 70)
+                            & (upper_zone[..., 2] < 70)
+                            & (upper_zone[..., 3] > 200)
+                        )
+                        bys, _ = np.where(red_bang)
+                        wrist_min_y = min(rig.last_wrists[0][1], rig.last_wrists[1][1])
+                        if len(bys) < 20:
+                            errs.append(
+                                f"P1.3 FAIL (shock): thiếu ký hiệu `!` trên vương miện ({len(bys)} px)"
+                            )
+                        elif int(bys.max()) > int(round(head_top_y + 3)):
+                            errs.append(
+                                f"P1.3 FAIL (shock): `!` rơi xuống dưới đỉnh đầu (max_y={int(bys.max())} > {head_top_y:.1f})"
+                            )
+                        elif int(bys.max()) >= int(round(wrist_min_y - 16.0)):
+                            errs.append(
+                                f"P1.3 FAIL (shock): `!` chạm găng tay (max_y={int(bys.max())} vs wrist={wrist_min_y:.1f})"
+                            )
+                finally:
+                    last_fr.close()
+            finally:
+                rig.close()
+    finally:
+        cache.close()
+    return errs
+
+
 def _measure_render_motion(project_data: dict[str, Any]) -> tuple[float, str, float]:
     """Đo độ nhảy tọa độ nhân vật giữa các beat (px/frame @ 60fps) và kiểm tra chân chữ A gốc."""
     from hbt.stickv.models import STICKV_ASPECT_SIZES, StickvBeat
@@ -350,6 +473,7 @@ def inspect_project(
     if check_render:
         max_jump_px, seg_ver, torso_leg_span = _measure_render_motion(proj)
         kin = _measure_wrist_kinematics(proj)
+        div_errs = _verify_puppet_diversity_and_crown_halo()
         print(f"max_char_jump_px : {max_jump_px} px/frame (ngưỡng <= 25.0)")
         print(
             f"puppet_legs_mode : {seg_ver} | torso_leg_span={torso_leg_span} "
@@ -360,6 +484,10 @@ def inspect_project(
             f"p95={kin['p95_wrist_step_px']}px/f (<=3.5) | "
             f"reversals={kin['wrist_direction_reversals_per_sec']}/s (<=1.8)"
         )
+        print(
+            f"puppet_diversity : {'PASS (7/7 poses tie=0px, shock Crown Halo OK)' if not div_errs else div_errs[0]}"
+        )
+        failures.extend(div_errs)
         if max_jump_px > 25.0:
             failures.append(f"INV-03 FAIL: max_char_jump_px={max_jump_px} > 25")
         if seg_ver != "v5_a_stance_legs" or torso_leg_span < 0.55:

@@ -19,7 +19,7 @@ from hbt.stickv.models import StickvBeat
 from hbt.stickv.puppet import SEG_CACHE_VERSION, PuppetPoseState
 from hbt.stickv.stage import BeatStageState
 
-BEAT_CACHE_SCHEMA_VERSION = "visual_first_v3_zero_jitter"
+BEAT_CACHE_SCHEMA_VERSION = "visual_first_v4_puppet_diversity"
 DEFAULT_BEAT_CACHE_MAX_MB = 200.0
 
 
