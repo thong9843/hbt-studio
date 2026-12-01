@@ -24,6 +24,7 @@ from typing import Any, Protocol
 
 from hbt.pipeline import cancel
 from hbt.postv.models import PostvProject
+from hbt.postv.voice_normalize import normalize_postv_voice
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).with_name("voice_worker.py")
@@ -599,7 +600,7 @@ def build_plan(
     cast = resolve_cast(speakers, project.voice.cast, project.voice.seed, voices)
     plan = []
     for i, seg in enumerate(project.segments):
-        text = seg.voice.strip()
+        text = normalize_postv_voice(seg.voice.strip())
         if not text:
             continue
         who = segment_speaker(seg.role, seg.ref, seg.speaker)

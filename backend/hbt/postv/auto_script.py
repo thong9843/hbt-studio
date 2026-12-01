@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hbt.postv.models import PostvComment, PostvHook, PostvPost, PostvProject, PostvSegment
+from hbt.postv.voice_normalize import (
+    URL_RE,
+    VI_OFFLINE_PRONOUNS,
+    VI_UNAMBIGUOUS_ABBREVIATIONS,
+    normalize_postv_voice,
+    strip_voice_noise,
+)
 
 log = logging.getLogger(__name__)
 
@@ -21,41 +28,7 @@ _VIDEO_MEDIA_EXTS = (".mp4", ".mov", ".webm", ".m4v", ".gif")
 
 DEFAULT_STYLES_PATH = Path(__file__).resolve().parent / "data" / "script_styles.json"
 
-ABBREVIATIONS = {
-    "ko": "không",
-    "k": "không",
-    "khum": "không",
-    "dc": "được",
-    "đc": "được",
-    "vs": "với",
-    "trc": "trước",
-    "bh": "bây giờ",
-    "bjo": "bây giờ",
-    "ng": "người",
-    "ntn": "như thế nào",
-    "mn": "mọi người",
-    "j": "gì",
-    "cx": "cũng",
-    "thik": "thích",
-    "a": "anh",
-    "e": "em",
-    "c": "chị",
-}
-
-# Regex nhận diện emoticon phổ biến
-EMOTICON_RE = re.compile(
-    r"(?:=+\)+|=+\(+|:\)+|:\(+|:D+|:d+|:v+|:V+|\^\^|-_-|T_T|x_x|xD+|XD+|\._\.|;-\;|>\.<|>_<|@@)",
-    re.IGNORECASE,
-)
-
-# Regex nhận diện Emoji unicode
-EMOJI_RE = re.compile(
-    r"[\U00010000-\U0010ffff\u2600-\u26ff\u2700-\u27bf\ufe00-\ufe0f]",
-    flags=re.UNICODE,
-)
-
-# Regex URL
-URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+ABBREVIATIONS = {**VI_UNAMBIGUOUS_ABBREVIATIONS, **VI_OFFLINE_PRONOUNS}
 
 
 @dataclass(frozen=True)
@@ -116,36 +89,7 @@ def clean_voice_text(text: str) -> str:
     """Làm sạch chữ cho VieNeu đọc: bỏ emoji, emoticon, link, mở rộng viết tắt."""
     if not text:
         return ""
-
-    # Bỏ URLs
-    t = URL_RE.sub(" ", text)
-
-    # Bỏ emoji và emoticon
-    t = EMOJI_RE.sub(" ", t)
-    t = EMOTICON_RE.sub(" ", t)
-
-    # Bỏ các ký tự cú pháp HBT cũ: { }, |
-    t = re.sub(r"[{}\[\]|]", " ", t)
-
-    # Mở rộng từ viết tắt (so khớp theo ranh giới từ nguyên vẹn \b)
-    def _expand(match: re.Match) -> str:
-        word = match.group(0)
-        lower = word.lower()
-        repl = ABBREVIATIONS.get(lower, word)
-        if word.isupper():
-            return repl.upper()
-        if word.istitle():
-            return repl.title()
-        return repl
-
-    keys = sorted(ABBREVIATIONS.keys(), key=len, reverse=True)
-    pattern = re.compile(r"\b(" + "|".join(re.escape(k) for k in keys) + r")\b", re.IGNORECASE)
-    t = pattern.sub(_expand, t)
-
-    # Gộp khoảng trắng thừa
-    t = re.sub(r"[ \t]+", " ", t)
-    t = re.sub(r"\s*\n\s*", "\n", t)
-    return t.strip()
+    return normalize_postv_voice(strip_voice_noise(text))
 
 
 def shorten_comment(text: str, max_chars: int = 220) -> str:
