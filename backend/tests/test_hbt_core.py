@@ -574,6 +574,22 @@ def test_hbt_core_full_auto_render_pipeline(tmp_path: Path) -> None:
     assert res.video.is_file()
     assert res.video.stat().st_size > 1000
     assert res.publish.is_file()
+    assert res.publish_kit
+    assert len(res.publish_kit["titles"]) == 3
+    assert res.cover_9x16 is not None and res.cover_9x16.is_file()
+    assert res.youtube_3x2 is not None and res.youtube_3x2.is_file()
+    assert res.thumbnail_preset == "editorial_hook"
+    from PIL import Image
+
+    with Image.open(res.cover_9x16) as im9:
+        assert im9.size == (1080, 1920)
+    with Image.open(res.youtube_3x2) as im3:
+        assert im3.size == (1080, 720)
+    pub_txt = res.publish.read_text(encoding="utf-8")
+    assert "[Tiêu đề A/B/C High-CTR]" in pub_txt
+    assert "[Bình luận ghim]" in pub_txt
+    assert "[Thumbnail Hook]" in pub_txt
+    assert (res.job_dir / "publish_kit.json").is_file()
     assert len(res.timings) == 2
     assert len(res.bgm_tracks) >= 1
     assert len(res.sfx_used) == 2
@@ -954,3 +970,197 @@ def test_core_whisper_timeline_xfade_sync_number_weights_and_cream_card_bounds(
             assert draw.textlength(ln, font=fnt) <= 888
     finally:
         scratch.close()
+
+
+def test_core_bgm_freshness_no_repeat_and_single_track_rotation(tmp_path: Path) -> None:
+    from hbt.shared.asset_director.freshness import FreshnessMemory
+
+    lib_dir = tmp_path / "library"
+    music_dir = lib_dir / "music"
+    music_dir.mkdir(parents=True)
+    for name in ("drama-track-one.mp3", "drama-track-two.mp3"):
+        (music_dir / name).write_bytes(b"ID3")
+
+    mem = FreshnessMemory(tmp_path / "workspace" / "asset_usage.json")
+    p1 = build_topic_bgm_playlist(
+        lib_dir,
+        20.0,
+        topic="history",
+        seed="same-seed",
+        freshness_memory=mem,
+        record_usage=True,
+    )
+    p2 = build_topic_bgm_playlist(
+        lib_dir,
+        20.0,
+        topic="history",
+        seed="same-seed",
+        freshness_memory=mem,
+        record_usage=True,
+    )
+    assert len(p1) >= 1 and len(p2) >= 1
+    assert p1[0].name != p2[0].name
+
+    # Khi kho chỉ có 1 bài khớp mood, xoay vòng an toàn không lỗi
+    single_lib = tmp_path / "single_lib"
+    (single_lib / "music").mkdir(parents=True)
+    (single_lib / "music" / "only-drama.mp3").write_bytes(b"ID3")
+    mem_single = FreshnessMemory(tmp_path / "ws_single" / "asset_usage.json")
+    s1 = build_topic_bgm_playlist(
+        single_lib, 15.0, topic="history", freshness_memory=mem_single, record_usage=True
+    )
+    s2 = build_topic_bgm_playlist(
+        single_lib, 15.0, topic="history", freshness_memory=mem_single, record_usage=True
+    )
+    assert s1[0].name == "only-drama.mp3"
+    assert s2[0].name == "only-drama.mp3"
+
+
+def test_core_audio_director_silence_tightening_and_punch_ducking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wave
+
+    from hbt.core import render as core_render
+    from hbt.core.audio import compute_punch_duck_windows, tighten_core_voice_timings
+    from hbt.core.voice import LEAD_PAD_US, synthesize_core_segments
+
+    segs = [
+        HbtCoreSegment(
+            order=1,
+            text="Mở đầu nhanh về một hiện tượng thiên văn kỳ lạ.",
+            sfx="whoosh",
+        ),
+        HbtCoreSegment(
+            order=2,
+            text="Nhưng khoan đã, sự thật đằng sau hoàn toàn ngược lại!",
+            sticker="shock",
+            punch=True,
+            sfx="impact",
+        ),
+    ]
+    _, raw_timings = synthesize_core_segments(segs, tmp_path, voice_provider=None)
+    # Chèn thêm 0.6s khoảng lặng chết vào đầu/cuối seg 1 để kiểm chứng siết ranh giới
+    seg1_wav = Path(raw_timings[0].wav_path)
+    with wave.open(str(seg1_wav), "rb") as wf:
+        params = wf.getparams()
+        frames = wf.readframes(wf.getnframes())
+    pad = b"\x00\x00" * int(params.framerate * 0.6)
+    with wave.open(str(seg1_wav), "wb") as wf:
+        wf.setparams(params)
+        wf.writeframes(pad + frames + pad)
+
+    tightened = tighten_core_voice_timings(raw_timings, tmp_path / "trimmed")
+    assert len(tightened) == 2
+    assert tightened[0].start_us == LEAD_PAD_US
+    assert tightened[0].duration_s < (len(frames) / 2 + params.framerate * 1.2) / params.framerate
+    assert tightened[1].start_us > tightened[0].end_us
+
+    ducks = compute_punch_duck_windows(segs, [0.0, tightened[1].start_s])
+    assert len(ducks) == 1
+    assert 0.2 <= ducks[0][1] - ducks[0][0] <= 0.35
+
+    captured_cmd: list[Any] = []
+    monkeypatch.setattr(core_render, "run_ffmpeg", lambda args: captured_cmd.extend(args))
+    v_f = tmp_path / "v.wav"
+    b_f = tmp_path / "b.wav"
+    v_f.write_bytes(b"RIFF")
+    b_f.write_bytes(b"RIFF")
+    core_render.mix_core_audio_track(
+        v_f,
+        b_f,
+        [],
+        8.0,
+        tmp_path / "mixed.wav",
+        punch_duck_windows=ducks,
+    )
+    fc_str = str(captured_cmd[captured_cmd.index("-filter_complex") + 1])
+    assert "between(t," in fc_str
+    assert ",0.18,1.0)" in fc_str
+    assert "loudnorm=I=-14:TP=-1.5:LRA=11" in fc_str
+
+
+def test_core_publish_kit_api_endpoints(client: Any) -> None:  # noqa: F811
+    slug = client.app.state.hbt.storage.create(
+        title="Vì sao đại dương có muối?",
+        series="Vì Sao Khoa Học",
+        scene_count=3,
+    ).slug
+    get_res = client.get(f"/api/hbt-core/{slug}/publish-kit")
+    assert get_res.status_code == 200
+    get_data = get_res.json()
+    assert get_data["ok"] is True
+    assert len(get_data["publish_kit"]["titles"]) == 3
+    assert "[Tiêu đề A/B/C High-CTR]" in get_data["publish_text"]
+
+    post_res = client.post(
+        f"/api/hbt-core/{slug}/publish-kit",
+        json={"use_llm": False},
+    )
+    assert post_res.status_code == 200
+    post_data = post_res.json()
+    assert post_data["ok"] is True
+    assert 5 <= len(post_data["publish_kit"]["hashtags"]) <= 8
+    assert 4 <= len(post_data["publish_kit"]["thumbnail_hook"].split()) <= 6
+
+
+def test_core_scene_role_micro_zoom_and_thumbnail_pro_api(client: Any) -> None:  # noqa: F811
+    from hbt.core.render import build_ken_burns_filter, infer_core_scene_role
+
+    segs = [
+        HbtCoreSegment(order=1, text="Mở đầu cuốn hút về kỳ quan cổ đại."),
+        HbtCoreSegment(order=2, text="Giải thích chi tiết nguyên lý tự nhiên."),
+        HbtCoreSegment(
+            order=3,
+            text="Nhưng khoan đã, sự thật còn bất ngờ hơn!",
+            punch=True,
+            sfx="impact",
+        ),
+        HbtCoreSegment(order=4, text="Theo dõi kênh để khám phá thêm nhé."),
+    ]
+    roles = [infer_core_scene_role(s, i, len(segs)) for i, s in enumerate(segs, start=1)]
+    assert roles == ["hook", "explain", "punch", "cta"]
+
+    m_hook, z_hook = build_ken_burns_filter(1, 180, scene_role="hook")
+    m_exp, z_exp = build_ken_burns_filter(2, 180, scene_role="explain")
+    m_punch, z_punch = build_ken_burns_filter(3, 180, scene_role="punch")
+    m_cta, z_cta = build_ken_burns_filter(4, 180, scene_role="cta")
+
+    assert m_hook == "micro_zoom_hook"
+    assert "1.00+0.06*" in z_hook
+    assert m_exp in ("pan_right", "zoom_out", "pan_left")
+    assert m_punch == "micro_zoom_punch"
+    assert "1.00+0.06*" in z_punch
+    assert m_cta == "calm_cta"
+    assert "1.00+0.02*" in z_cta
+
+    slug = client.app.state.hbt.storage.create(
+        title="Vì sao bê tông La Mã tự lành?",
+        series="Vì Sao Lịch Sử",
+        scene_count=3,
+    ).slug
+
+    get_res = client.get(f"/api/hbt-core/{slug}/thumbnail-pro")
+    assert get_res.status_code == 200
+    get_data = get_res.json()
+    assert get_data["ok"] is True
+    assert get_data["preset"] == "editorial_hook"
+    assert set(get_data["presets"]) == {"editorial_hook", "red_spotlight", "split_contrast"}
+
+    post_res = client.post(
+        f"/api/hbt-core/{slug}/thumbnail-pro",
+        json={"preset": "red_spotlight", "hook_text": "Bê tông tự lành 2000 năm"},
+    )
+    assert post_res.status_code == 200
+    post_data = post_res.json()
+    assert post_data["ok"] is True
+    assert post_data["preset"] == "red_spotlight"
+    assert post_data["cover_9x16"].endswith("cover_9x16.jpg")
+    assert post_data["youtube_3x2"].endswith("youtube_3x2.jpg")
+    ty0, ty1 = post_data["text_bbox_9x16"][1], post_data["text_bbox_9x16"][3]
+    assert 580 <= ty0 < ty1 <= 1360
+
+    get_after = client.get(f"/api/hbt-core/{slug}/thumbnail-pro").json()
+    assert get_after["preset"] == "red_spotlight"
+    assert get_after["cover_9x16_url"] is not None
+    assert get_after["youtube_3x2_url"] is not None
