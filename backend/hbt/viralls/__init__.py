@@ -1,0 +1,66 @@
+"""Động cơ thứ 5: Viralls (`/viralls`) — Ingest, Channel Radar & AI Vision Director."""
+
+from hbt.viralls.ingest import ingest_source, scan_channel_or_search
+from hbt.viralls.models import (
+    DEFAULT_SOURCE_CACHE_MAX_BYTES,
+    MAX_FREEZE_CALLOUT_BEATS,
+    MAX_INTENSITY_FIVE_BEATS,
+    STRONG_IMPACT_FX,
+    VIRALLS_AI_MODEL,
+    ContactSheetMeta,
+    IngestResult,
+    SourceMeta,
+    ThumbnailConfig,
+    ViralCandidate,
+    VirallsBeat,
+    VirallsProject,
+    VirallsScriptResult,
+    VirallsStyle,
+)
+from hbt.viralls.storage import (
+    cleanup_source_cache,
+    create_viralls_project,
+    delete_viralls_project,
+    list_viralls_projects,
+    load_viralls_project,
+    save_viralls_project,
+    slugify_viralls,
+    viralls_project_dir,
+    viralls_root,
+)
+from hbt.viralls.vision_director import (
+    extract_timestamped_contact_sheet,
+    generate_viralls_script,
+    sanitize_viralls_beats,
+)
+
+__all__ = [
+    "ContactSheetMeta",
+    "DEFAULT_SOURCE_CACHE_MAX_BYTES",
+    "IngestResult",
+    "MAX_FREEZE_CALLOUT_BEATS",
+    "MAX_INTENSITY_FIVE_BEATS",
+    "STRONG_IMPACT_FX",
+    "SourceMeta",
+    "ThumbnailConfig",
+    "VIRALLS_AI_MODEL",
+    "ViralCandidate",
+    "VirallsBeat",
+    "VirallsProject",
+    "VirallsScriptResult",
+    "VirallsStyle",
+    "cleanup_source_cache",
+    "create_viralls_project",
+    "delete_viralls_project",
+    "extract_timestamped_contact_sheet",
+    "generate_viralls_script",
+    "ingest_source",
+    "list_viralls_projects",
+    "load_viralls_project",
+    "sanitize_viralls_beats",
+    "save_viralls_project",
+    "scan_channel_or_search",
+    "slugify_viralls",
+    "viralls_project_dir",
+    "viralls_root",
+]
