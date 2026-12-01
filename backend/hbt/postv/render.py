@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -80,9 +81,63 @@ POSTV_FFMPEG_THREADS = 2
 POSTV_FINAL_PRESET = "veryfast"
 POSTV_FINAL_CRF = 22
 POSTV_MAX_MUXING_QUEUE = 512
-MEME_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
-MEME_ANIM_IMAGE_EXTS = frozenset({".gif"})
+MEME_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg"})
+MEME_ANIM_IMAGE_EXTS = frozenset({".gif", ".apng"})
+MEME_WEBP_EXTS = frozenset({".webp"})
 MEME_AUDIO_VOLUME = 0.65
+
+
+def _prepare_ffmpeg_image_or_anim_input(src: Path, work_dir: Path) -> tuple[Path, str]:
+    """Chuẩn hóa đầu vào ảnh/động cho FFmpeg (chuyển `.webp` tĩnh → `.png`, `.webp` động → `.apng`).
+
+    Trả về `(resolved_path, kind)` với `kind` ∈ `{"static_image", "animated_image", "video"}`.
+    Không bao giờ để `.webp` đi thẳng vào FFmpeg với `-loop 1` (lỗi `Option loop not found`).
+    """
+    ext = src.suffix.lower()
+    if ext == ".webp":
+        from PIL import Image, ImageSequence
+
+        work_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha1(str(src.resolve()).encode("utf-8", errors="ignore")).hexdigest()[:10]
+        stem = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in src.stem)[:40]
+        tag = f"{stem}_{digest}"
+        with Image.open(src) as img:
+            n_frames = int(getattr(img, "n_frames", 1) or 1)
+            is_anim = bool(getattr(img, "is_animated", False)) and n_frames > 1
+            if is_anim:
+                frames: list[Image.Image] = []
+                durations: list[int] = []
+                try:
+                    for fr in ImageSequence.Iterator(img):
+                        frames.append(fr.convert("RGBA"))
+                        dur_ms = int(fr.info.get("duration") or img.info.get("duration") or 60)
+                        durations.append(max(20, dur_ms))
+                    apng_path = work_dir / f"{tag}.apng"
+                    frames[0].save(
+                        apng_path,
+                        format="PNG",
+                        save_all=True,
+                        append_images=frames[1:],
+                        duration=durations,
+                        loop=0,
+                        disposal=1,
+                    )
+                    return apng_path, "animated_image"
+                finally:
+                    for f in frames:
+                        f.close()
+            rgba = img.convert("RGBA")
+            try:
+                png_path = work_dir / f"{tag}.png"
+                rgba.save(png_path, format="PNG")
+                return png_path, "static_image"
+            finally:
+                rgba.close()
+    if ext in MEME_IMAGE_EXTS:
+        return src, "static_image"
+    if ext in MEME_ANIM_IMAGE_EXTS:
+        return src, "animated_image"
+    return src, "video"
 
 
 def _encode_clamp_args(preset: str, crf: int) -> list[str]:
@@ -182,7 +237,7 @@ def _resolve_segment_memes(
             continue
 
         ext = m_file.suffix.lower()
-        if ext in (MEME_IMAGE_EXTS | MEME_ANIM_IMAGE_EXTS):
+        if ext in (MEME_IMAGE_EXTS | MEME_ANIM_IMAGE_EXTS | MEME_WEBP_EXTS):
             ss_start = 0.0
             cutin_dur = resolve_meme_cutin_duration(library_dir, str(m_id))
             needs_loop = True
@@ -275,30 +330,17 @@ def compose_postv(
     watermark_png: Path | None = None,
 ) -> None:
     """Một lệnh ffmpeg: nền + thẻ + meme + phụ đề → thân; xfade 0,5 s với outro."""
-    scale = width / 1080
-    inputs: list[str | Path] = [
-        "-thread_queue_size",
-        "8",
-        "-threads",
-        "1",
-        "-i",
-        bg,
-        "-thread_queue_size",
-        "8",
-        "-threads",
-        "1",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        caption_concat,
-    ]
-    # Đệm khung nền 1s cuối phòng trường hợp clip nền hụt vài mili-giây gây chớp đen khi xfade outro
-    graph = [f"[0:v]fps={fps},setsar=1,tpad=stop_mode=clone:stop_duration=1[b0]"]
-    prev, index = "b0", 2
-    for k, (concat, asset, span, timing) in enumerate(cards):
-        inputs += [
+    out.parent.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="postv_media_conv_", dir=out.parent))
+    try:
+        scale = width / 1080
+        inputs: list[str | Path] = [
+            "-thread_queue_size",
+            "8",
+            "-threads",
+            "1",
+            "-i",
+            bg,
             "-thread_queue_size",
             "8",
             "-threads",
@@ -308,159 +350,191 @@ def compose_postv(
             "-safe",
             "0",
             "-i",
-            concat,
+            caption_concat,
         ]
-        v_media = getattr(asset, "video_media", None)
-        v_box = getattr(asset, "video_box", None)
-        if v_media is not None and Path(v_media).is_file() and v_box is not None:
-            vid_idx = index + 1
-            card_dur = max(0.2, float(timing["seconds"]))
-            if Path(v_media).suffix.lower() == ".gif":
-                inputs += [
-                    "-thread_queue_size",
-                    "8",
-                    "-ignore_loop",
-                    "0",
-                    "-t",
-                    f"{card_dur:.3f}",
-                    "-i",
-                    v_media,
-                ]
+        # Đệm khung nền 1s cuối tránh clip nền hụt vài mili-giây gây chớp đen khi xfade outro
+        graph = [f"[0:v]fps={fps},setsar=1,tpad=stop_mode=clone:stop_duration=1[b0]"]
+        prev, index = "b0", 2
+        for k, (concat, asset, span, timing) in enumerate(cards):
+            inputs += [
+                "-thread_queue_size",
+                "8",
+                "-threads",
+                "1",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                concat,
+            ]
+            v_media = getattr(asset, "video_media", None)
+            v_box = getattr(asset, "video_box", None)
+            if v_media is not None and Path(v_media).is_file() and v_box is not None:
+                vid_idx = index + 1
+                card_dur = max(0.2, float(timing["seconds"]))
+                conv_media, media_kind = _prepare_ffmpeg_image_or_anim_input(
+                    Path(v_media), work_dir
+                )
+                if media_kind == "static_image":
+                    inputs += [
+                        "-thread_queue_size",
+                        "8",
+                        "-loop",
+                        "1",
+                        "-t",
+                        f"{card_dur:.3f}",
+                        "-i",
+                        conv_media,
+                    ]
+                elif media_kind == "animated_image":
+                    inputs += [
+                        "-thread_queue_size",
+                        "8",
+                        "-ignore_loop",
+                        "0",
+                        "-t",
+                        f"{card_dur:.3f}",
+                        "-i",
+                        conv_media,
+                    ]
+                else:
+                    inputs += [
+                        "-thread_queue_size",
+                        "8",
+                        "-threads",
+                        "1",
+                        "-stream_loop",
+                        "-1",
+                        "-t",
+                        f"{card_dur:.3f}",
+                        "-i",
+                        conv_media,
+                    ]
+                graph += cardfx.card_chain(
+                    index,
+                    f"c{k}",
+                    asset,
+                    span,
+                    timing,
+                    tpl,
+                    fps,
+                    scale,
+                    prev,
+                    f"b{k + 1}",
+                    video_index=vid_idx,
+                )
+                prev, index = f"b{k + 1}", index + 2
             else:
-                inputs += [
-                    "-thread_queue_size",
-                    "8",
-                    "-threads",
-                    "1",
-                    "-stream_loop",
-                    "-1",
-                    "-t",
-                    f"{card_dur:.3f}",
-                    "-i",
-                    v_media,
-                ]
-            graph += cardfx.card_chain(
-                index,
-                f"c{k}",
-                asset,
-                span,
-                timing,
-                tpl,
-                fps,
-                scale,
-                prev,
-                f"b{k + 1}",
-                video_index=vid_idx,
-            )
-            prev, index = f"b{k + 1}", index + 2
-        else:
-            graph += cardfx.card_chain(
-                index, f"c{k}", asset, span, timing, tpl, fps, scale, prev, f"b{k + 1}"
-            )
-            prev, index = f"b{k + 1}", index + 1
+                graph += cardfx.card_chain(
+                    index, f"c{k}", asset, span, timing, tpl, fps, scale, prev, f"b{k + 1}"
+                )
+                prev, index = f"b{k + 1}", index + 1
 
-    # Chèn các meme (clip phông xanh hoặc ảnh tĩnh/GIF) chạy độc lập trong khoảng dừng TTS
-    for m_idx, m_item in enumerate(memes or []):
-        m_path, m_start, m_dur, m_pos = Path(m_item[0]), m_item[1], m_item[2], m_item[3]
-        ss_start = float(m_item[4]) if len(m_item) >= 5 else 0.0
-        loop_tail = ["-stream_loop", "-1"] if len(m_item) >= 6 and m_item[5] else []
-        ext = m_path.suffix.lower()
-        if ext in MEME_IMAGE_EXTS:
-            inputs += ["-loop", "1", "-t", f"{m_dur:.2f}", "-i", m_path]
-            chroma = ""
-        elif ext in MEME_ANIM_IMAGE_EXTS:
-            inputs += ["-ignore_loop", "0", "-t", f"{m_dur:.2f}", "-i", m_path]
-            chroma = ""
-        else:
-            if ss_start > 0:
-                inputs += [
-                    "-threads",
-                    "1",
-                    *loop_tail,
-                    "-ss",
-                    f"{ss_start:.2f}",
-                    "-t",
-                    f"{m_dur:.2f}",
-                    "-i",
-                    m_path,
-                ]
+        # Chèn các meme (clip phông xanh hoặc ảnh tĩnh/động) chạy độc lập trong khoảng dừng TTS
+        for m_idx, m_item in enumerate(memes or []):
+            m_path, m_start, m_dur, m_pos = Path(m_item[0]), m_item[1], m_item[2], m_item[3]
+            ss_start = float(m_item[4]) if len(m_item) >= 5 else 0.0
+            loop_tail = ["-stream_loop", "-1"] if len(m_item) >= 6 and m_item[5] else []
+            conv_path, meme_kind = _prepare_ffmpeg_image_or_anim_input(m_path, work_dir)
+            if meme_kind == "static_image":
+                inputs += ["-loop", "1", "-t", f"{m_dur:.2f}", "-i", conv_path]
+                chroma = ""
+            elif meme_kind == "animated_image":
+                inputs += ["-ignore_loop", "0", "-t", f"{m_dur:.2f}", "-i", conv_path]
+                chroma = ""
             else:
-                inputs += ["-threads", "1", *loop_tail, "-t", f"{m_dur:.2f}", "-i", m_path]
-            chroma = "colorkey=0x00FF00:0.35:0.15,"
-        if m_pos == "center":
-            m_w, m_h = round(720 * scale), round(900 * scale)
-            pos_expr = "x=(W-w)/2:y=(H-h)/2"
-        elif m_pos == "bottom_center":
-            m_w, m_h = round(420 * scale), round(520 * scale)
-            pos_expr = f"x=(W-w)/2:y=H-h-{round(220 * scale)}"
-        else:  # bottom_right
-            m_w, m_h = round(420 * scale), round(520 * scale)
-            pos_expr = f"x=W-w-{round(36 * scale)}:y=H-h-{round(220 * scale)}"
+                if ss_start > 0:
+                    inputs += [
+                        "-threads",
+                        "1",
+                        *loop_tail,
+                        "-ss",
+                        f"{ss_start:.2f}",
+                        "-t",
+                        f"{m_dur:.2f}",
+                        "-i",
+                        conv_path,
+                    ]
+                else:
+                    inputs += ["-threads", "1", *loop_tail, "-t", f"{m_dur:.2f}", "-i", conv_path]
+                chroma = "colorkey=0x00FF00:0.35:0.15,"
+            if m_pos == "center":
+                m_w, m_h = round(720 * scale), round(900 * scale)
+                pos_expr = "x=(W-w)/2:y=(H-h)/2"
+            elif m_pos == "bottom_center":
+                m_w, m_h = round(420 * scale), round(520 * scale)
+                pos_expr = f"x=(W-w)/2:y=H-h-{round(220 * scale)}"
+            else:  # bottom_right
+                m_w, m_h = round(420 * scale), round(520 * scale)
+                pos_expr = f"x=W-w-{round(36 * scale)}:y=H-h-{round(220 * scale)}"
 
-        # Scale xuống kích thước hiển thị trước khi chuyển RGBA/colorkey để tiết kiệm CPU/RAM
+            # Scale xuống kích thước hiển thị trước khi chuyển RGBA/colorkey để tiết kiệm CPU/RAM
+            graph.append(
+                f"[{index}:v]fps={fps},setsar=1,"
+                f"scale={m_w}:{m_h}:force_original_aspect_ratio=decrease:flags=bilinear,"
+                f"format=rgba,{chroma}setpts=PTS-STARTPTS+{m_start:.4f}/TB[m{m_idx}]"
+            )
+            graph.append(
+                f"[{prev}][m{m_idx}]overlay={pos_expr}:enable='between(t,{m_start:.4f},"
+                f"{m_start + m_dur:.4f})':eof_action=pass:repeatlast=0:format=auto[b_m{m_idx}]"
+            )
+            prev = f"b_m{m_idx}"
+            index += 1
+        cap = f"[1:v]fps={fps},format=rgba"
+        if scale != 1.0:
+            cap += f",scale=w='round(iw*{scale})':h='round(ih*{scale})':flags=lanczos"
+        graph.append(cap + "[cap]")
         graph.append(
-            f"[{index}:v]fps={fps},setsar=1,"
-            f"scale={m_w}:{m_h}:force_original_aspect_ratio=decrease:flags=bilinear,"
-            f"format=rgba,{chroma}setpts=PTS-STARTPTS+{m_start:.4f}/TB[m{m_idx}]"
+            f"[{prev}][cap]overlay=x=0:y={round(caption_y * scale)}:eof_action=pass:format=auto[ov]"
         )
+        ov_label = "ov"
+        if watermark_png is not None and watermark_png.is_file():
+            inputs += ["-loop", "1", "-t", f"{out_seconds:.2f}", "-i", watermark_png]
+            graph.append(f"[{index}:v]fps={fps},format=rgba[wm]")
+            graph.append("[ov][wm]overlay=0:0:eof_action=pass:format=auto[ov_wm]")
+            ov_label = "ov_wm"
+            index += 1
         graph.append(
-            f"[{prev}][m{m_idx}]overlay={pos_expr}:enable='between(t,{m_start:.4f},"
-            f"{m_start + m_dur:.4f})':eof_action=pass:repeatlast=0:format=auto[b_m{m_idx}]"
+            f"[{ov_label}]fps={fps},trim=end_frame={frames},setpts=PTS-STARTPTS,format=yuv420p[body]"
         )
-        prev = f"b_m{m_idx}"
-        index += 1
-    cap = f"[1:v]fps={fps},format=rgba"
-    if scale != 1.0:
-        cap += f",scale=w='round(iw*{scale})':h='round(ih*{scale})':flags=lanczos"
-    graph.append(cap + "[cap]")
-    graph.append(
-        f"[{prev}][cap]overlay=x=0:y={round(caption_y * scale)}:eof_action=pass:format=auto[ov]"
-    )
-    ov_label = "ov"
-    if watermark_png is not None and watermark_png.is_file():
-        inputs += ["-loop", "1", "-t", f"{out_seconds:.2f}", "-i", watermark_png]
-        graph.append(f"[{index}:v]fps={fps},format=rgba[wm]")
-        graph.append("[ov][wm]overlay=0:0:eof_action=pass:format=auto[ov_wm]")
-        ov_label = "ov_wm"
-        index += 1
-    graph.append(
-        f"[{ov_label}]fps={fps},trim=end_frame={frames},setpts=PTS-STARTPTS,format=yuv420p[body]"
-    )
-    if outro_clip is not None:
-        inputs += ["-threads", "1", "-i", outro_clip]
-        graph.append(
-            f"[{index}:v]fps={fps},scale={width}:{height}:flags=lanczos,setsar=1,"
-            "format=yuv420p,setpts=PTS-STARTPTS[o]"
+        if outro_clip is not None:
+            inputs += ["-threads", "1", "-i", outro_clip]
+            graph.append(
+                f"[{index}:v]fps={fps},scale={width}:{height}:flags=lanczos,setsar=1,"
+                "format=yuv420p,setpts=PTS-STARTPTS[o]"
+            )
+            offset = (frames - fps * CROSSFADE) / fps
+            graph.append(
+                f"[body][o]xfade=transition=fade:duration={CROSSFADE}:offset={offset:.4f},"
+                "format=yuv420p[v]"  # xfade có thể ra 4:4:4; profile high chỉ nhận 4:2:0
+            )
+            index += 1
+        else:
+            graph.append("[body]null[v]")
+        inputs += ["-i", audio_wav]
+        partial = out.with_name(out.stem + ".part.mp4")
+        cmd = [
+            ffmpeg_exe(), "-hide_banner", "-v", "error", "-y",
+            *FFMPEG_RESOURCE_CLAMP,
+            "-filter_complex_threads", "1",
+            *map(str, inputs),
+            "-filter_complex", ";".join(graph), "-map", "[v]", "-map", f"{index}:a", "-r", str(fps),
+            *_encode_clamp_args(preset, crf),
+            "-profile:v", "high", "-pix_fmt", "yuv420p", "-g", str(2 * fps),
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", audio_bitrate,
+            "-shortest", "-movflags", "+faststart", str(partial),
+        ]  # fmt: skip
+        out.with_name("compose.txt").write_text(  # để xem lại khi lỗi (không phải kết quả dựng)
+            "\n".join(str(a) for a in cmd), encoding="utf-8"
         )
-        offset = (frames - fps * CROSSFADE) / fps
-        graph.append(
-            f"[body][o]xfade=transition=fade:duration={CROSSFADE}:offset={offset:.4f},"
-            "format=yuv420p[v]"  # xfade có thể ra 4:4:4; profile high chỉ nhận 4:2:0
-        )
-        index += 1
-    else:
-        graph.append("[body]null[v]")
-    inputs += ["-i", audio_wav]
-    partial = out.with_name(out.stem + ".part.mp4")
-    cmd = [
-        ffmpeg_exe(), "-hide_banner", "-v", "error", "-y",
-        *FFMPEG_RESOURCE_CLAMP,
-        "-filter_complex_threads", "1",
-        *map(str, inputs),
-        "-filter_complex", ";".join(graph), "-map", "[v]", "-map", f"{index}:a", "-r", str(fps),
-        *_encode_clamp_args(preset, crf),
-        "-profile:v", "high", "-pix_fmt", "yuv420p", "-g", str(2 * fps),
-        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", audio_bitrate,
-        "-shortest", "-movflags", "+faststart", str(partial),
-    ]  # fmt: skip
-    out.with_name("compose.txt").write_text(  # để xem lại khi lỗi (không phải kết quả dựng)
-        "\n".join(str(a) for a in cmd), encoding="utf-8"
-    )
-    token = cancel.current()
-    if token is not None:
-        token.check()
-    _run_with_progress(cmd, out_seconds, on_frac, partial)
-    cache.publish_atomic(partial, out)
+        token = cancel.current()
+        if token is not None:
+            token.check()
+        _run_with_progress(cmd, out_seconds, on_frac, partial)
+        cache.publish_atomic(partial, out)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def render_postv(
