@@ -143,4 +143,37 @@ def test_publish_kit_offline_fallback_on_timeout_and_write_files(tmp_path: Path)
     reloaded = PublishKit.from_dict(json.loads(json_path.read_text(encoding="utf-8")))
     assert reloaded.titles == kit.titles
     assert reloaded.thumbnail_hook == kit.thumbnail_hook
-    assert format_publish_txt(reloaded, title="x", series="s")
+    core_txt = format_publish_txt(reloaded, title="x", series="s")
+    assert core_txt
+    assert "[Nguồn & Bản quyền]" not in core_txt
+
+
+def test_publish_kit_source_attribution_and_viralls_references(tmp_path: Path) -> None:
+    kit = build_publish_kit(
+        "Bí mật đằng sau cây gỗ lạ",
+        ["Họ nhai những que cây Miswak giúp làm sạch răng tự nhiên."],
+        topic="fun",
+        engine="viralls",
+        source_credit="Credit: @BảnTinMeoMeo",
+        source_url="https://www.youtube.com/watch?v=haMsryafUBQ",
+        source_title="Anh Chàng Này Đang Làm Gì Với Cái Cây",
+        source_platform="youtube",
+        references=["Tài liệu Miswak nha khoa"],
+        use_llm=False,
+    )
+    assert len(kit.titles) == 3
+    assert len({t.lower() for t in kit.titles}) == 3
+    assert kit.source_credit == "Credit: @BảnTinMeoMeo"
+    assert kit.source_url == "https://www.youtube.com/watch?v=haMsryafUBQ"
+    assert any("BảnTinMeoMeo" in r for r in kit.references)
+
+    txt_path, json_path = write_publish_kit(tmp_path / "v", kit, title="Bí mật cây gỗ")
+    txt = txt_path.read_text(encoding="utf-8")
+    assert "[Nguồn & Bản quyền]" in txt
+    assert "Credit: @BảnTinMeoMeo" in txt
+    assert "Credit: Credit:" not in txt
+    assert "https://www.youtube.com/watch?v=haMsryafUBQ" in txt
+    assert "References:" in txt
+    reloaded = PublishKit.from_dict(json.loads(json_path.read_text(encoding="utf-8")))
+    assert reloaded.source_url == kit.source_url
+    assert reloaded.references == kit.references

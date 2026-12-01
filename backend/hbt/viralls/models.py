@@ -1,0 +1,204 @@
+"""Mô hình dữ liệu Pydantic cho động cơ Viralls (`/viralls`)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+VIRALLS_AI_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_SOURCE_CACHE_MAX_BYTES = 2 * 1024**3  # 2 GB LRU source cache
+MAX_INTENSITY_FIVE_BEATS = 2
+MAX_FREEZE_CALLOUT_BEATS = 1
+STRONG_IMPACT_FX: frozenset[str] = frozenset({"punch_zoom_shake", "freeze_red_callout"})
+
+NarrativeTone = Literal["shock_twist", "myth_reveal", "dramatic_narration"]
+FrameLayout = Literal["smart_blur", "headline_frame"]
+BeatRole = Literal[
+    "hook",
+    "setup",
+    "build",
+    "tension",
+    "impact",
+    "twist",
+    "payoff",
+    "reaction",
+    "outro",
+]
+OrigAudioMode = Literal["mute", "low", "pause_listen"]
+ImpactFx = Literal[
+    "none",
+    "slow_push_in",
+    "punch_zoom_shake",
+    "freeze_red_callout",
+    "slow_mo_twist",
+]
+ThumbnailPreset = Literal["red_spotlight", "split_contrast", "editorial_hook"]
+
+
+def now_iso() -> str:
+    """Trả về dấu thời gian ISO-8601 UTC hiện tại."""
+    return datetime.now(UTC).isoformat()
+
+
+def _clamp_focus_xy(value: Any) -> tuple[float, float]:
+    """Chuẩn hóa tọa độ tâm `(x, y)` về `[0.0, 1.0]`."""
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        try:
+            x = max(0.0, min(1.0, float(value[0])))
+            y = max(0.0, min(1.0, float(value[1])))
+            return (round(x, 4), round(y, 4))
+        except (TypeError, ValueError):
+            pass
+    return (0.5, 0.5)
+
+
+class SourceMeta(BaseModel):
+    """Thông tin video nguồn gốc dùng cho Ingest, Credit và Auto-Cleanup."""
+
+    url: str = ""
+    platform: str = "youtube"
+    video_id: str = ""
+    channel_name: str = ""
+    channel_handle: str = ""
+    original_title: str = ""
+    duration_sec: float = Field(default=0.0, ge=0.0)
+    section_start: float | None = Field(default=None, ge=0.0)
+    section_end: float | None = Field(default=None, ge=0.0)
+    auto_cleanup_source: bool = True
+
+    def default_credit_label(self) -> str:
+        """Sinh nhãn nguồn chuẩn `Credit: @handle` (luôn khác rỗng)."""
+        handle = (self.channel_handle or "").strip()
+        if handle:
+            normalized = handle if handle.startswith("@") else f"@{handle}"
+            return f"Credit: {normalized}"
+        name = (self.channel_name or "").strip()
+        if name:
+            return f"Credit: {name}"
+        return "Credit: @source"
+
+
+class VirallsStyle(BaseModel):
+    """Phong cách kể chuyện, khung hình và tín hiệu thương hiệu của dự án Viralls."""
+
+    narrative_tone: NarrativeTone = "shock_twist"
+    frame_layout: FrameLayout = "smart_blur"
+    headline_text: str = ""
+    credit_label: str = "Credit: @source"
+    voice_id: str = "adam_bua"
+    voice_speed: float = Field(default=1.08, ge=0.7, le=1.5)
+    music_mood: str = "kich_tinh"
+    include_outro: bool = True
+
+    @field_validator("credit_label")
+    @classmethod
+    def _validate_credit_label(cls, value: str) -> str:
+        clean = (value or "").strip()
+        if not clean:
+            raise ValueError("credit_label bắt buộc khác rỗng để ghi nhận nguồn gốc")
+        return clean
+
+
+class VirallsBeat(BaseModel):
+    """Một phân đoạn cắt dựng (beat) trên video nguồn kèm lời thuyết minh và hiệu ứng."""
+
+    id: str
+    beat_role: BeatRole = "build"
+    intensity: int = Field(default=2, ge=1, le=5)
+    src_start: float = Field(ge=0.0)
+    src_end: float = Field(ge=0.0)
+    voice: str = ""
+    orig_audio_mode: OrigAudioMode = "mute"
+    impact_fx: ImpactFx = "none"
+    impact_offset_ratio: float = Field(default=0.65, ge=0.0, le=1.0)
+    focus_xy: tuple[float, float] = (0.5, 0.5)
+    callout_text: str | None = None
+    sfx_query: str | None = None
+
+    @field_validator("focus_xy", mode="before")
+    @classmethod
+    def _normalize_focus_xy(cls, value: Any) -> tuple[float, float]:
+        return _clamp_focus_xy(value)
+
+
+class ThumbnailConfig(BaseModel):
+    """Cấu hình ảnh bìa Clickbait Thumbnail Pro cho dự án Viralls."""
+
+    preset: ThumbnailPreset = "red_spotlight"
+    hook_text: str = ""
+    hero_beat_id: str = ""
+    focus_xy: tuple[float, float] = (0.5, 0.5)
+
+    @field_validator("focus_xy", mode="before")
+    @classmethod
+    def _normalize_focus_xy(cls, value: Any) -> tuple[float, float]:
+        return _clamp_focus_xy(value)
+
+
+class VirallsProject(BaseModel):
+    """Schema tổng của dự án Viralls lưu tại `workspace/viralls/<slug>/project.json`."""
+
+    slug: str
+    source: SourceMeta = Field(default_factory=SourceMeta)
+    style: VirallsStyle = Field(default_factory=VirallsStyle)
+    beats: list[VirallsBeat] = Field(default_factory=list)
+    thumbnail: ThumbnailConfig = Field(default_factory=ThumbnailConfig)
+    publish_draft: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+class ViralCandidate(BaseModel):
+    """Ứng viên clip từ Channel Radar hoặc tìm kiếm từ khóa (0 MB tải video)."""
+
+    video_id: str
+    url: str
+    title: str
+    channel: str = ""
+    duration_sec: float = 0.0
+    view_count: int = 0
+    thumbnail: str = ""
+    viral_score: int = Field(default=50, ge=1, le=100)
+    curiosity_hook: str = ""
+    reason: str = ""
+
+
+class IngestResult(BaseModel):
+    """Kết quả bước tải & chuẩn hóa nguồn của `ingest_source`."""
+
+    source_path: Path
+    source_meta: SourceMeta
+    transcript: str = ""
+    chapters: list[dict[str, Any]] = Field(default_factory=list)
+    heatmap: list[dict[str, Any]] = Field(default_factory=list)
+    downloaded_section: tuple[float, float] | None = None
+    evicted_cache_files: list[str] = Field(default_factory=list)
+
+
+class ContactSheetMeta(BaseModel):
+    """Thông số lưới khung hình có nhãn timestamp dùng gửi cho Vision Director."""
+
+    image_path: Path
+    width: int
+    height: int
+    cols: int
+    rows: int
+    frame_count: int
+    duration_sec: float
+    timestamps_sec: list[float] = Field(default_factory=list)
+
+
+class VirallsScriptResult(BaseModel):
+    """Kết quả sinh kịch bản & hậu kiểm PacingGovernor từ AI Vision Director."""
+
+    headline_text: str
+    thumbnail_hook: str
+    hero_beat_id: str
+    beats: list[VirallsBeat]
+    thumbnail: ThumbnailConfig
+    contact_sheet: ContactSheetMeta
+    model: str = VIRALLS_AI_MODEL
+    used_fallback: bool = False

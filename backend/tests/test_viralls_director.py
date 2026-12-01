@@ -1,0 +1,263 @@
+"""Unit test cho AI Vision Director, Contact Sheet, PacingGovernor & chuẩn hóa tiếng Việt."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+from PIL import Image
+
+from hbt.shared.asset_director.models import PacingPolicy
+from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
+from hbt.viralls.models import SourceMeta
+from hbt.viralls.vision_director import (
+    extract_timestamped_contact_sheet,
+    generate_viralls_script,
+    sanitize_viralls_beats,
+)
+
+
+def _make_synthetic_clip(out_path: Path, duration_s: float = 5.0) -> None:
+    """Tạo clip MP4 giả lập 360x640 (5 giây) bằng FFmpeg với resource clamp."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size=360x640:rate=15:duration={duration_s:.1f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(out_path),
+        ],
+        timeout=30.0,
+    )
+
+
+def test_extract_timestamped_contact_sheet(tmp_path: Path) -> None:
+    clip = tmp_path / "build" / "source.mp4"
+    _make_synthetic_clip(clip, duration_s=5.0)
+
+    cs_path = tmp_path / "contact_sheet.jpg"
+    meta = extract_timestamped_contact_sheet(clip, cs_path, max_frames=20)
+
+    assert cs_path.is_file()
+    assert meta.width <= 1600
+    assert 16 <= meta.frame_count <= 20
+    assert meta.timestamps_sec[0] == 0.0
+    assert meta.timestamps_sec[-1] >= 4.5
+
+    with Image.open(cs_path) as img:
+        assert img.size == (meta.width, meta.height)
+        # Ô đầu tiên góc trên-trái phải có huy hiệu nền tối + chữ vàng [00:00.0]
+        badge_crop = img.crop((6, 6, 80, 28))
+        extrema = badge_crop.getextrema()
+        assert any(hi > 180 for _, hi in extrema)
+
+
+def test_sanitize_viralls_beats_clamps_normalizes_and_enforces_pacing() -> None:
+    raw_beats = [
+        {
+            "id": "b01",
+            "beat_role": "hook",
+            "intensity": 5,
+            "src_start": -3.0,
+            "src_end": 1.2,
+            "voice": "mng xem t làm cái này k thể tin nổi 50k luôn",
+            "impact_fx": "punch_zoom_shake",
+            "focus_xy": (1.5, -0.2),
+        },
+        {
+            "id": "b02",
+            "beat_role": "setup",
+            "intensity": 5,
+            "src_start": 2.0,
+            "src_end": 2.2,  # quá ngắn < 0.8s
+            "voice": "m nhìn thử dc k nè, T.P và 10k giữ nguyên",
+            "impact_fx": "punch_zoom_shake",  # dính liền b01 -> phải hạ xuống slow_push_in
+        },
+        {
+            "id": "b03",
+            "beat_role": "impact",
+            "intensity": 5,
+            "src_start": 4.0,
+            "src_end": 7.0,
+            "voice": "đoạn này sốc thật sự mng ơi",
+            "impact_fx": "freeze_red_callout",
+            "callout_text": "CHÚ Ý!",
+        },
+        {
+            "id": "b04",
+            "beat_role": "twist",
+            "intensity": 5,
+            "src_start": 12.0,
+            "src_end": 9.0,  # đảo ngược & vượt duration 10.0s
+            "voice": "ko ngờ luôn đó",
+            "impact_fx": "freeze_red_callout",  # thừa freeze_red_callout thứ 2 -> phải hạ
+            "callout_text": "THỪA",
+        },
+        {
+            "id": "b05",
+            "beat_role": "reaction",
+            "intensity": 3,
+            "src_start": 8.0,
+            "src_end": 9.8,
+            "voice": "nên bị bỏ vì pause_listen",
+            "orig_audio_mode": "pause_listen",
+            "impact_fx": "none",
+        },
+    ]
+
+    sanitized, hero_id = sanitize_viralls_beats(
+        raw_beats, duration_sec=10.0, hero_beat_id="missing"
+    )
+
+    # Kẹp biên thời gian trong [0.0, 10.0] & >= 0.8s
+    for b in sanitized:
+        assert 0.0 <= b.src_start < b.src_end <= 10.0
+        assert round(b.src_end - b.src_start, 2) >= 0.8
+        assert 0.0 <= b.focus_xy[0] <= 1.0
+        assert 0.0 <= b.focus_xy[1] <= 1.0
+
+    # Chuẩn hóa tiếng Việt viết tắt và giữ nguyên đại lượng bảo vệ
+    assert "Mọi người" in sanitized[0].voice or "mọi người" in sanitized[0].voice.lower()
+    assert "tao" in sanitized[0].voice
+    assert "không" in sanitized[0].voice
+    assert "50k" in sanitized[0].voice
+    assert "mày" in sanitized[1].voice
+    assert "được" in sanitized[1].voice
+    assert "T.P" in sanitized[1].voice
+    assert "10k" in sanitized[1].voice
+    assert sanitized[4].voice == ""  # pause_listen tắt TTS
+
+    # PacingGovernor: <= 2 intensity == 5, <= 1 freeze_red_callout, 0 dính liền mạnh
+    assert sum(1 for b in sanitized if b.intensity == 5) <= 2
+    assert sum(1 for b in sanitized if b.impact_fx == "freeze_red_callout") <= 1
+    strong = {"punch_zoom_shake", "freeze_red_callout"}
+    for i in range(1, len(sanitized)):
+        assert not (sanitized[i - 1].impact_fx in strong and sanitized[i].impact_fx in strong)
+
+    assert hero_id in {b.id for b in sanitized}
+
+
+def test_generate_viralls_script_calls_gemini_3_1_flash_lite_vision(tmp_path: Path) -> None:
+    clip = tmp_path / "build" / "source.mp4"
+    _make_synthetic_clip(clip, duration_s=5.0)
+    source_meta = SourceMeta(
+        url="https://youtube.com/shorts/demo",
+        video_id="demo",
+        channel_name="Demo Channel",
+        channel_handle="@DemoChannel",
+        original_title="Chiếc đồng hồ bí ẩn",
+        duration_sec=5.0,
+    )
+
+    captured_requests: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append((str(request.url), body))
+        vision_json = {
+            "headline_text": "BÍ MẬT ĐỒNG HỒ CỔ",
+            "thumbnail_hook": "BÍ MẬT ĐỒNG HỒ",
+            "hero_beat_id": "b03",
+            "beats": [
+                {
+                    "id": "b01",
+                    "beat_role": "hook",
+                    "intensity": 5,
+                    "src_start": 3.5,
+                    "src_end": 5.0,
+                    "voice": "mng nhìn kỹ kim đồng hồ này đi",
+                    "orig_audio_mode": "mute",
+                    "impact_fx": "punch_zoom_shake",
+                    "focus_xy": [0.55, 0.42],
+                    "sfx_query": "vine boom",
+                },
+                {
+                    "id": "b02",
+                    "beat_role": "setup",
+                    "intensity": 2,
+                    "src_start": 0.0,
+                    "src_end": 1.2,
+                    "voice": "Thoạt nhìn nó k khác gì đồ bình thường.",
+                    "orig_audio_mode": "low",
+                    "impact_fx": "none",
+                },
+                {
+                    "id": "b03",
+                    "beat_role": "impact",
+                    "intensity": 5,
+                    "src_start": 1.2,
+                    "src_end": 2.6,
+                    "voice": "Nhưng cơ chế bên trong mới gây sốc.",
+                    "orig_audio_mode": "mute",
+                    "impact_fx": "freeze_red_callout",
+                    "focus_xy": [0.60, 0.40],
+                    "callout_text": "LÕI VÀNG",
+                },
+                {
+                    "id": "b04",
+                    "beat_role": "build",
+                    "intensity": 3,
+                    "src_start": 2.6,
+                    "src_end": 3.6,
+                    "voice": "Và cái kết khiến ai cũng bất ngờ.",
+                    "orig_audio_mode": "low",
+                    "impact_fx": "slow_push_in",
+                },
+                {
+                    "id": "b05",
+                    "beat_role": "payoff",
+                    "intensity": 3,
+                    "src_start": 3.6,
+                    "src_end": 5.0,
+                    "voice": "Bạn đánh giá sao về thiết kế này?",
+                    "orig_audio_mode": "low",
+                    "impact_fx": "none",
+                },
+            ],
+        }
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(vision_json)}]}}]},
+        )
+
+    res = generate_viralls_script(
+        clip,
+        source_meta,
+        tone="shock_twist",
+        api_key="AIzaSyTestKey123456789012345678901234",
+        transport=httpx.MockTransport(handler),
+        allow_offline_fallback=False,
+    )
+
+    assert len(captured_requests) == 1
+    req_url, req_body = captured_requests[0]
+    assert "gemini-3.1-flash-lite:generateContent" in req_url
+    parts = req_body["contents"][0]["parts"]
+    assert any("inlineData" in p and p["inlineData"]["mimeType"] == "image/jpeg" for p in parts)
+
+    assert res.used_fallback is False
+    assert 5 <= len(res.beats) <= 10
+    assert res.hero_beat_id == "b03"
+    assert res.thumbnail.focus_xy == (0.6, 0.4)
+    assert "mọi người" in res.beats[0].voice.lower()
+    assert "không" in res.beats[1].voice.lower()
+
+
+def test_pacing_policy_for_viralls_leaves_other_engines_intact() -> None:
+    viralls_pol = PacingPolicy.for_engine("viralls")
+    assert viralls_pol.max_visual_memes == 2
+    assert viralls_pol.forbid_consecutive is True
+
+    # Đảm bảo không làm đổi hành vi chatting / postv / stickv
+    assert PacingPolicy.for_engine("chatting").max_visual_memes == 4
+    assert PacingPolicy.for_engine("postv").max_visual_memes == 4
+    assert PacingPolicy.for_engine("stickv").max_visual_memes == 3

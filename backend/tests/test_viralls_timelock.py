@@ -1,0 +1,198 @@
+"""Unit test cho Audio-Video Time Lock (`viralls/timelock.py`)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from hbt.postv.voice import SynthItem, VoiceInfo, VoiceStatus
+from hbt.shared.audio_utils import write_fallback_speech_wav_atomic
+from hbt.viralls.models import VirallsBeat
+from hbt.viralls.timelock import (
+    EXTENDED_SPEED_FLOOR,
+    FREEZE_CALLOUT_DURATION_S,
+    SLOW_MO_MAX_SPEED,
+    SLOW_MO_TARGET_SPEED,
+    build_timelock_plan,
+    synthesize_viralls_beats,
+)
+
+
+class _FakeVoiceProvider:
+    def __init__(self) -> None:
+        self.calls: list[list[SynthItem]] = []
+
+    def status(self) -> VoiceStatus:
+        return VoiceStatus(True, True)
+
+    def list_voices(self) -> list[VoiceInfo]:
+        return [VoiceInfo(id="Adam bựa", label="⭐ Adam bựa — Nam · Bắc · Tự nhiên")]
+
+    def synthesize(self, text: str, voice_id: str) -> bytes:
+        _ = text, voice_id
+        return b""
+
+    def synthesize_many(self, items: Sequence[SynthItem], on_item=None) -> None:
+        _ = on_item
+        self.calls.append(list(items))
+        for item in items:
+            write_fallback_speech_wav_atomic(item.out, item.text, sample_rate=24000, audible=True)
+
+
+def test_build_timelock_plan_all_five_branches() -> None:
+    beats = [
+        # 1. Thiếu hình + freeze_red_callout (src=2.5s nhưng voice=4.2s) -> phải nới biên
+        VirallsBeat(
+            id="b01",
+            beat_role="hook",
+            intensity=5,
+            src_start=2.0,
+            src_end=4.5,
+            voice="Câu hook dài cần nhiều thời gian đọc.",
+            impact_fx="freeze_red_callout",
+            impact_offset_ratio=0.5,
+            callout_text="SAI RỒI",
+        ),
+        # 2. Trong ngưỡng 0.85..1.25x -> giữ nguyên biên
+        VirallsBeat(
+            id="b02",
+            beat_role="setup",
+            intensity=2,
+            src_start=5.0,
+            src_end=7.0,
+            voice="Đoạn mở đầu vừa khít.",
+            impact_fx="none",
+        ),
+        # 3. Thừa hình (src=5.0s, voice=1.8s) -> cắt gọn đuôi để speed <= 1.25x
+        VirallsBeat(
+            id="b03",
+            beat_role="build",
+            intensity=3,
+            src_start=8.0,
+            src_end=13.0,
+            voice="Ngắn gọn.",
+            impact_fx="slow_push_in",
+        ),
+        # 4. slow_mo_twist -> speed trong [0.45, 0.65]
+        VirallsBeat(
+            id="b04",
+            beat_role="twist",
+            intensity=5,
+            src_start=14.0,
+            src_end=15.0,
+            voice="Cú lật chậm cực căng.",
+            impact_fx="slow_mo_twist",
+        ),
+        # 5. pause_listen -> tắt TTS, speed = 1.0, giữ nguyên đoạn gốc
+        VirallsBeat(
+            id="b05",
+            beat_role="reaction",
+            intensity=3,
+            src_start=16.0,
+            src_end=18.2,
+            voice="Bị tắt khi pause_listen",
+            orig_audio_mode="pause_listen",
+        ),
+        # 6. Thiếu hình chạm kịch biên nguồn (source_duration=20.0s, src=19.2..20.0, voice=3.0s)
+        VirallsBeat(
+            id="b06",
+            beat_role="payoff",
+            intensity=3,
+            src_start=19.2,
+            src_end=20.0,
+            voice="Kết thúc chạm biên nguồn.",
+            impact_fx="none",
+        ),
+    ]
+
+    voice_durs = {
+        "b01": 4.2,  # +0.14 = 4.34s; motion = 3.64s; 2.5/3.64 = 0.687 < 0.85 -> phải nới biên
+        "b02": 1.86,  # +0.14 = 2.0s => ratio = 1.0
+        "b03": 1.86,  # +0.14 = 2.0s => max src = 2.5s
+        "b04": 2.06,  # +0.14 = 2.2s => slow_mo ~0.45x
+        "b06": 3.0,
+    }
+
+    plan = build_timelock_plan(beats, source_duration_sec=20.0, voice_durations=voice_durs)
+    assert len(plan.beats) == 6
+
+    # Kiểm tra liên tiếp 0 hở khung
+    assert plan.beats[0].timeline_start == 0.0
+    for i in range(1, len(plan.beats)):
+        assert abs(plan.beats[i].timeline_start - plan.beats[i - 1].timeline_end) < 1e-6
+
+    # b01: có freeze 0.70s và đã nới biên quá 2.5s
+    b1 = plan.beats[0]
+    assert b1.freeze_dur_s == FREEZE_CALLOUT_DURATION_S
+    assert b1.freeze_at_local_s is not None
+    assert (b1.eff_src_end - b1.eff_src_start) > 2.5
+    assert EXTENDED_SPEED_FLOOR <= b1.speed_factor <= 1.25
+
+    # b02: giữ nguyên [5.0, 7.0]
+    b2 = plan.beats[1]
+    assert (b2.eff_src_start, b2.eff_src_end) == (5.0, 7.0)
+    assert abs(b2.speed_factor - 1.0) <= 0.05
+
+    # b03: cắt gọn đuôi để speed <= 1.25x
+    b3 = plan.beats[2]
+    assert b3.eff_src_end < 13.0
+    assert b3.speed_factor <= 1.25
+
+    # b04: slow_mo_twist trong [0.45, 0.65]
+    b4 = plan.beats[3]
+    assert SLOW_MO_TARGET_SPEED <= b4.speed_factor <= SLOW_MO_MAX_SPEED
+
+    # b05: pause_listen
+    b5 = plan.beats[4]
+    assert b5.orig_audio_mode == "pause_listen"
+    assert b5.speed_factor == 1.0
+    assert b5.voice_wav_path is None
+    assert abs(b5.duration_sec - 2.2) < 1e-6
+
+    # b06: nới lùi về trái khi chạm cuối clip 20.0s
+    b6 = plan.beats[5]
+    assert b6.eff_src_end <= 20.0
+    assert b6.eff_src_start < 19.2
+    assert b6.speed_factor >= EXTENDED_SPEED_FLOOR
+
+
+def test_synthesize_viralls_beats_uses_cache_and_resolves_voice(tmp_path: Path) -> None:
+    provider = _FakeVoiceProvider()
+    beats = [
+        VirallsBeat(
+            id="b01",
+            beat_role="hook",
+            intensity=5,
+            src_start=0.0,
+            src_end=2.0,
+            voice="mng xem sự thật bất ngờ này đi",
+        ),
+        VirallsBeat(
+            id="b02",
+            beat_role="reaction",
+            intensity=3,
+            src_start=2.0,
+            src_end=4.0,
+            voice="bỏ qua vì pause_listen",
+            orig_audio_mode="pause_listen",
+        ),
+    ]
+
+    res1, fb1 = synthesize_viralls_beats(
+        beats, tmp_path / "tts", voice_id="adam_bua", voice_speed=1.08, voice_provider=provider
+    )
+    assert fb1 is False
+    assert "b01" in res1 and "b02" not in res1
+    assert res1["b01"][0].is_file()
+    assert res1["b01"][1] > 0.3
+    assert len(provider.calls) == 1
+    assert provider.calls[0][0].voice_id == "Adam bựa"
+    assert "mọi người" in provider.calls[0][0].text.lower()
+
+    # Gọi lần 2 phải hit cache, không gọi lại synthesize_many
+    res2, fb2 = synthesize_viralls_beats(
+        beats, tmp_path / "tts", voice_id="adam_bua", voice_speed=1.08, voice_provider=provider
+    )
+    assert fb2 is False
+    assert len(provider.calls) == 1
+    assert res2["b01"][0] == res1["b01"][0]

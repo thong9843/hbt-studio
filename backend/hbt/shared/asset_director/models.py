@@ -67,6 +67,19 @@ class PacingPolicy(BaseModel):
                 max_punch_sfx=4,
                 min_sfx_gap_seconds=6.0,
             )
+        if key == "viralls":
+            return cls(
+                max_visual_memes=2,
+                visual_ratio_cap=0.25,
+                target_seconds_per_meme=15.0,
+                min_gap_beats=1,
+                min_gap_seconds=4.0,
+                forbid_consecutive=True,
+                skip_opening_setup=False,
+                opening_skip_beats=0,
+                max_punch_sfx=4,
+                min_sfx_gap_seconds=4.0,
+            )
         return cls()
 
 
