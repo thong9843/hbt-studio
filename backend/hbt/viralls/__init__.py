@@ -17,6 +17,12 @@ from hbt.viralls.models import (
     VirallsScriptResult,
     VirallsStyle,
 )
+from hbt.viralls.packaging import (
+    compute_laplacian_sharpness,
+    extract_sharpest_hero_frame,
+    generate_viralls_publish_kit,
+    generate_viralls_thumbnails,
+)
 from hbt.viralls.preflight import PreflightIssue, PreflightReport, run_viralls_preflight
 from hbt.viralls.render import VirallsRenderResult, render_viralls
 from hbt.viralls.storage import (
@@ -64,10 +70,14 @@ __all__ = [
     "VirallsStyle",
     "build_timelock_plan",
     "cleanup_source_cache",
+    "compute_laplacian_sharpness",
     "create_viralls_project",
     "delete_viralls_project",
+    "extract_sharpest_hero_frame",
     "extract_timestamped_contact_sheet",
+    "generate_viralls_publish_kit",
     "generate_viralls_script",
+    "generate_viralls_thumbnails",
     "ingest_source",
     "list_viralls_projects",
     "load_viralls_project",

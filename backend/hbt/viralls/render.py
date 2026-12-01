@@ -46,6 +46,7 @@ from hbt.viralls.effects import (
     render_viralls_video_stream,
 )
 from hbt.viralls.models import STRONG_IMPACT_FX, VirallsProject
+from hbt.viralls.packaging import generate_viralls_publish_kit, generate_viralls_thumbnails
 from hbt.viralls.preflight import PreflightReport, run_viralls_preflight
 from hbt.viralls.storage import save_viralls_project
 from hbt.viralls.timelock import (
@@ -89,6 +90,10 @@ class VirallsRenderResult(BaseModel):
     source_cleaned: bool = False
     used_fallback_tts: bool = False
     preflight: PreflightReport | None = None
+    cover_9x16_path: Path | None = None
+    youtube_3x2_path: Path | None = None
+    publish_txt_path: Path | None = None
+    publish_kit_path: Path | None = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -689,6 +694,7 @@ def render_viralls(
     keep_source: bool = False,
     allow_online_assets: bool = False,
     source_path_override: Path | None = None,
+    generate_packaging: bool = True,
 ) -> VirallsRenderResult:
     """Pipeline hoàn chỉnh Viralls: TTS TimeLock -> Preflight -> Audio -> 60fps/30fps Render."""
     pdir = Path(project_dir)
@@ -853,7 +859,38 @@ def render_viralls(
         round(float(out_lufs_stats["input_i"]), 2) if out_lufs_stats is not None else lufs_val
     )
 
-    # 6. Auto-cleanup source.mp4 khi xuất bản đẹp thành công
+    extra_warnings = [i.message for i in preflight.issues if i.level == "warn"]
+    cover_9x16_path: Path | None = None
+    youtube_3x2_path: Path | None = None
+    publish_txt_path: Path | None = None
+    publish_kit_path: Path | None = None
+
+    # 6. Xuất Thumbnail Pro (9:16 + 3:2) & Publish Kit (trước khi auto_cleanup xóa source.mp4)
+    if not is_preview and generate_packaging:
+        try:
+            thumb_out = generate_viralls_thumbnails(
+                project,
+                src_path,
+                renders_dir,
+                plan=plan,
+                build_dir=build_dir,
+                brand_dir=bdir,
+            )
+            cover_9x16_path = thumb_out.get("cover_9x16")
+            youtube_3x2_path = thumb_out.get("youtube_3x2")
+        except Exception as exc:
+            logger.warning("Sinh Thumbnail Pro Viralls lỗi (bỏ qua không chặn xuất): %s", exc)
+            extra_warnings.append(f"Không sinh được ảnh bìa tự động: {exc}")
+
+        try:
+            kit_out = generate_viralls_publish_kit(project, renders_dir, use_llm=True)
+            publish_txt_path = kit_out.get("publish_txt")
+            publish_kit_path = kit_out.get("publish_kit_json")
+        except Exception as exc:
+            logger.warning("Sinh Publish Kit Viralls lỗi (bỏ qua không chặn xuất): %s", exc)
+            extra_warnings.append(f"Không sinh được Publish Kit tự động: {exc}")
+
+    # 7. Auto-cleanup source.mp4 khi xuất bản đẹp thành công
     source_cleaned = False
     if (
         not is_preview
@@ -885,5 +922,9 @@ def render_viralls(
         source_cleaned=source_cleaned,
         used_fallback_tts=used_fallback_tts,
         preflight=preflight,
-        warnings=[i.message for i in preflight.issues if i.level == "warn"],
+        cover_9x16_path=cover_9x16_path,
+        youtube_3x2_path=youtube_3x2_path,
+        publish_txt_path=publish_txt_path,
+        publish_kit_path=publish_kit_path,
+        warnings=extra_warnings,
     )

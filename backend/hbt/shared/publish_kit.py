@@ -146,6 +146,11 @@ class PublishKit:
     thumbnail_hook: str = ""
     source: str = "offline_fallback"
     model: str | None = None
+    source_credit: str = ""
+    source_url: str = ""
+    source_title: str = ""
+    source_platform: str = ""
+    references: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -160,6 +165,11 @@ class PublishKit:
             thumbnail_hook=str(data.get("thumbnail_hook") or "").strip(),
             source=str(data.get("source") or "offline_fallback").strip() or "offline_fallback",
             model=(str(data["model"]).strip() if data.get("model") else None),
+            source_credit=str(data.get("source_credit") or "").strip(),
+            source_url=str(data.get("source_url") or "").strip(),
+            source_title=str(data.get("source_title") or "").strip(),
+            source_platform=str(data.get("source_platform") or "").strip(),
+            references=[str(r).strip() for r in (data.get("references") or []) if str(r).strip()],
         )
 
 
@@ -267,32 +277,86 @@ def _build_thumbnail_hook(title: str, segments_text: Sequence[str], topic: str) 
     return fallback_by_topic.get((topic or "science").lower(), "Sự thật ít người biết")
 
 
+def _build_source_references(
+    *,
+    source_credit: str = "",
+    source_url: str = "",
+    source_title: str = "",
+    source_platform: str = "",
+    references: Sequence[str] | None = None,
+) -> tuple[str, str, str, str, list[str]]:
+    """Chuẩn hóa thông tin nguồn & danh sách tham chiếu không trùng lặp."""
+    credit = (source_credit or "").strip()
+    url = (source_url or "").strip()
+    s_title = (source_title or "").strip()
+    platform = (source_platform or "").strip()
+    if (url or s_title or references) and not credit:
+        credit = "Credit: @source"
+
+    merged_refs: list[str] = []
+    seen: set[str] = set()
+
+    def _add(item: str) -> None:
+        clean = " ".join((item or "").split()).strip()
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            merged_refs.append(clean)
+
+    if credit:
+        _add(f"Kênh gốc: {credit.removeprefix('Credit:').strip()}")
+    if s_title:
+        _add(f"Clip gốc: {s_title}")
+    if platform:
+        _add(f"Nền tảng: {platform}")
+    if url:
+        _add(f"URL: {url}")
+    for extra in references or ():
+        _add(str(extra))
+    return credit, url, s_title, platform, merged_refs
+
+
 def _build_offline_publish_kit(
     title: str,
     segments_text: Sequence[str],
     *,
     topic: str = "science",
     series: str = "",
+    engine: str = "core",
+    source_credit: str = "",
+    source_url: str = "",
+    source_title: str = "",
+    source_platform: str = "",
+    references: Sequence[str] | None = None,
 ) -> PublishKit:
     clean_title = _clean_no_clickbait(title) or "Kiến thức thú vị mỗi ngày"
     clean_segs = [_clean_no_clickbait(s) for s in segments_text if _clean_no_clickbait(s)]
     topic_key = (topic or "science").strip().lower()
-    series_name = series.strip() or _TOPIC_SERIES_DEFAULT.get(topic_key, "Hay Biết Tuốt")
+    is_viralls = (engine or "core").strip().lower() == "viralls"
+    series_name = series.strip() or (
+        "Hay Biết Tuốt Viralls"
+        if is_viralls
+        else _TOPIC_SERIES_DEFAULT.get(topic_key, "Hay Biết Tuốt")
+    )
 
-    # 3 phương án tiêu đề A/B/C <= 65 ký tự, 0 văn mẫu clickbait
+    # 3 phương án tiêu đề A/B/C <= 65 ký tự
     core_subject = re.sub(r"(?i)^(?:vì sao|tại sao|bí ẩn|sự thật)\s+", "", clean_title).strip(
         " ?!."
     )
     if not core_subject:
         core_subject = clean_title
 
-    cand_a = _trim_chars_on_word(clean_title)
-    cand_b = _trim_chars_on_word(f"Giải mã: {core_subject}")
-    if cand_b.lower() == cand_a.lower():
-        cand_b = _trim_chars_on_word(f"Sự thật đằng sau {core_subject}")
-    cand_c = _trim_chars_on_word(f"{core_subject} hoạt động ra sao?")
-    if topic_key in ("history", "mystery"):
-        cand_c = _trim_chars_on_word(f"Điều ít ai biết về {core_subject}")
+    if is_viralls:
+        cand_a = _trim_chars_on_word(f"Sự thật đằng sau {core_subject} khiến ai cũng bất ngờ")
+        cand_b = _trim_chars_on_word(f"Bạn có nhận ra điều lạ trong {core_subject}?")
+        cand_c = _trim_chars_on_word(f"Giải mã chi tiết ẩn giấu của {core_subject}")
+    else:
+        cand_a = _trim_chars_on_word(clean_title)
+        cand_b = _trim_chars_on_word(f"Giải mã: {core_subject}")
+        if cand_b.lower() == cand_a.lower():
+            cand_b = _trim_chars_on_word(f"Sự thật đằng sau {core_subject}")
+        cand_c = _trim_chars_on_word(f"{core_subject} hoạt động ra sao?")
+        if topic_key in ("history", "mystery"):
+            cand_c = _trim_chars_on_word(f"Điều ít ai biết về {core_subject}")
 
     titles: list[str] = []
     for cand in (cand_a, cand_b, cand_c, f"Góc nhìn nhanh: {core_subject}"):
@@ -317,7 +381,9 @@ def _build_offline_publish_kit(
             summary_bits.append(second_sent + ".")
     if not summary_bits:
         summary_bits.append(f"Cùng {series_name} tìm hiểu nhanh câu chuyện về {core_subject}.")
-    cta = f"Theo dõi kênh {series_name} để không bỏ lỡ các video kiến thức ngắn tiếp theo!"
+    cta = f"Theo dõi kênh {series_name} để không bỏ lỡ các video ngắn tiếp theo!"
+    if not is_viralls:
+        cta = f"Theo dõi kênh {series_name} để không bỏ lỡ các video kiến thức ngắn tiếp theo!"
     description = " ".join([*summary_bits[:2], cta]).strip()
 
     hashtags = _extract_topic_hashtags(clean_title, clean_segs, topic_key, series_name)
@@ -341,6 +407,13 @@ def _build_offline_publish_kit(
         f"Bạn thấy điểm nào về {core_subject} thú vị nhất? Bình luận cùng mọi người nhé!",
     )
     thumbnail_hook = _build_thumbnail_hook(clean_title, clean_segs, topic_key)
+    credit, url, s_title, platform, refs = _build_source_references(
+        source_credit=source_credit,
+        source_url=source_url,
+        source_title=source_title,
+        source_platform=source_platform,
+        references=references,
+    )
 
     return PublishKit(
         titles=titles,
@@ -350,6 +423,11 @@ def _build_offline_publish_kit(
         thumbnail_hook=thumbnail_hook,
         source="offline_fallback",
         model=None,
+        source_credit=credit,
+        source_url=url,
+        source_title=s_title,
+        source_platform=platform,
+        references=refs,
     )
 
 
@@ -392,14 +470,14 @@ _DANGLING_TAIL_WORDS = {
 }
 
 
-def _normalize_hook(raw_hook: str, fallback_hook: str) -> str:
+def _normalize_hook(raw_hook: str, fallback_hook: str, *, min_words: int = HOOK_MIN_WORDS) -> str:
     clean = _clean_no_clickbait(raw_hook).strip(" ?!.")
     words = [w for w in clean.split() if w]
-    if HOOK_MIN_WORDS <= len(words) <= HOOK_MAX_WORDS:
+    if min_words <= len(words) <= HOOK_MAX_WORDS:
         return " ".join(words)
     if len(words) > HOOK_MAX_WORDS:
         trimmed = words[:HOOK_MAX_WORDS]
-        while len(trimmed) > HOOK_MIN_WORDS and trimmed[-1].lower() in _DANGLING_TAIL_WORDS:
+        while len(trimmed) > min_words and trimmed[-1].lower() in _DANGLING_TAIL_WORDS:
             trimmed.pop()
         return " ".join(trimmed)
     return fallback_hook
@@ -415,11 +493,29 @@ def build_publish_kit(
     api_key: str | None = None,
     timeout: float = 10.0,
     transport: httpx.BaseTransport | None = None,
+    engine: str = "core",
+    source_credit: str = "",
+    source_url: str = "",
+    source_title: str = "",
+    source_platform: str = "",
+    references: Sequence[str] | None = None,
 ) -> PublishKit:
     """Tạo Publish Kit Pro: thử nâng chất bằng `gemini-3.1-flash-lite` (timeout 10s),
     luôn rơi về bộ sinh tất định Offline Fallback sạch 100% khi thiếu key hoặc mất mạng.
     """
-    offline_kit = _build_offline_publish_kit(title, segments_text, topic=topic, series=series)
+    is_viralls = (engine or "core").strip().lower() == "viralls"
+    offline_kit = _build_offline_publish_kit(
+        title,
+        segments_text,
+        topic=topic,
+        series=series,
+        engine=engine,
+        source_credit=source_credit,
+        source_url=source_url,
+        source_title=source_title,
+        source_platform=source_platform,
+        references=references,
+    )
 
     # Trong pytest không gọi mạng thật trừ khi test truyền mock transport hoặc api_key tường minh
     in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
@@ -429,21 +525,35 @@ def build_publish_kit(
     seg_preview = "\n".join(
         f"- {_strip_reading_hints(s)[:220]}" for s in segments_text[:8] if _strip_reading_hints(s)
     )
-    sys_prompt = (
-        "Bạn là biên tập viên YouTube Shorts & TikTok chuyên nghiệp. "
-        "Hãy tạo gói Publish Kit bằng tiếng Việt tự nhiên, súc tích, không clickbait rẻ tiền "
-        "(tránh 'SỐC', 'KHÔNG THỂ TIN NỔI', '99% NGƯỜI', 'BẠN SẼ BẬT NGỬA').\n"
-        "Yêu cầu:\n"
-        "- titles: đúng 3 tiêu đề A/B/C khác góc tiếp cận, mỗi tiêu đề <= 65 ký tự.\n"
-        "- description: 2-3 câu ngắn chuẩn SEO tóm đúng nội dung + lời kêu gọi theo dõi kênh.\n"
-        "- hashtags: 5-8 hashtag không dấu hoặc ngắn gọn liên quan trực tiếp chủ đề.\n"
-        "- pinned_comment: 1 câu hỏi mở khơi gợi tranh luận lịch sự cho người xem.\n"
-        "- thumbnail_hook: 4-6 từ ngắn gọn, ấn tượng cho chữ bìa."
-    )
+    if is_viralls:
+        sys_prompt = (
+            "Bạn là biên tập viên YouTube Shorts & TikTok chuyên mảng clip viral gây tò mò "
+            "(Hay Biết Tuốt Viralls). Hãy tạo gói Publish Kit bằng tiếng Việt súc tích:\n"
+            "- titles: đúng 3 tiêu đề A/B/C gây tò mò mạnh nhưng văn minh "
+            "(A: đánh lừa nhận thức / cú lật; B: câu hỏi kích thích bấm xem; "
+            "C: nhấn bí mật/chi tiết đắt giá), mỗi tiêu đề <= 65 ký tự.\n"
+            "- description: 2-3 câu ngắn chuẩn SEO tóm đúng nội dung + lời kêu gọi theo dõi.\n"
+            "- hashtags: 5-8 hashtag không dấu hoặc ngắn gọn liên quan trực tiếp chủ đề.\n"
+            "- pinned_comment: 1 câu hỏi mở mồi tranh luận lịch sự cho người xem.\n"
+            "- thumbnail_hook: 2-5 từ in đậm ngắn gọn, gợi tò mò cực mạnh cho ảnh bìa."
+        )
+    else:
+        sys_prompt = (
+            "Bạn là biên tập viên YouTube Shorts & TikTok chuyên nghiệp. "
+            "Hãy tạo gói Publish Kit bằng tiếng Việt tự nhiên, súc tích, không clickbait rẻ tiền "
+            "(tránh 'SỐC', 'KHÔNG THỂ TIN NỔI', '99% NGƯỜI', 'BẠN SẼ BẬT NGỬA').\n"
+            "Yêu cầu:\n"
+            "- titles: đúng 3 tiêu đề A/B/C khác góc tiếp cận, mỗi tiêu đề <= 65 ký tự.\n"
+            "- description: 2-3 câu ngắn chuẩn SEO tóm đúng nội dung + lời kêu gọi theo dõi kênh.\n"
+            "- hashtags: 5-8 hashtag không dấu hoặc ngắn gọn liên quan trực tiếp chủ đề.\n"
+            "- pinned_comment: 1 câu hỏi mở khơi gợi tranh luận lịch sự cho người xem.\n"
+            "- thumbnail_hook: 4-6 từ ngắn gọn, ấn tượng cho chữ bìa."
+        )
     user_prompt = (
         f"Chủ đề gốc: {title}\n"
         f"Nhóm nội dung: {topic}\n"
         f"Series: {series or _TOPIC_SERIES_DEFAULT.get(topic.lower(), 'Hay Biết Tuốt')}\n"
+        f"Nguồn gốc: {offline_kit.source_credit} | {offline_kit.source_url}\n"
         f"Nội dung chính:\n{seg_preview or title}"
     )
 
@@ -484,7 +594,11 @@ def build_publish_kit(
     if len(pinned) < 10:
         pinned = offline_kit.pinned_comment
 
-    hook = _normalize_hook(str(parsed.get("thumbnail_hook") or ""), offline_kit.thumbnail_hook)
+    hook = _normalize_hook(
+        str(parsed.get("thumbnail_hook") or ""),
+        offline_kit.thumbnail_hook,
+        min_words=2 if is_viralls else HOOK_MIN_WORDS,
+    )
 
     return PublishKit(
         titles=titles,
@@ -494,6 +608,11 @@ def build_publish_kit(
         thumbnail_hook=hook,
         source="gemini",
         model=str(timings.get("model") or PUBLISH_KIT_MODEL),
+        source_credit=offline_kit.source_credit,
+        source_url=offline_kit.source_url,
+        source_title=offline_kit.source_title,
+        source_platform=offline_kit.source_platform,
+        references=offline_kit.references,
     )
 
 
@@ -506,7 +625,7 @@ def format_publish_txt(
     thumbnail_lines: Sequence[str] | None = None,
 ) -> str:
     """Xuất nội dung `publish.txt` giữ tương thích ngược `[TikTok]` / `[YouTube Shorts]`
-    (Asset Hub `/api/renders`) và bổ sung đầy đủ các khối Publish Kit Pro.
+    (Asset Hub `/api/renders`) và bổ sung đầy đủ các khối Publish Kit Pro + Nguồn/References.
     """
     primary_title = kit.titles[0] if kit.titles else (title or "Video HBT Studio")
     tags_line = " ".join(kit.hashtags)
@@ -524,6 +643,8 @@ def format_publish_txt(
         yt_desc_parts.append(f'Series "{series}".')
     if music_credit:
         yt_desc_parts.append(f"Nhạc: {music_credit}")
+    if kit.source_credit:
+        yt_desc_parts.append(kit.source_credit)
     youtube_block = "\n".join(
         [
             "[YouTube Shorts]",
@@ -562,6 +683,21 @@ def format_publish_txt(
                 ]
             )
         )
+    if kit.source_credit or kit.source_url or kit.references:
+        ref_lines = ["[Nguồn & Bản quyền]"]
+        credit_clean = kit.source_credit.removeprefix("Credit:").strip() or "@source"
+        ref_lines.append(f"Credit: {credit_clean}")
+        if kit.source_url:
+            ref_lines.append(f"Nguồn gốc / Source URL: {kit.source_url}")
+        if kit.references:
+            ref_lines.append("References:")
+            for ref in kit.references:
+                ref_lines.append(f"- {ref}")
+        ref_lines.append(
+            "Lưu ý: Nội dung được biên tập, cắt dựng và thuyết minh lại nhằm mục đích "
+            "giải trí / chia sẻ thông tin."
+        )
+        blocks.append("\n".join(ref_lines))
     return "\n\n".join(blocks) + "\n"
 
 
