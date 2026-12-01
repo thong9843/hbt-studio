@@ -501,3 +501,97 @@ def test_resolve_segment_memes_reads_voice_field_and_supports_video_and_static_i
     assert durations[1] == pytest.approx(2.8, abs=0.01)
     assert resolved[2][0] == img_meme and resolved[2][3] == "bottom_right"
     assert resolved[2][2] == 0.0 and resolved[2][4] is True
+
+
+def test_compose_postv_converts_webp_and_never_uses_loop_1_on_webp_gif_apng(tmp_path, monkeypatch):
+    """Kiểm chứng `.webp` tĩnh → `.png` (`-loop 1`), `.webp` động → `.apng` (`-ignore_loop 0`),
+    `.gif` dùng `-ignore_loop 0`, và KHÔNG BAO GIỜ ghép `-loop 1` với `.webp`/`.gif`/`.apng`."""
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, total, on_frac, partial):
+        captured.append([str(a) for a in cmd])
+        partial.write_bytes(b"mp4")
+
+    monkeypatch.setattr(R, "_run_with_progress", fake_run)
+
+    bg = tmp_path / "bg.mp4"
+    cap = tmp_path / "cap.ffconcat"
+    aud = tmp_path / "audio.wav"
+    out = tmp_path / "out.mp4"
+    bg.write_bytes(b"bg")
+    cap.write_text("ffconcat version 1.0\n", encoding="utf-8")
+    aud.write_bytes(b"aud")
+
+    static_webp = tmp_path / "static_sticker.webp"
+    Image.new("RGBA", (64, 64), (200, 40, 40, 255)).save(static_webp, format="WEBP")
+
+    anim_webp = tmp_path / "giphy_anim.webp"
+    f1 = Image.new("RGBA", (64, 64), (20, 200, 40, 255))
+    f2 = Image.new("RGBA", (64, 64), (40, 40, 220, 255))
+    f1.save(anim_webp, format="WEBP", save_all=True, append_images=[f2], duration=80, loop=0)
+    f1.close()
+    f2.close()
+
+    gif_meme = tmp_path / "dance.gif"
+    g1 = Image.new("RGBA", (64, 64), (255, 220, 0, 255))
+    g2 = Image.new("RGBA", (64, 64), (0, 220, 255, 255))
+    g1.save(gif_meme, format="GIF", save_all=True, append_images=[g2], duration=80, loop=0)
+    g1.close()
+    g2.close()
+
+    R.compose_postv(
+        bg=bg,
+        caption_concat=cap,
+        caption_y=1500,
+        cards=[],
+        tpl={"card": {"x": 72, "top": 282, "w": 936}},
+        fps=60,
+        width=1080,
+        height=1920,
+        frames=360,
+        outro_clip=None,
+        audio_wav=aud,
+        out_seconds=6.0,
+        preset=R.POSTV_FINAL_PRESET,
+        crf=R.POSTV_FINAL_CRF,
+        audio_bitrate="192k",
+        out=out,
+        on_frac=lambda _f: None,
+        memes=[
+            (static_webp, 0.5, 1.5, "bottom_right", 0.0, True),
+            (anim_webp, 2.2, 1.5, "bottom_center", 0.0, True),
+            (gif_meme, 4.0, 1.5, "center", 0.0, True),
+        ],
+    )
+
+    assert len(captured) == 1
+    cmd = captured[0]
+
+    # Tuyệt đối không có file .webp gốc nào đi thẳng vào lệnh ffmpeg
+    assert not any(arg.lower().endswith(".webp") for arg in cmd)
+
+    # Kiểm tra từng cặp `-i <path>`: không bao giờ đi kèm `-loop 1` với `.webp`/`.gif`/`.apng`
+    input_specs: list[tuple[list[str], str]] = []
+    for i, tok in enumerate(cmd):
+        if tok == "-i" and i + 1 < len(cmd):
+            prev_flags = cmd[max(0, i - 6) : i]
+            input_specs.append((prev_flags, cmd[i + 1]))
+
+    found_png = found_apng = found_gif = False
+    for flags, path_str in input_specs:
+        low = path_str.lower()
+        if low.endswith((".webp", ".gif", ".apng")):
+            assert "-loop" not in flags, f"Không được dùng -loop cho {path_str}: {flags}"
+        if "static_sticker" in low and low.endswith(".png"):
+            found_png = True
+            assert "-loop" in flags and flags[flags.index("-loop") + 1] == "1"
+        elif "giphy_anim" in low and low.endswith(".apng"):
+            found_apng = True
+            assert "-ignore_loop" in flags and flags[flags.index("-ignore_loop") + 1] == "0"
+        elif low.endswith("dance.gif"):
+            found_gif = True
+            assert "-ignore_loop" in flags and flags[flags.index("-ignore_loop") + 1] == "0"
+
+    assert found_png and found_apng and found_gif
+    # Thư mục tạm postv_media_conv_* phải được dọn sạch hoàn toàn sau khi xong
+    assert list(tmp_path.glob("postv_media_conv_*")) == []
