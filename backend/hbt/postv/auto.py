@@ -42,6 +42,7 @@ from hbt.postv.timeline import (
     estimate_tts_seconds,
 )
 from hbt.postv.voice import VoiceUnavailable, build_plan, synthesize_plan
+from hbt.postv.voice_normalize import has_vietnamese_abbreviations, strip_voice_noise
 from hbt.shared.llm import GEMINI_MODEL, GeminiClientError, generate_structured_json
 from hbt.storage import Storage
 
@@ -426,9 +427,99 @@ _CURATOR_SYSTEM_PROMPT = (
     "Sắp xếp các bình luận được chọn theo mạch cảm xúc tăng dần: "
     "1) mở góc nhìn gần gũi -> 2) bổ sung hoặc phản biện sắc -> 3) chốt mặn / punchline.\n"
     "Với mỗi bình luận được chọn, viết 1 câu dẫn nối tiếng Việt tự nhiên thật ngắn (5–14 từ, "
-    "KHÔNG dùng ký tự `{`, `}`, `|`, không xưng hô thô, dùng cho giọng đọc VieNeu).\n"
+    "KHÔNG dùng ký tự `{`, `}`, `|`, không xưng hô thô, dùng cho giọng đọc VieNeu, "
+    "viết đầy đủ tiếng Việt chuẩn không dùng chữ viết tắt hay teen-code, "
+    "giữ nguyên chữ gốc của bài viết/bình luận trên thẻ bài).\n"
     "CHỈ được dùng đúng `id` có trong danh sách ứng viên, trả về JSON theo schema."
 )
+
+VOICE_NORMALIZE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "segments": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "index": {"type": "INTEGER"},
+                    "voice": {"type": "STRING"},
+                },
+                "required": ["index", "voice"],
+            },
+        }
+    },
+    "required": ["segments"],
+}
+
+_VOICE_NORMALIZE_SYSTEM_PROMPT = (
+    "Bạn là biên tập viên chuẩn hóa lời đọc VieNeu-TTS tiếng Việt cho PostV.\n"
+    "Nhiệm vụ: với danh sách `segments`, chỉ chỉnh sửa trường `voice` để bung toàn bộ chữ "
+    "viết tắt và teen-code tiếng Việt thành tiếng Việt đầy đủ, tự nhiên theo đúng ngữ cảnh câu "
+    "(ví dụ: `m` thành `mày` hoặc `mẹ`/`mình`, `t` thành `tao` hoặc `tôi`, `e` -> `em`, "
+    "`a` -> `anh`, `c` -> `chị`, `mng`/`mn` -> `mọi người`, `k`/`ko`/`kh`/`khg`/`hk` -> `không`, "
+    "`dc`/`đc` -> `được`, `vs` -> `với`, `r` -> `rồi`, `bth` -> `bình thường`, ...).\n"
+    "Quy tắc bắt buộc:\n"
+    "- Giữ nguyên ngữ nghĩa, giọng điệu tự nhiên của lời bình luận; "
+    "KHÔNG đổi chữ trên thẻ bài gốc.\n"
+    "- Giữ nguyên số, đơn vị, thứ ngày, tên riêng viết tắt, handle/hashtag/URL "
+    "(ví dụ `50k`, `27.6K`, `1m7`, `50 m`, `10t`, `t2`–`t7`, `T.P`, `TP.HCM`, "
+    "`K-pop`, `@handle`, `#hashtag`).\n"
+    "- KHÔNG dùng `{`, `}`, `|`, emoji. Trả về đúng JSON theo schema với đủ `index` đầu vào."
+)
+
+
+def normalize_segments_voice_with_llm(
+    raw_voices: list[str],
+    *,
+    model: str = COMMENT_CURATOR_MODEL,
+    timeout: float = 12.0,
+    api_key: str | None = None,
+    use_llm: bool = True,
+) -> list[str]:
+    """Chuẩn hóa lời đọc theo ngữ cảnh bằng Gemini (`gemini-3.1-flash-lite`) + chốt chặn Tầng 1."""
+    stripped = [strip_voice_noise(v) for v in raw_voices]
+    if not stripped:
+        return []
+
+    candidates = list(stripped)
+    if use_llm and any(has_vietnamese_abbreviations(s) for s in stripped):
+        items_text = "\n".join(f'- index={i} | text="{s}"' for i, s in enumerate(stripped) if s)
+        user_prompt = (
+            "Hãy chuẩn hóa trường `voice` cho các phân đoạn sau để đọc bằng VieNeu-TTS:\n"
+            f"{items_text}"
+        )
+        try:
+            parsed, _ = generate_structured_json(
+                _VOICE_NORMALIZE_SYSTEM_PROMPT,
+                user_prompt,
+                model=model,
+                models=[model],
+                api_key=api_key,
+                temperature=0.1,
+                timeout=timeout,
+                response_schema=VOICE_NORMALIZE_SCHEMA,
+            )
+            raw_items = parsed.get("segments") if isinstance(parsed, dict) else None
+            if isinstance(raw_items, list):
+                for item in raw_items:
+                    if not isinstance(item, dict):
+                        continue
+                    idx = item.get("index")
+                    if (
+                        isinstance(idx, bool)
+                        or not isinstance(idx, int)
+                        or idx < 0
+                        or idx >= len(candidates)
+                    ):
+                        continue
+                    voice_text = strip_voice_noise(str(item.get("voice") or ""))
+                    if voice_text:
+                        candidates[idx] = voice_text
+        except (GeminiClientError, Exception) as exc:
+            log.warning("Chuẩn hóa voice bằng Gemini fallback về Tầng 1 offline (%s)", exc)
+
+    # Chốt chặn cuối Tầng 1: bảo đảm 0% lọt t, m, mng, k... vào VieNeu-TTS
+    return [clean_voice_text(c) for c in candidates]
 
 
 @dataclass(frozen=True)
@@ -972,32 +1063,59 @@ def _step_script(
         raise RuntimeError(f"'{job.slug}' không phải dự án PostV")
 
     # Mở đầu video là Thẻ Bài Gốc hoàn chỉnh & TTS đọc thẳng nội dung bài gốc ngay từ giây 0
-    post_voice = default_media_post_voice(project.post)
-    hook_text = get_hook_text(project.post.text or post_voice, max_len=160)
+    post_voice_raw = (
+        project.post.text
+        if len(strip_voice_noise(project.post.text)) >= 4
+        else default_media_post_voice(project.post)
+    )
+    post_voice_clean = clean_voice_text(post_voice_raw) or default_media_post_voice(project.post)
+    hook_text = get_hook_text(project.post.text or post_voice_clean, max_len=160)
     project.publish.hook = hook_text
     project.hook.text = ""  # Không dùng màn hình Tiêu đề rời
 
-    segments: list[PostvSegment] = [
-        PostvSegment(role="post", card="post", voice=post_voice, speaker="post"),
+    raw_segments: list[tuple[PostvSegment, str]] = [
+        (PostvSegment(role="post", card="post", voice="", speaker="post"), post_voice_raw),
     ]
 
     picked_comments = [c for c in project.comments if c.picked]
     for c in picked_comments:
-        lead_voice = clean_voice_text(getattr(c, "lead_in", ""))
-        if lead_voice:
-            segments.append(
-                PostvSegment(
-                    role="comment",
-                    card="comment",
-                    voice=lead_voice,
-                    ref=c.id,
-                    speaker="narrator",
+        raw_lead = str(getattr(c, "lead_in", "") or "")
+        if clean_voice_text(raw_lead):
+            raw_segments.append(
+                (
+                    PostvSegment(
+                        role="comment",
+                        card="comment",
+                        voice="",
+                        ref=c.id,
+                        speaker="narrator",
+                    ),
+                    raw_lead,
                 )
             )
-        c_voice = clean_voice_text(c.text) or c.text
-        segments.append(
-            PostvSegment(role="comment", card="comment", voice=c_voice, ref=c.id, speaker=c.id)
+        raw_segments.append(
+            (
+                PostvSegment(role="comment", card="comment", voice="", ref=c.id, speaker=c.id),
+                c.text,
+            )
         )
+
+    explicit_ai_voice = options.get("use_ai_voice")
+    if explicit_ai_voice is None:
+        explicit_ai_voice = options.get("use_ai_ranker")
+    use_ai_voice = (
+        bool(explicit_ai_voice)
+        if explicit_ai_voice is not None
+        else (not os.getenv("PYTEST_CURRENT_TEST"))
+    )
+    normalized_voices = normalize_segments_voice_with_llm(
+        [raw for _, raw in raw_segments],
+        use_llm=use_ai_voice,
+    )
+    segments: list[PostvSegment] = []
+    for (seg, raw), norm_voice in zip(raw_segments, normalized_voices, strict=True):
+        seg.voice = norm_voice or clean_voice_text(raw) or raw
+        segments.append(seg)
 
     ws_dir = (
         job_manager.storage.workspace_dir
