@@ -576,6 +576,15 @@ def test_hbt_core_full_auto_render_pipeline(tmp_path: Path) -> None:
     assert res.publish.is_file()
     assert res.publish_kit
     assert len(res.publish_kit["titles"]) == 3
+    assert res.cover_9x16 is not None and res.cover_9x16.is_file()
+    assert res.youtube_3x2 is not None and res.youtube_3x2.is_file()
+    assert res.thumbnail_preset == "editorial_hook"
+    from PIL import Image
+
+    with Image.open(res.cover_9x16) as im9:
+        assert im9.size == (1080, 1920)
+    with Image.open(res.youtube_3x2) as im3:
+        assert im3.size == (1080, 720)
     pub_txt = res.publish.read_text(encoding="utf-8")
     assert "[Tiêu đề A/B/C High-CTR]" in pub_txt
     assert "[Bình luận ghim]" in pub_txt
@@ -1093,3 +1102,65 @@ def test_core_publish_kit_api_endpoints(client: Any) -> None:  # noqa: F811
     assert post_data["ok"] is True
     assert 5 <= len(post_data["publish_kit"]["hashtags"]) <= 8
     assert 4 <= len(post_data["publish_kit"]["thumbnail_hook"].split()) <= 6
+
+
+def test_core_scene_role_micro_zoom_and_thumbnail_pro_api(client: Any) -> None:  # noqa: F811
+    from hbt.core.render import build_ken_burns_filter, infer_core_scene_role
+
+    segs = [
+        HbtCoreSegment(order=1, text="Mở đầu cuốn hút về kỳ quan cổ đại."),
+        HbtCoreSegment(order=2, text="Giải thích chi tiết nguyên lý tự nhiên."),
+        HbtCoreSegment(
+            order=3,
+            text="Nhưng khoan đã, sự thật còn bất ngờ hơn!",
+            punch=True,
+            sfx="impact",
+        ),
+        HbtCoreSegment(order=4, text="Theo dõi kênh để khám phá thêm nhé."),
+    ]
+    roles = [infer_core_scene_role(s, i, len(segs)) for i, s in enumerate(segs, start=1)]
+    assert roles == ["hook", "explain", "punch", "cta"]
+
+    m_hook, z_hook = build_ken_burns_filter(1, 180, scene_role="hook")
+    m_exp, z_exp = build_ken_burns_filter(2, 180, scene_role="explain")
+    m_punch, z_punch = build_ken_burns_filter(3, 180, scene_role="punch")
+    m_cta, z_cta = build_ken_burns_filter(4, 180, scene_role="cta")
+
+    assert m_hook == "micro_zoom_hook"
+    assert "1.00+0.06*" in z_hook
+    assert m_exp in ("pan_right", "zoom_out", "pan_left")
+    assert m_punch == "micro_zoom_punch"
+    assert "1.00+0.06*" in z_punch
+    assert m_cta == "calm_cta"
+    assert "1.00+0.02*" in z_cta
+
+    slug = client.app.state.hbt.storage.create(
+        title="Vì sao bê tông La Mã tự lành?",
+        series="Vì Sao Lịch Sử",
+        scene_count=3,
+    ).slug
+
+    get_res = client.get(f"/api/hbt-core/{slug}/thumbnail-pro")
+    assert get_res.status_code == 200
+    get_data = get_res.json()
+    assert get_data["ok"] is True
+    assert get_data["preset"] == "editorial_hook"
+    assert set(get_data["presets"]) == {"editorial_hook", "red_spotlight", "split_contrast"}
+
+    post_res = client.post(
+        f"/api/hbt-core/{slug}/thumbnail-pro",
+        json={"preset": "red_spotlight", "hook_text": "Bê tông tự lành 2000 năm"},
+    )
+    assert post_res.status_code == 200
+    post_data = post_res.json()
+    assert post_data["ok"] is True
+    assert post_data["preset"] == "red_spotlight"
+    assert post_data["cover_9x16"].endswith("cover_9x16.jpg")
+    assert post_data["youtube_3x2"].endswith("youtube_3x2.jpg")
+    ty0, ty1 = post_data["text_bbox_9x16"][1], post_data["text_bbox_9x16"][3]
+    assert 580 <= ty0 < ty1 <= 1360
+
+    get_after = client.get(f"/api/hbt-core/{slug}/thumbnail-pro").json()
+    assert get_after["preset"] == "red_spotlight"
+    assert get_after["cover_9x16_url"] is not None
+    assert get_after["youtube_3x2_url"] is not None

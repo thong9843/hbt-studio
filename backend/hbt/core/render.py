@@ -66,6 +66,11 @@ from hbt.shared.ffmpeg_utils import (
 from hbt.shared.pipeline.aspect import AspectMode, build_aspect_filter
 from hbt.shared.publish_kit import build_publish_kit, write_publish_kit
 from hbt.shared.sse_manager import SSEProgressEmitter
+from hbt.shared.thumbnail_pro import (
+    DEFAULT_THUMBNAIL_PRESET,
+    generate_thumbnail_pro,
+    normalize_thumbnail_preset,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +93,9 @@ class CoreRenderResult:
     sfx_used: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     publish_kit: dict[str, Any] = field(default_factory=dict)
+    cover_9x16: Path | None = None
+    youtube_3x2: Path | None = None
+    thumbnail_preset: str = DEFAULT_THUMBNAIL_PRESET
 
 
 TOPIC_SERIES_LABELS: dict[str, str] = {
@@ -481,8 +489,38 @@ def build_core_scene_layers_safe(
 
 DEFAULT_CORE_FPS = 60
 KEN_BURNS_MODES: tuple[str, ...] = ("zoom_in", "zoom_out", "pan_right", "pan_left")
+EXPLAIN_KEN_BURNS_MODES: tuple[str, ...] = ("pan_right", "zoom_out", "pan_left")
 XFADE_TRANSITIONS: tuple[str, ...] = ("fade", "smoothleft", "smoothright", "dissolve")
 XFADE_DURATION_S = 0.45
+
+_SCENE_ROLE_TWIST_CUES: tuple[str, ...] = (
+    "nhưng khoan",
+    "sự thật",
+    "bất ngờ",
+    "ngờ đâu",
+    "thực chất",
+    "ít ai ngờ",
+    "bí mật",
+)
+
+
+def infer_core_scene_role(seg: HbtCoreSegment, idx1: int, total_segs: int) -> str:
+    """Suy ra vai trò cảnh (`hook` | `punch` | `explain` | `cta`) để điều phối nhịp Micro-Zoom."""
+    if idx1 <= 1:
+        return "hook"
+    sfx_low = (seg.sfx or "").strip().lower()
+    stk_low = (seg.sticker or "").strip().lower()
+    txt_low = (seg.text or "").strip().lower()
+    if (
+        bool(seg.punch)
+        or sfx_low == "impact"
+        or stk_low in ("shock", "warning")
+        or any(cue in txt_low for cue in _SCENE_ROLE_TWIST_CUES)
+    ):
+        return "punch"
+    if total_segs >= 2 and idx1 >= total_segs:
+        return "cta"
+    return "explain"
 
 
 def build_ken_burns_filter(
@@ -493,12 +531,42 @@ def build_ken_burns_filter(
     height: int = 1920,
     fps: int = DEFAULT_CORE_FPS,
     punch: bool = False,
+    scene_role: str | None = None,
 ) -> tuple[str, str]:
-    """Tạo bộ lọc `zoompan` 60fps với đường cong Cosine Ease-In-Out (`0.5 - 0.5*cos(PI*p)`)."""
+    """Tạo bộ lọc `zoompan` 60fps với đường cong Cosine Ease-In-Out (`0.5 - 0.5*cos(PI*p)`).
+
+    Khi truyền `scene_role` (`hook`/`punch`/`explain`/`cta`), áp nhịp Micro-Zoom theo vai trò cảnh.
+    """
     n = max(1, int(n_frames))
     denom = max(1, n - 1)
     ease = f"(0.5-0.5*cos(PI*on/{denom}))"
-    if punch:
+    role = (scene_role or "").strip().lower()
+
+    if role in ("hook", "punch", "twist"):
+        mode = "micro_zoom_hook" if role == "hook" else "micro_zoom_punch"
+        z_expr = f"1.00+0.06*{ease}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif role in ("cta", "outro"):
+        mode = "calm_cta"
+        z_expr = f"1.00+0.02*{ease}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif role == "explain":
+        mode = EXPLAIN_KEN_BURNS_MODES[(max(1, segment_index1) - 1) % len(EXPLAIN_KEN_BURNS_MODES)]
+        if mode == "zoom_out":
+            z_expr = f"1.05-0.05*{ease}"
+            x_expr = "iw/2-(iw/zoom/2)"
+            y_expr = "ih/2-(ih/zoom/2)"
+        elif mode == "pan_right":
+            z_expr = "1.05"
+            x_expr = f"iw/2-(iw/zoom/2)+(iw-iw/zoom)*({ease}-0.5)"
+            y_expr = "ih/2-(ih/zoom/2)"
+        else:
+            z_expr = "1.05"
+            x_expr = f"iw/2-(iw/zoom/2)+(iw-iw/zoom)*(0.5-{ease})"
+            y_expr = "ih/2-(ih/zoom/2)"
+    elif punch:
         mode = "punch"
         z_expr = f"1.10-0.07*{ease}"
         x_expr = "iw/2-(iw/zoom/2)"
@@ -753,6 +821,7 @@ def render_core_segment_clip(
     width: int = 1080,
     height: int = 1920,
     punch: bool = False,
+    scene_role: str | None = None,
     aspect_mode: AspectMode = "fill",
 ) -> Path:
     """Dựng video clip 60fps cho 1 phân đoạn: phóng ảnh tĩnh 4x (`4320x7680` lanczos) trước
@@ -768,6 +837,7 @@ def render_core_segment_clip(
         height=height,
         fps=fps,
         punch=punch,
+        scene_role=scene_role,
     )
     sw, sh = width * 4, height * 4
     aspect_fc = build_aspect_filter(
@@ -975,6 +1045,7 @@ def render_hbt_core_auto(
     fps: int = DEFAULT_CORE_FPS,
     preview: bool = False,
     aspect_mode: AspectMode = "fill",
+    thumbnail_preset: str | None = None,
     job_id: str | None = None,
     progress: Callable[..., None] | None = None,
     cancel_token: cancel.CancelToken | None = None,
@@ -993,6 +1064,7 @@ def render_hbt_core_auto(
             fps=fps,
             preview=preview,
             aspect_mode=aspect_mode,
+            thumbnail_preset=thumbnail_preset,
             job_id=job_id,
             progress=progress,
         )
@@ -1009,6 +1081,7 @@ def _render_hbt_core_auto_impl(
     fps: int,
     preview: bool,
     aspect_mode: AspectMode,
+    thumbnail_preset: str | None,
     job_id: str | None,
     progress: Callable[..., None] | None,
 ) -> CoreRenderResult:
@@ -1260,6 +1333,9 @@ def _render_hbt_core_auto_impl(
             assets_dir=getattr(settings, "assets_dir", None),
         )
 
+    resolved_images: list[Path] = []
+    scene_roles: list[str] = []
+    ken_burns_modes: list[str] = []
     for idx, (seg, seg_dur_s) in enumerate(
         zip(script.segments, segment_durations, strict=False), start=1
     ):
@@ -1287,6 +1363,8 @@ def _render_hbt_core_auto_impl(
             title=script.title,
         )
         img_src = project_dir / rel_img
+        if img_src.is_file():
+            resolved_images.append(img_src)
         base_png = build_dir / f"base_{idx:02d}.png"
         card_png = build_dir / f"card_{idx:02d}.png"
         headline = (seg.title or seg.card_text or auto_card_headline(seg.text)).strip()
@@ -1315,6 +1393,19 @@ def _render_hbt_core_auto_impl(
             watermark_png=wm_png,
         )
 
+        scene_role = infer_core_scene_role(seg, idx, total_segs)
+        kb_mode, _ = build_ken_burns_filter(
+            idx,
+            max(1, int(round(max(0.8, seg_dur_s) * out_fps))),
+            width=width,
+            height=height,
+            fps=out_fps,
+            punch=bool(seg.punch or seg.sfx == "impact"),
+            scene_role=scene_role,
+        )
+        scene_roles.append(scene_role)
+        ken_burns_modes.append(kb_mode)
+
         clip_path = build_dir / f"seg_clip_{idx:02d}.mp4"
         render_core_segment_clip(
             base_png,
@@ -1326,6 +1417,7 @@ def _render_hbt_core_auto_impl(
             width=width,
             height=height,
             punch=bool(seg.punch or seg.sfx == "impact"),
+            scene_role=scene_role,
             aspect_mode=aspect_mode,
         )
         segment_clips.append(clip_path)
@@ -1653,8 +1745,8 @@ def _render_hbt_core_auto_impl(
     cache.publish_atomic(partial_video, video_out)
     gc.collect()
 
-    # 8. Tạo Publish Kit Pro (gemini-3.1-flash-lite + offline fallback) và ghi meta.json
-    emit(96.0, "publish", "Sinh gói Publish Kit Pro (3 tiêu đề A/B/C, SEO, hashtag, pin, hook)")
+    # 8. Tạo Publish Kit Pro + Thumbnail High-CTR Pro (9:16 & 3:2) và ghi meta.json
+    emit(96.0, "publish", "Sinh gói Publish Kit Pro & Thumbnail Pro (9:16 + 3:2)")
     kit = build_publish_kit(
         script.title,
         [s.text for s in script.segments],
@@ -1668,6 +1760,28 @@ def _render_hbt_core_auto_impl(
         series=project.series,
         music_credit=(project.music.credit if project.music else ""),
     )
+
+    preset_file = build_dir / "thumbnail_preset.txt"
+    saved_preset = preset_file.read_text(encoding="utf-8").strip() if preset_file.is_file() else ""
+    active_preset = normalize_thumbnail_preset(thumbnail_preset or saved_preset)
+    cover_9x16_path: Path | None = None
+    youtube_3x2_path: Path | None = None
+    if resolved_images:
+        try:
+            thumb_res = generate_thumbnail_pro(
+                resolved_images[0],
+                job_dir,
+                hook_text=kit.thumbnail_hook or script.title,
+                preset=active_preset,
+                series=project.series,
+                secondary_image=resolved_images[1] if len(resolved_images) > 1 else None,
+                brand_dir=brand_dir or BRAND_DIR,
+            )
+            cover_9x16_path = thumb_res.cover_9x16
+            youtube_3x2_path = thumb_res.youtube_3x2
+        except Exception as exc:
+            logger.warning("Không tạo được Thumbnail Pro: %s", exc)
+            warnings.append(f"Bỏ qua Thumbnail Pro do lỗi: {exc}")
 
     try:
         info = probe(video_out)
@@ -1694,6 +1808,11 @@ def _render_hbt_core_auto_impl(
         "bgm_tracks": bgm_names,
         "sfx_used": sfx_used,
         "punch_duck_windows": [list(w) for w in punch_duck_windows],
+        "scene_roles": scene_roles,
+        "ken_burns_modes": ken_burns_modes,
+        "thumbnail_preset": active_preset,
+        "cover_9x16": cover_9x16_path.name if cover_9x16_path else None,
+        "youtube_3x2": youtube_3x2_path.name if youtube_3x2_path else None,
         "publish_kit": kit.to_dict(),
         "segments_count": len(script.segments),
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1719,4 +1838,7 @@ def _render_hbt_core_auto_impl(
         sfx_used=sfx_used,
         warnings=warnings,
         publish_kit=kit.to_dict(),
+        cover_9x16=cover_9x16_path,
+        youtube_3x2=youtube_3x2_path,
+        thumbnail_preset=active_preset,
     )
