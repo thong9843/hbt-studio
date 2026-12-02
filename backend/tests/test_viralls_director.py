@@ -385,3 +385,88 @@ def test_v45_fetch_reference_snippets_and_prompt_with_context(tmp_path: Path) ->
     assert "nhân viên showroom" in captured_prompts[0]
     assert res.used_fallback is True
     assert res.fallback_reason != ""
+
+
+def test_v5_duration_presets_antiduplicate_and_prompt_rules(tmp_path: Path) -> None:
+    # 1. standard_65s cho phép tới 13 beats và dedupe beat 2+ trùng > 50%
+    raw_beats = [
+        {
+            "id": f"b{i + 1:02d}",
+            "beat_role": "hook" if i == 0 else ("payoff" if i == 11 else "build"),
+            "intensity": 5 if i in (0, 5, 10) else 3,
+            "src_start": 4.0 if i in (1, 2) else float(i * 4),
+            "src_end": 7.0 if i in (1, 2) else float(i * 4 + 3.0),
+            "voice": f"Lời thoại beat số {i + 1}.",
+            "impact_fx": "freeze_red_callout" if i in (3, 7) else "none",
+        }
+        for i in range(12)
+    ]
+    cleaned, _ = sanitize_viralls_beats(
+        raw_beats, duration_sec=60.0, target_duration_preset="standard_65s"
+    )
+    assert len(cleaned) == 12
+    assert sum(1 for b in cleaned if b.impact_fx == "freeze_red_callout") == 2
+    # b02 & b03 không được trùng nhau > 50% nữa
+    inter = max(
+        0.0,
+        min(cleaned[1].src_end, cleaned[2].src_end)
+        - max(cleaned[1].src_start, cleaned[2].src_start),
+    )
+    denom = min(
+        cleaned[1].src_end - cleaned[1].src_start, cleaned[2].src_end - cleaned[2].src_start
+    )
+    assert inter / max(0.1, denom) <= 0.50
+
+    # 2. story_100s gửi đúng ngân sách 12-16 beats + chống lọt host trong prompt
+    clip = tmp_path / "build" / "source.mp4"
+    _make_synthetic_clip(clip, duration_s=5.0)
+    cs_path = tmp_path / "contact_sheet.jpg"
+    Image.new("RGB", (640, 360), (20, 20, 20)).save(cs_path)
+    prompts: list[str] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        for p in json.loads(request.content)["contents"][0]["parts"]:
+            if "text" in p:
+                prompts.append(p["text"])
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "headline_text": "CHUYỆN SIÊU XE",
+                                            "thumbnail_hook": "CÚ LẬT CUỐI",
+                                            "hero_beat_id": "b02",
+                                            "beats": raw_beats,
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    src_meta = SourceMeta(
+        url="https://youtube.com/watch?v=p-fceEue4uw",
+        duration_sec=80.0,
+        source_has_speech=True,
+    )
+    res_story = generate_viralls_script(
+        clip,
+        src_meta,
+        target_duration_preset="story_100s",
+        reuse_existing_contact_sheet=True,
+        contact_sheet_path=cs_path,
+        api_key="AIzaSyTestKey123456789012345678901234",
+        transport=httpx.MockTransport(ok_handler),
+        allow_offline_fallback=False,
+    )
+    assert len(res_story.beats) == 12
+    assert "260–340" in prompts[0]
+    assert "LỌT MẶT HOST" in prompts[0]

@@ -11,6 +11,7 @@ import type {
   VirallsPreflightReport,
   VirallsProject,
   VirallsProjectDetail,
+  VirallsTargetDurationPreset,
   VirallsThumbnailPreset,
 } from '../../api/types';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
@@ -47,6 +48,17 @@ const CALLOUT_MODE_OPTIONS: { id: VirallsCalloutRevealMode; label: string }[] = 
   { id: 'direct_highlight', label: vi.viralls.calloutRevealModes.direct_highlight },
   { id: 'off', label: vi.viralls.calloutRevealModes.off },
 ];
+
+const DURATION_PRESET_OPTIONS: { id: VirallsTargetDurationPreset; label: string }[] = [
+  { id: 'short_45s', label: vi.viralls.durationPresets.short_45s },
+  { id: 'standard_65s', label: vi.viralls.durationPresets.standard_65s },
+  { id: 'story_100s', label: vi.viralls.durationPresets.story_100s },
+];
+
+function formatMmss(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
 
 function parseRefUrlsText(raw: string): string[] {
   const seen = new Set<string>();
@@ -111,6 +123,8 @@ export function VirallsPage() {
   const [createFrameLayout, setCreateFrameLayout] = useState<VirallsFrameLayout>('smart_blur');
   const [createTone, setCreateTone] = useState<VirallsNarrativeTone>('shock_twist');
   const [createVoiceId, setCreateVoiceId] = useState('adam_bua');
+  const [createDurationPreset, setCreateDurationPreset] =
+    useState<VirallsTargetDurationPreset>('standard_65s');
   const [createContextOpen, setCreateContextOpen] = useState(false);
   const [createContextNotes, setCreateContextNotes] = useState('');
   const [createRefUrlsText, setCreateRefUrlsText] = useState('');
@@ -239,6 +253,7 @@ export function VirallsPage() {
         reference_urls: parseRefUrlsText(createRefUrlsText),
         callout_reveal_mode: 'tease_then_reveal',
         mute_source_on_vo: true,
+        target_duration_preset: createDurationPreset,
       }),
     onSuccess: (res) => {
       renderStatus.attachJob({
@@ -273,6 +288,7 @@ export function VirallsPage() {
         reference_urls: parseRefUrlsText(editRefUrlsText),
         callout_reveal_mode: draft.style.callout_reveal_mode ?? 'tease_then_reveal',
         mute_source_on_vo: draft.style.mute_source_on_vo ?? true,
+        target_duration_preset: draft.style.target_duration_preset ?? 'standard_65s',
       });
     },
     onSuccess: (res) => {
@@ -637,6 +653,31 @@ export function VirallsPage() {
                     />
                   </div>
 
+                  <div className="space-y-1.5 rounded-inner border border-line bg-soft px-3 py-2">
+                    <span className="block text-tiny font-bold text-muted">
+                      {T.durationPresetLabel}
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {DURATION_PRESET_OPTIONS.map((opt) => {
+                        const active = createDurationPreset === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => setCreateDurationPreset(opt.id)}
+                            className={cx(
+                              'ui-chip ui-chip-sm',
+                              active && '!bg-primary !text-on-primary',
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <div className="rounded-inner border border-line bg-soft px-3 py-2">
                     <button
                       type="button"
@@ -697,9 +738,19 @@ export function VirallsPage() {
             {draft && (
               <Card className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-title font-extrabold text-text">{T.configSectionTitle}</h2>
                     <Badge tone="viralls">{draft.beats.length} beat</Badge>
+                    {(draft.source.selected_segments?.length ?? 0) > 1 && (
+                      <Badge tone="neutral" data-testid="viralls-segments-badge">
+                        {T.extractedSegmentsBadge(
+                          draft.source.selected_segments!.length,
+                          formatMmss(
+                            draft.source.original_duration_sec || draft.source.duration_sec,
+                          ),
+                        )}
+                      </Badge>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -859,6 +910,37 @@ export function VirallsPage() {
                         );
                       })}
                     </div>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 rounded-inner border border-line bg-soft px-3 py-2">
+                  <span className="block text-tiny font-bold text-muted">
+                    {T.durationPresetLabel}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {DURATION_PRESET_OPTIONS.map((opt) => {
+                      const active =
+                        (draft.style.target_duration_preset ?? 'standard_65s') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              style: { ...prev.style, target_duration_preset: opt.id },
+                            }))
+                          }
+                          className={cx(
+                            'ui-chip ui-chip-sm',
+                            active && '!bg-primary !text-on-primary',
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 

@@ -400,4 +400,57 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     ).toBeInTheDocument();
     expect(screen.queryByTestId('viralls-fallback-banner')).not.toBeInTheDocument();
   });
+
+  it('shows multi-segment badge and 3 duration preset chips (Ngắn ~45s / Chuẩn ~65s / Kể sâu ~100s)', async () => {
+    const user = userEvent.setup();
+    const longDetail = structuredClone(demoDetail);
+    (longDetail.project.source as Record<string, unknown>).original_duration_sec = 1503.0;
+    (longDetail.project.source as Record<string, unknown>).selected_segments = [
+      {
+        orig_start: 10,
+        orig_end: 26,
+        local_start: 0,
+        local_end: 16,
+        chapter_title: 'Intro',
+        reason: '',
+      },
+      {
+        orig_start: 760,
+        orig_end: 780,
+        local_start: 16,
+        local_end: 36,
+        chapter_title: 'Clash',
+        reason: '',
+      },
+      {
+        orig_start: 1240,
+        orig_end: 1260,
+        local_start: 36,
+        local_end: 56,
+        chapter_title: 'Fail',
+        reason: '',
+      },
+    ];
+    (longDetail.project.style as Record<string, unknown>).target_duration_preset = 'standard_65s';
+
+    stubFetch(
+      baseRoutes({
+        'GET /api/viralls/projects/demo-viralls': longDetail,
+      }),
+    );
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/viralls" element={<VirallsPage />} />
+      </Routes>,
+      '/viralls?slug=demo-viralls',
+    );
+
+    expect(await screen.findByTestId('viralls-segments-badge')).toHaveTextContent(
+      'Đã trích 3 khúc từ video 25:03',
+    );
+    const storyBtns = screen.getAllByRole('button', { name: 'Kể sâu ~100s' });
+    await user.click(storyBtns[storyBtns.length - 1]);
+    expect(storyBtns[storyBtns.length - 1]).toHaveAttribute('aria-pressed', 'true');
+  });
 });

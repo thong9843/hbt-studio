@@ -28,7 +28,8 @@ from hbt.viralls.models import BeatRole, ImpactFx, OrigAudioMode, VirallsBeat
 logger = logging.getLogger(__name__)
 
 FREEZE_CALLOUT_DURATION_S = 0.70
-BEAT_BREATH_PAD_S = 0.14
+BEAT_BREATH_PAD_S = 0.16
+LAST_BEAT_TAIL_PAD_S = 0.42
 MIN_BEAT_DURATION_S = 1.0
 MIN_PAUSE_LISTEN_S = 0.80
 MIN_MOTION_DURATION_S = 0.50
@@ -198,7 +199,7 @@ def synthesize_viralls_beats(
         wav_path = target_dir / f"voice_{beat.id}.wav"
         hash_path = target_dir / f"voice_{beat.id}.sha256"
         sig = hashlib.sha256(
-            f"{spoken}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}".encode()
+            f"{spoken}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}|v5pad190".encode()
         ).hexdigest()
 
         if (
@@ -238,7 +239,7 @@ def synthesize_viralls_beats(
         for beat, _, wav_path, hash_path, sig in pending_items:
             if not used_fallback:
                 _apply_voice_tempo(wav_path, voice_speed)
-            clean_tts_wav(wav_path)
+            clean_tts_wav(wav_path, post_roll_ms=190, fade_out_ms=20, rms_thresh=0.010)
             dur = _measure_wav_seconds(wav_path)
             hash_path.write_text(sig, encoding="utf-8")
             results[beat.id] = (wav_path, dur)
@@ -330,6 +331,14 @@ def build_timelock_plan(
     wav_map = voice_wavs or {}
     locked: list[LockedBeat] = []
     cursor = 0.0
+    last_voiced_idx = max(
+        (
+            i
+            for i, b in enumerate(beats)
+            if b.orig_audio_mode != "pause_listen" and (b.voice or "").strip()
+        ),
+        default=-1,
+    )
 
     for idx, beat in enumerate(beats):
         orig_s = max(0.0, min(float(beat.src_start), src_dur))
@@ -344,7 +353,8 @@ def build_timelock_plan(
             v_wav = None
         else:
             v_dur = max(0.0, float(voice_durations.get(beat.id, 0.0)))
-            target_dur = round(max(MIN_BEAT_DURATION_S, v_dur + BEAT_BREATH_PAD_S), 3)
+            pad = LAST_BEAT_TAIL_PAD_S if idx == last_voiced_idx else BEAT_BREATH_PAD_S
+            target_dur = round(max(MIN_BEAT_DURATION_S, v_dur + pad), 3)
             if beat.impact_fx == "freeze_red_callout":
                 freeze_dur = FREEZE_CALLOUT_DURATION_S
                 motion_dur = max(MIN_MOTION_DURATION_S, target_dur - freeze_dur)

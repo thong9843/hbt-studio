@@ -24,10 +24,9 @@ from hbt.viralls.effects import (
     compute_safe_zone,
 )
 from hbt.viralls.models import (
-    MAX_FREEZE_CALLOUT_BEATS,
-    MAX_INTENSITY_FIVE_BEATS,
     STRONG_IMPACT_FX,
     VirallsProject,
+    pacing_budget_for_beats,
 )
 from hbt.viralls.timelock import TimeLockPlan
 
@@ -380,22 +379,23 @@ def run_viralls_preflight(
             }
         )
 
-    if n_five > MAX_INTENSITY_FIVE_BEATS:
+    max_five, max_freeze = pacing_budget_for_beats(
+        len(items_src), project.style.target_duration_preset
+    )
+    if n_five > max_five:
         issues.append(
             PreflightIssue(
                 level="error",
                 code="PACING_VIOLATION",
-                message=f"Số beat intensity == 5 ({n_five}) vượt trần {MAX_INTENSITY_FIVE_BEATS}.",
+                message=f"Số beat intensity == 5 ({n_five}) vượt trần {max_five}.",
             )
         )
-    if n_freeze > MAX_FREEZE_CALLOUT_BEATS:
+    if n_freeze > max_freeze:
         issues.append(
             PreflightIssue(
                 level="error",
                 code="PACING_VIOLATION",
-                message=(
-                    f"Số beat freeze_red_callout ({n_freeze}) vượt trần {MAX_FREEZE_CALLOUT_BEATS}."
-                ),
+                message=f"Số beat freeze_red_callout ({n_freeze}) vượt trần {max_freeze}.",
             )
         )
 

@@ -1,6 +1,6 @@
 """Động cơ thứ 5: Viralls (`/viralls`) — Ingest, Channel Radar, Vision Director & Render 60fps."""
 
-from hbt.viralls.ingest import ingest_source, scan_channel_or_search
+from hbt.viralls.ingest import ingest_source, scan_channel_or_search, select_story_segments
 from hbt.viralls.models import (
     DEFAULT_SOURCE_CACHE_MAX_BYTES,
     MAX_FREEZE_CALLOUT_BEATS,
@@ -11,7 +11,9 @@ from hbt.viralls.models import (
     ContactSheetMeta,
     IngestResult,
     ScriptMeta,
+    SelectedSegment,
     SourceMeta,
+    TargetDurationPreset,
     ThumbnailConfig,
     ViralCandidate,
     VirallsBeat,
@@ -62,7 +64,9 @@ __all__ = [
     "PreflightReport",
     "STRONG_IMPACT_FX",
     "ScriptMeta",
+    "SelectedSegment",
     "SourceMeta",
+    "TargetDurationPreset",
     "ThumbnailConfig",
     "TimeLockPlan",
     "VIRALLS_AI_MODEL",
@@ -90,6 +94,7 @@ __all__ = [
     "sanitize_viralls_beats",
     "save_viralls_project",
     "scan_channel_or_search",
+    "select_story_segments",
     "slugify_viralls",
     "synthesize_viralls_beats",
     "viralls_project_dir",

@@ -36,7 +36,31 @@ ImpactFx = Literal[
     "slow_mo_twist",
 ]
 CalloutRevealMode = Literal["tease_then_reveal", "direct_highlight", "off"]
+TargetDurationPreset = Literal["short_45s", "standard_65s", "story_100s"]
 ThumbnailPreset = Literal["red_spotlight", "split_contrast", "editorial_hook"]
+
+
+def pacing_budget_for_beats(
+    beat_count: int,
+    preset: TargetDurationPreset = "standard_65s",
+) -> tuple[int, int]:
+    """Trả về `(max_intensity_5, max_freeze_red_callout)` tương ứng độ dài dự án."""
+    if beat_count <= 8 or preset == "short_45s":
+        return (MAX_INTENSITY_FIVE_BEATS, MAX_FREEZE_CALLOUT_BEATS)
+    if preset == "story_100s":
+        return (4, 2)
+    return (3, 2)
+
+
+class SelectedSegment(BaseModel):
+    """Một phân đoạn trích từ video nguồn dài và ánh xạ sang mốc cục bộ trên `source.mp4`."""
+
+    orig_start: float = Field(ge=0.0)
+    orig_end: float = Field(ge=0.0)
+    local_start: float = Field(ge=0.0)
+    local_end: float = Field(ge=0.0)
+    chapter_title: str = ""
+    reason: str = ""
 
 
 def now_iso() -> str:
@@ -66,8 +90,10 @@ class SourceMeta(BaseModel):
     channel_handle: str = ""
     original_title: str = ""
     duration_sec: float = Field(default=0.0, ge=0.0)
+    original_duration_sec: float = Field(default=0.0, ge=0.0)
     section_start: float | None = Field(default=None, ge=0.0)
     section_end: float | None = Field(default=None, ge=0.0)
+    selected_segments: list[SelectedSegment] = Field(default_factory=list)
     auto_cleanup_source: bool = True
     transcript: str = ""
     source_has_speech: bool = False
@@ -99,6 +125,7 @@ class VirallsStyle(BaseModel):
     include_outro: bool = True
     mute_source_on_vo: bool = True
     callout_reveal_mode: CalloutRevealMode = "tease_then_reveal"
+    target_duration_preset: TargetDurationPreset = "standard_65s"
 
     @field_validator("credit_label")
     @classmethod
@@ -191,6 +218,7 @@ class IngestResult(BaseModel):
     chapters: list[dict[str, Any]] = Field(default_factory=list)
     heatmap: list[dict[str, Any]] = Field(default_factory=list)
     downloaded_section: tuple[float, float] | None = None
+    selected_segments: list[SelectedSegment] = Field(default_factory=list)
     evicted_cache_files: list[str] = Field(default_factory=list)
 
 

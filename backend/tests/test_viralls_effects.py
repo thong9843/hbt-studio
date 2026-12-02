@@ -9,8 +9,10 @@ from hbt.viralls.effects import (
     VirallsOverlayBank,
     apply_zoom_and_shake,
     compose_frame_layout,
+    compose_frame_with_camera,
     compute_effect_transform,
     compute_safe_zone,
+    compute_smart_blur_stage_rect,
     draw_freeze_red_callout,
 )
 from hbt.viralls.models import VirallsStyle
@@ -55,7 +57,7 @@ def test_compose_frame_layout_smart_blur_and_headline_frame() -> None:
 
 
 def test_compute_effect_transform_punch_freeze_push_and_slowmo() -> None:
-    # slow_push_in: tăng đều 1.00 -> 1.12
+    # slow_push_in: tăng đều 1.00 -> 1.26
     s0, *_ = compute_effect_transform(
         "slow_push_in",
         local_t=0.0,
@@ -72,9 +74,9 @@ def test_compute_effect_transform_punch_freeze_push_and_slowmo() -> None:
         fps=60,
         width=1080,
     )
-    assert s0 == 1.0 and abs(s1 - 1.12) < 1e-3
+    assert s0 == 1.0 and abs(s1 - 1.26) < 1e-3
 
-    # punch_zoom_shake: tại impact_t bật 1.24 + shake != 0, sau đó hạ về 1.12
+    # punch_zoom_shake: tại impact_t bật 1.38 + shake != 0, sau đó hạ về 1.20
     sp, dx, dy, _, _ = compute_effect_transform(
         "punch_zoom_shake",
         local_t=1.0,
@@ -83,7 +85,7 @@ def test_compute_effect_transform_punch_freeze_push_and_slowmo() -> None:
         fps=60,
         width=1080,
     )
-    assert abs(sp - 1.24) < 1e-3
+    assert abs(sp - 1.38) < 1e-3
     assert abs(dx) > 0 and abs(dy) > 0
     sp_after, dx_after, dy_after, _, _ = compute_effect_transform(
         "punch_zoom_shake",
@@ -93,7 +95,7 @@ def test_compute_effect_transform_punch_freeze_push_and_slowmo() -> None:
         fps=60,
         width=1080,
     )
-    assert abs(sp_after - 1.12) < 1e-3
+    assert abs(sp_after - 1.20) < 1e-3
     assert (dx_after, dy_after) == (0, 0)
 
     # freeze_red_callout: 3 frame đầu có flash trắng
@@ -183,3 +185,47 @@ def test_draw_freeze_red_callout_empty_text_renders_plain_circle_without_label()
     white_text_mask = (arr[..., 0] > 235) & (arr[..., 1] > 235) & (arr[..., 2] > 235)
     assert int(dark_box_mask.sum()) == 0
     assert int(white_text_mask.sum()) == 0
+
+
+def test_v5_balanced_16_9_framing_and_offcenter_focus_projection() -> None:
+    sx, sy, stg_w, stg_h = compute_smart_blur_stage_rect(1080, 1920, 16.0 / 9.0)
+    assert (sx, stg_w) == (0, 1080)
+    assert stg_h == 900  # ~46.9% chiều cao 1920
+    assert sy == 430
+
+    style = VirallsStyle(credit_label="Credit: @MartiniOfficial")
+    bank = VirallsOverlayBank(style, width=1080, height=1920, src_aspect=16.0 / 9.0)
+    safe_l, safe_t, safe_r, safe_b = bank.safe_zone
+    assert safe_t <= bank.credit_xy[1] < sy
+    assert sy + stg_h < bank._karaoke_bottom_y <= safe_b
+
+    # Tạo ảnh 16:9 960x540 với ô vàng đánh dấu tại góc dưới-trái focus_xy=(0.15, 0.85)
+    src = np.full((540, 960, 3), 30, dtype=np.uint8)
+    src[435:485, 115:175] = (250, 220, 40)
+
+    canvas, proj_focus = compose_frame_with_camera(
+        src,
+        width=540,
+        height=960,
+        frame_layout="smart_blur",
+        focus_xy=(0.15, 0.85),
+        scale=1.22,
+    )
+    assert canvas.size == (540, 960)
+    drawn = draw_freeze_red_callout(
+        canvas,
+        focus_xy=proj_focus,
+        callout_text="",
+        progress=1.0,
+        safe_zone=compute_safe_zone(540, 960),
+    )
+    arr = np.asarray(drawn)
+    # Tâm vòng đỏ sau chiếu phải khớp chính xác ô vàng (sai số <= 40px theo bán kính vòng)
+    yellow_mask = (arr[..., 0] >= 200) & (arr[..., 1] >= 180) & (arr[..., 2] <= 80)
+    red_mask = (arr[..., 0] >= 220) & (arr[..., 1] <= 90) & (arr[..., 2] <= 90)
+    assert int(yellow_mask.sum()) > 100
+    assert int(red_mask.sum()) > 100
+    ry, rx = np.where(red_mask)
+    yy, yx = np.where(yellow_mask)
+    assert abs(float(rx.mean()) - float(yx.mean())) < 35.0
+    assert abs(float(ry.mean()) - float(yy.mean())) < 35.0

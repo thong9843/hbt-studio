@@ -559,8 +559,8 @@ def align_viralls_karaoke(
             disp = clean_display_token(tok["disp"]).strip()
             if not disp:
                 continue
-            c_st = max(beat.timeline_start, min(beat.timeline_end - 0.06, float(st)))
-            c_et = max(c_st + 0.04, min(beat.timeline_end - 0.02, float(et)))
+            c_st = max(beat.timeline_start, min(beat.timeline_end - 0.08, float(st)))
+            c_et = max(c_st + 0.04, min(beat.timeline_end - 0.04, float(et)))
             words_out.append(
                 KaraokeWord(
                     text=disp,

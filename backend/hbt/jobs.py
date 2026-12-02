@@ -2091,6 +2091,7 @@ class JobManager:
         reference_urls: list[str] | None = None,
         callout_reveal_mode: str = "tease_then_reveal",
         mute_source_on_vo: bool = True,
+        target_duration_preset: str = "standard_65s",
     ) -> Job:
         """Đưa job tạo dự án Viralls (Ingest + Vision Director) vào hàng đợi chung."""
         clean_url = (url or "").strip()
@@ -2125,6 +2126,7 @@ class JobManager:
             "reference_urls": clean_refs,
             "callout_reveal_mode": callout_reveal_mode,
             "mute_source_on_vo": bool(mute_source_on_vo),
+            "target_duration_preset": target_duration_preset or "standard_65s",
         }
         job._progress(
             3.0,
@@ -2157,6 +2159,7 @@ class JobManager:
         ]
         callout_reveal_mode = str(opts.get("callout_reveal_mode") or "tease_then_reveal")
         mute_source_on_vo = bool(opts.get("mute_source_on_vo", True))
+        target_duration_preset = str(opts.get("target_duration_preset") or "standard_65s")
         ws = self.storage.workspace_dir
         pdir = viralls_project_dir(ws, job.slug)
         pdir.mkdir(parents=True, exist_ok=True)
@@ -2165,7 +2168,12 @@ class JobManager:
             with cancel.use_token(job.token):
                 job.token.check()
                 job._progress(10.0, "Tải nguồn", "Đang tải video nguồn & trích thoại Whisper...")
-                ing = ingest_source(url, pdir, workspace_dir=ws)
+                ing = ingest_source(
+                    url,
+                    pdir,
+                    workspace_dir=ws,
+                    target_duration_preset=target_duration_preset,  # type: ignore[arg-type]
+                )
                 job.token.check()
 
                 eff_transcript = (ing.transcript or ing.source_meta.transcript or "").strip()
@@ -2192,6 +2200,7 @@ class JobManager:
                     reference_urls=reference_urls,
                     callout_reveal_mode=callout_reveal_mode,  # type: ignore[arg-type]
                     mute_source_on_vo=mute_source_on_vo,
+                    target_duration_preset=target_duration_preset,  # type: ignore[arg-type]
                     allow_offline_fallback=True,
                 )
                 job.token.check()
@@ -2207,6 +2216,7 @@ class JobManager:
                         voice_id=voice_id or "adam_bua",
                         mute_source_on_vo=mute_source_on_vo,
                         callout_reveal_mode=callout_reveal_mode,  # type: ignore[arg-type]
+                        target_duration_preset=target_duration_preset,  # type: ignore[arg-type]
                     ),
                     beats=script_res.beats,
                     thumbnail=script_res.thumbnail,

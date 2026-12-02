@@ -360,6 +360,7 @@ class VirallsOverlayBank:
         width: int,
         height: int,
         brand_dir: Path | None = None,
+        src_aspect: float | None = None,
     ) -> None:
         self.width = width
         self.height = height
@@ -378,11 +379,27 @@ class VirallsOverlayBank:
         self.credit_badge = build_credit_badge_rgba(
             style.credit_label, width=width, max_width=max_badge_w
         )
-        badge_y = (
-            safe_t + self.headline_bar.height + max(8, int(round(12 * s)))
-            if self.headline_bar is not None
-            else safe_t + max(8, int(round(10 * s)))
+        is_landscape_blur = (
+            style.frame_layout == "smart_blur" and src_aspect is not None and src_aspect > 1.25
         )
+        if is_landscape_blur:
+            _, stg_y, _, stg_h = compute_smart_blur_stage_rect(width, height, src_aspect or 1.777)
+            badge_y = max(
+                safe_t + max(4, int(round(6 * s))),
+                stg_y - self.credit_badge.height - max(8, int(round(16 * s))),
+            )
+            karaoke_bottom_y = min(
+                safe_b - max(8, int(round(12 * s))),
+                stg_y + stg_h + max(44, int(round(135 * s))),
+            )
+        else:
+            badge_y = (
+                safe_t + self.headline_bar.height + max(8, int(round(12 * s)))
+                if self.headline_bar is not None
+                else safe_t + max(8, int(round(10 * s)))
+            )
+            karaoke_bottom_y = safe_b - max(18, int(round(28 * s)))
+
         self.credit_xy = (safe_l + max(4, int(round(8 * s))), badge_y)
 
         self.watermark = _load_brand_watermark_patch(width=width, brand_dir=brand_dir)
@@ -405,7 +422,7 @@ class VirallsOverlayBank:
         self._last_karaoke_pill: Image.Image | None = None
         self._karaoke_max_w = max(160, (safe_r - safe_l) - int(round(16 * s)))
         self._karaoke_center_x = (safe_l + safe_r) // 2
-        self._karaoke_bottom_y = safe_b - max(18, int(round(28 * s)))
+        self._karaoke_bottom_y = karaoke_bottom_y
 
     def get_karaoke_overlay(
         self,
@@ -442,6 +459,169 @@ class VirallsOverlayBank:
         return pill, (px, py)
 
 
+def compute_smart_blur_stage_rect(
+    width: int,
+    height: int,
+    src_aspect: float,
+) -> tuple[int, int, int, int]:
+    """Tính khung hiển thị chính `(x, y, w, h)` cân đối cho nguồn 9:16 và nguồn ngang 16:9."""
+    dst_aspect = width / max(1, height)
+    if abs(src_aspect - dst_aspect) <= 0.08:
+        return (0, 0, width, height)
+    if src_aspect > 1.25:
+        sy = height / 1920.0
+        stage_h = max(64, int(round(900.0 * sy)))  # ~47% chiều cao, tỉ lệ ~1.20:1
+        stage_y = max(0, int(round(430.0 * sy)))
+        return (0, stage_y, width, min(height - stage_y, stage_h))
+    fg_h = min(int(round(height * 0.65)), max(64, int(round(width / max(0.25, src_aspect)))))
+    return (0, max(0, (height - fg_h) // 2), width, fg_h)
+
+
+def crop_source_viewport_and_project(
+    src_img: Image.Image,
+    *,
+    stage_rect: tuple[int, int, int, int],
+    canvas_size: tuple[int, int],
+    focus_xy: tuple[float, float] = (0.5, 0.5),
+    scale: float = 1.0,
+    dx: int = 0,
+    dy: int = 0,
+    resample: Image.Resampling = Image.Resampling.BILINEAR,
+) -> tuple[Image.Image, tuple[float, float]]:
+    """Crop viewport trực tiếp trên ảnh nguồn quanh `focus_xy` và chiếu tọa độ lên canvas 9:16."""
+    sw, sh = src_img.size
+    sx, sy, stg_w, stg_h = stage_rect
+    cw, ch = canvas_size
+    stg_aspect = stg_w / max(1, stg_h)
+
+    if (sw / max(1, sh)) >= stg_aspect:
+        base_h = float(sh)
+        base_w = float(sh) * stg_aspect
+    else:
+        base_w = float(sw)
+        base_h = float(sw) / stg_aspect
+
+    eff_scale = max(1.0, float(scale))
+    crop_w = max(16.0, min(float(sw), base_w / eff_scale))
+    crop_h = max(16.0, min(float(sh), base_h / eff_scale))
+
+    fx = max(0.0, min(1.0, float(focus_xy[0])))
+    fy = max(0.0, min(1.0, float(focus_xy[1])))
+    fcx = fx * sw
+    fcy = fy * sh
+
+    dx_src = float(dx) * (crop_w / max(1.0, float(stg_w)))
+    dy_src = float(dy) * (crop_h / max(1.0, float(stg_h)))
+    x0 = max(0.0, min(float(sw) - crop_w, fcx - crop_w * 0.5 - dx_src))
+    y0 = max(0.0, min(float(sh) - crop_h, fcy - crop_h * 0.5 - dy_src))
+
+    ix0 = max(0, min(sw - 16, int(round(x0))))
+    iy0 = max(0, min(sh - 16, int(round(y0))))
+    ix1 = min(sw, max(ix0 + 16, int(round(x0 + crop_w))))
+    iy1 = min(sh, max(iy0 + 16, int(round(y0 + crop_h))))
+
+    cropped = src_img.crop((ix0, iy0, ix1, iy1))
+    stage_img = cropped.resize((max(2, stg_w), max(2, stg_h)), resample)
+    cropped.close()
+
+    rel_x = (fcx - ix0) / max(1.0, float(ix1 - ix0))
+    rel_y = (fcy - iy0) / max(1.0, float(iy1 - iy0))
+    proj_nx = max(0.02, min(0.98, (sx + rel_x * stg_w) / max(1.0, float(cw))))
+    proj_ny = max(0.02, min(0.98, (sy + rel_y * stg_h) / max(1.0, float(ch))))
+    return stage_img, (round(proj_nx, 4), round(proj_ny, 4))
+
+
+def compose_frame_with_camera(
+    src_rgb: np.ndarray,
+    *,
+    width: int,
+    height: int,
+    frame_layout: FrameLayout,
+    headline_bar: Image.Image | None = None,
+    headline_y: int = 200,
+    focus_xy: tuple[float, float] = (0.5, 0.5),
+    scale: float = 1.0,
+    dx: int = 0,
+    dy: int = 0,
+) -> tuple[Image.Image, tuple[float, float]]:
+    """Dựng 1 khung 9:16 kèm camera viewport trên ảnh nguồn + trả tọa độ `focus_xy` đã chiếu."""
+    src_img = Image.fromarray(src_rgb, mode="RGB")
+    sw, sh = src_img.size
+    src_aspect = sw / max(1, sh)
+
+    if frame_layout == "headline_frame":
+        canvas = Image.new("RGB", (width, height), BRAND_DARK_HEX)
+        top_bound = headline_y + (headline_bar.height if headline_bar is not None else 0) + 12
+        bottom_bound = int(round(height * 0.78))
+        avail_w = width
+        avail_h = max(120, bottom_bound - top_bound)
+        fg_scale = min(avail_w / max(1, sw), avail_h / max(1, sh))
+        fg_w = max(2, int(round(sw * fg_scale)))
+        fg_h = max(2, int(round(sh * fg_scale)))
+        stage_rect = ((width - fg_w) // 2, top_bound + (avail_h - fg_h) // 2, fg_w, fg_h)
+        fg, proj_focus = crop_source_viewport_and_project(
+            src_img,
+            stage_rect=stage_rect,
+            canvas_size=(width, height),
+            focus_xy=focus_xy,
+            scale=scale,
+            dx=dx,
+            dy=dy,
+        )
+        src_img.close()
+        canvas.paste(fg, (stage_rect[0], stage_rect[1]))
+        fg.close()
+        if headline_bar is not None:
+            canvas.paste(headline_bar, (0, headline_y), headline_bar)
+        return canvas, proj_focus
+
+    stage_rect = compute_smart_blur_stage_rect(width, height, src_aspect)
+    sx, sy, stg_w, stg_h = stage_rect
+    if stage_rect == (0, 0, width, height):
+        out_crop, proj_focus = crop_source_viewport_and_project(
+            src_img,
+            stage_rect=stage_rect,
+            canvas_size=(width, height),
+            focus_xy=focus_xy,
+            scale=scale,
+            dx=dx,
+            dy=dy,
+        )
+        src_img.close()
+        return out_crop, proj_focus
+
+    # Nền mờ mượt nhẹ ấm ở kích thước nhỏ (O(1) RAM) trước khi upscale lên 1080x1920
+    bg_small = src_img.resize((72, 128), Image.Resampling.BILINEAR)
+    bg_blurred = bg_small.filter(ImageFilter.GaussianBlur(radius=6))
+    bg_small.close()
+    warm_tint = Image.new("RGB", (72, 128), (18, 15, 16))
+    bg_toned = Image.blend(bg_blurred, warm_tint, 0.28)
+    bg_blurred.close()
+    warm_tint.close()
+    canvas = bg_toned.resize((width, height), Image.Resampling.BILINEAR)
+    bg_toned.close()
+
+    fg, proj_focus = crop_source_viewport_and_project(
+        src_img,
+        stage_rect=stage_rect,
+        canvas_size=(width, height),
+        focus_xy=focus_xy,
+        scale=scale,
+        dx=dx,
+        dy=dy,
+    )
+    src_img.close()
+    draw = ImageDraw.Draw(canvas)
+    border_pad = max(2, int(round(3 * (width / 1080.0))))
+    draw.rectangle(
+        (max(0, sx), max(0, sy - border_pad), width, min(height, sy + stg_h + border_pad)),
+        fill=(12, 14, 20),
+    )
+    canvas.paste(fg, (sx, sy))
+    fg.close()
+    return canvas, proj_focus
+
+
 def compose_frame_layout(
     src_rgb: np.ndarray,
     *,
@@ -450,61 +630,24 @@ def compose_frame_layout(
     frame_layout: FrameLayout,
     headline_bar: Image.Image | None = None,
     headline_y: int = 200,
+    focus_xy: tuple[float, float] = (0.5, 0.5),
+    scale: float = 1.0,
+    dx: int = 0,
+    dy: int = 0,
 ) -> Image.Image:
     """Dựng 1 khung 9:16 theo `smart_blur` hoặc `headline_frame` từ mảng RGB nguồn."""
-    src_img = Image.fromarray(src_rgb, mode="RGB")
-    sw, sh = src_img.size
-    src_aspect = sw / max(1, sh)
-    dst_aspect = width / max(1, height)
-
-    if frame_layout == "headline_frame":
-        canvas = Image.new("RGB", (width, height), BRAND_DARK_HEX)
-        top_bound = headline_y + (headline_bar.height if headline_bar is not None else 0) + 12
-        bottom_bound = int(round(height * 0.78))
-        avail_w = width
-        avail_h = max(120, bottom_bound - top_bound)
-        scale = min(avail_w / max(1, sw), avail_h / max(1, sh))
-        fg_w = max(2, int(round(sw * scale)))
-        fg_h = max(2, int(round(sh * scale)))
-        fg = src_img.resize((fg_w, fg_h), Image.Resampling.BILINEAR)
-        src_img.close()
-        canvas.paste(fg, ((width - fg_w) // 2, top_bound + (avail_h - fg_h) // 2))
-        fg.close()
-        if headline_bar is not None:
-            canvas.paste(headline_bar, (0, headline_y), headline_bar)
-        return canvas
-
-    # smart_blur: nguồn đã 9:16 (~0.5625) -> lấp đầy sạch; khác tỉ lệ -> nền mờ + clip nét
-    if abs(src_aspect - dst_aspect) <= 0.08:
-        scale = max(width / max(1, sw), height / max(1, sh))
-        rw = max(width, int(round(sw * scale)))
-        rh = max(height, int(round(sh * scale)))
-        resized = src_img.resize((rw, rh), Image.Resampling.BILINEAR)
-        src_img.close()
-        x0 = max(0, (rw - width) // 2)
-        y0 = max(0, (rh - height) // 2)
-        out_crop = resized.crop((x0, y0, x0 + width, y0 + height))
-        resized.close()
-        return out_crop
-
-    # Downscale nhỏ -> GaussianBlur -> upscale mượt (nhẹ CPU i5-10400)
-    bg_small = src_img.resize((72, 128), Image.Resampling.BILINEAR)
-    bg_blurred = bg_small.filter(ImageFilter.GaussianBlur(radius=5))
-    bg_small.close()
-    canvas = bg_blurred.resize((width, height), Image.Resampling.BILINEAR)
-    bg_blurred.close()
-
-    fg_scale = min(width / max(1, sw), int(round(height * 0.72)) / max(1, sh))
-    fg_w = max(2, int(round(sw * fg_scale)))
-    fg_h = max(2, int(round(sh * fg_scale)))
-    fg = src_img.resize((fg_w, fg_h), Image.Resampling.BILINEAR)
-    src_img.close()
-    px = (width - fg_w) // 2
-    py = (height - fg_h) // 2
-    draw = ImageDraw.Draw(canvas)
-    draw.rectangle((max(0, px - 3), max(0, py - 3), px + fg_w + 3, py + fg_h + 3), fill=(0, 0, 0))
-    canvas.paste(fg, (px, py))
-    fg.close()
+    canvas, _ = compose_frame_with_camera(
+        src_rgb,
+        width=width,
+        height=height,
+        frame_layout=frame_layout,
+        headline_bar=headline_bar,
+        headline_y=headline_y,
+        focus_xy=focus_xy,
+        scale=scale,
+        dx=dx,
+        dy=dy,
+    )
     return canvas
 
 
@@ -525,7 +668,7 @@ def compute_effect_transform(
 
     if impact_fx == "slow_push_in":
         ease = 0.5 - 0.5 * math.cos(math.pi * p)
-        return (round(1.0 + 0.12 * ease, 4), 0, 0, 0.35, 0.0)
+        return (round(1.0 + 0.26 * ease, 4), 0, 0, 0.32, 0.0)
 
     if impact_fx == "punch_zoom_shake":
         impact_t = dur * max(0.0, min(1.0, float(impact_offset_ratio)))
@@ -535,7 +678,7 @@ def compute_effect_transform(
         settle_s = 0.42
         u = min(1.0, dt / settle_s)
         ease_out = 1.0 - (1.0 - u) ** 3
-        scale = 1.24 - 0.12 * ease_out  # 1.24 -> 1.12
+        scale = 1.38 - 0.18 * ease_out  # 1.38 -> 1.20
         frame_after = int(round(dt * max(1, fps)))
         dx = dy = 0
         if 0 <= frame_after < 5:
@@ -547,7 +690,7 @@ def compute_effect_transform(
 
     if impact_fx == "freeze_red_callout":
         if not is_frozen:
-            return (round(1.0 + 0.04 * p, 4), 0, 0, 0.15, 0.0)
+            return (round(1.0 + 0.08 * p, 4), 0, 0, 0.15, 0.0)
         frame_in_freeze = int(round(max(0.0, freeze_elapsed_s) * max(1, fps)))
         flash = 0.0
         if frame_in_freeze == 0:
@@ -556,10 +699,10 @@ def compute_effect_transform(
             flash = 0.24
         elif frame_in_freeze == 2:
             flash = 0.10
-        return (1.06, 0, 0, 0.38, flash)
+        return (1.18, 0, 0, 0.38, flash)
 
     if impact_fx == "slow_mo_twist":
-        return (round(1.0 + 0.05 * p, 4), 0, 0, round(0.18 + 0.32 * p, 3), 0.0)
+        return (round(1.0 + 0.12 * p, 4), 0, 0, round(0.18 + 0.32 * p, 3), 0.0)
 
     return (1.0, 0, 0, 0.0, 0.0)
 
@@ -713,13 +856,17 @@ def _compute_decode_size(
     target_h: int,
     frame_layout: FrameLayout,
 ) -> tuple[int, int]:
-    """Tính kích thước decode chẵn từ nguồn để pipeline NumPy nhanh và nhẹ RAM."""
+    """Giữ độ phân giải cao ở nguồn ngang để viewport zoom 1.26x–1.38x sắc nét tuyệt đối."""
     sw = max(2, src_w)
     sh = max(2, src_h)
-    if frame_layout == "smart_blur" and abs((sw / sh) - (target_w / target_h)) <= 0.08:
+    src_aspect = sw / sh
+    if frame_layout == "smart_blur" and abs(src_aspect - (target_w / target_h)) <= 0.08:
         scale = max(target_w / sw, target_h / sh)
+    elif frame_layout == "smart_blur" and src_aspect > 1.25:
+        _, _, _, stg_h = compute_smart_blur_stage_rect(target_w, target_h, src_aspect)
+        scale = min(1.0, (stg_h * 1.25) / sh)
     elif frame_layout == "headline_frame":
-        scale = min(target_w / sw, (target_h * 0.72) / sh)
+        scale = min(1.0, max(target_w / sw, (target_h * 0.72) / sh))
     else:
         scale = min(target_w / sw, (target_h * 0.74) / sh)
     dw = max(2, int(round(sw * scale / 2)) * 2)
@@ -752,7 +899,13 @@ def render_viralls_video_stream(
     dec_w, dec_h = _compute_decode_size(src_w, src_h, width, height, style.frame_layout)
     frame_bytes = dec_w * dec_h * 3
 
-    bank = VirallsOverlayBank(style, width=width, height=height, brand_dir=brand_dir)
+    bank = VirallsOverlayBank(
+        style,
+        width=width,
+        height=height,
+        brand_dir=brand_dir,
+        src_aspect=src_w / max(1, src_h),
+    )
     target_total = (
         min(plan.total_duration_sec, float(max_duration_sec))
         if max_duration_sec is not None
@@ -905,14 +1058,6 @@ def render_viralls_video_stream(
                     local_t = f_idx / float(fps)
                     global_t = (emitted_frames + f_idx) / float(fps)
 
-                    frame_img = compose_frame_layout(
-                        cur_rgb,
-                        width=width,
-                        height=height,
-                        frame_layout=style.frame_layout,
-                        headline_bar=bank.headline_bar,
-                        headline_y=bank.headline_y,
-                    )
                     scale_v, dx, dy, vig_s, flash_a = compute_effect_transform(
                         beat.impact_fx,
                         local_t=local_t,
@@ -923,10 +1068,15 @@ def render_viralls_video_stream(
                         is_frozen=in_freeze,
                         freeze_elapsed_s=freeze_elapsed,
                     )
-                    frame_img = apply_zoom_and_shake(
-                        frame_img,
-                        scale=scale_v,
+                    frame_img, projected_focus = compose_frame_with_camera(
+                        cur_rgb,
+                        width=width,
+                        height=height,
+                        frame_layout=style.frame_layout,
+                        headline_bar=bank.headline_bar,
+                        headline_y=bank.headline_y,
                         focus_xy=beat.focus_xy,
+                        scale=scale_v,
                         dx=dx,
                         dy=dy,
                     )
@@ -941,7 +1091,7 @@ def render_viralls_video_stream(
                         prog = (f_idx - freeze_start_idx) / max(1.0, float(freeze_count - 1))
                         drawn_freeze = draw_freeze_red_callout(
                             frame_img,
-                            focus_xy=beat.focus_xy,
+                            focus_xy=projected_focus,
                             callout_text=beat.callout_text,
                             progress=prog,
                             safe_zone=bank.safe_zone,
