@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import wave
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -173,18 +174,21 @@ def _extract_source_beat_audio_48k(
     speed_factor: float,
     gain: float,
     tmp_wav: Path,
+    low_speech_cut: bool = False,
 ) -> np.ndarray:
     span = max(0.05, src_end - src_start)
     spd = max(0.4, min(2.0, float(speed_factor)))
-    if spd < 0.5:
+    tempo = f"atempo=0.5,atempo={spd / 0.5:.4f}" if spd < 0.5 else f"atempo={spd:.4f}"
+    if low_speech_cut:
         af = (
-            f"atempo=0.5,atempo={spd / 0.5:.4f},"
-            f"volume={gain:.5f},aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
+            f"{tempo},highpass=f=120,lowpass=f=3800,"
+            f"equalizer=f=1400:t=q:w=1.0:g=-14,volume=-32dB,"
+            f"aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
         )
     else:
         af = (
-            f"atempo={spd:.4f},"
-            f"volume={gain:.5f},aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
+            f"{tempo},volume={gain:.5f},"
+            f"aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
         )
     run_ffmpeg_low_prio(
         [
@@ -280,6 +284,7 @@ def build_viralls_master_audio(
     workspace_dir: Path | None = None,
     allow_online_assets: bool = False,
     record_bgm_usage: bool = False,
+    mute_source_on_vo: bool = True,
 ) -> tuple[Path, Path, float | None]:
     """Dựng `viralls_voice_full.wav` + trộn OrigAudio/SFX/BGM (-14 LUFS) -> `master_audio`."""
     bdir = Path(build_dir)
@@ -304,7 +309,11 @@ def build_viralls_master_audio(
         for beat in plan.beats:
             if beat.orig_audio_mode == "mute":
                 continue
-            gain = 1.0 if beat.orig_audio_mode == "pause_listen" else 0.0794  # -22 dB
+            has_vo = beat.voice_wav_path is not None or bool((beat.voice or "").strip())
+            if mute_source_on_vo and beat.orig_audio_mode != "pause_listen" and has_vo:
+                continue
+            is_pause = beat.orig_audio_mode == "pause_listen"
+            gain = 1.0 if is_pause else 0.0251  # -32 dB nền môi trường
             tmp_orig = bdir / f"orig_{beat.beat_id}.wav"
             try:
                 clip = _extract_source_beat_audio_48k(
@@ -314,6 +323,7 @@ def build_viralls_master_audio(
                     speed_factor=beat.speed_factor,
                     gain=gain,
                     tmp_wav=tmp_orig,
+                    low_speech_cut=not is_pause,
                 )
                 s0 = int(round(beat.timeline_start * MASTER_SR))
                 max_n = int(round(beat.duration_sec * MASTER_SR))
@@ -695,8 +705,22 @@ def render_viralls(
     allow_online_assets: bool = False,
     source_path_override: Path | None = None,
     generate_packaging: bool = True,
+    on_progress: Callable[[float, str, str], None] | None = None,
+    cancel_token: Any | None = None,
 ) -> VirallsRenderResult:
     """Pipeline hoàn chỉnh Viralls: TTS TimeLock -> Preflight -> Audio -> 60fps/30fps Render."""
+
+    def _check_cancel() -> None:
+        if cancel_token is not None:
+            cancel_token.check()
+
+    def _notify(pct: float, stage: str, msg: str) -> None:
+        if on_progress is not None:
+            on_progress(pct, stage, msg)
+
+    _check_cancel()
+    _notify(2.0, "TTS", "Đang chuẩn bị dữ liệu dựng Viralls...")
+
     pdir = Path(project_dir)
     build_dir = pdir / "build"
     renders_dir = pdir / "renders"
@@ -717,6 +741,8 @@ def render_viralls(
     src_dur = src_info.duration_s if src_info.duration_s > 0.0 else project.source.duration_sec
 
     # 1. VieNeu-TTS từng beat + Audio-Video Time Lock
+    _check_cancel()
+    _notify(8.0, "TTS", "Đang sinh giọng đọc VieNeu-TTS từng beat...")
     tts_res, used_fallback_tts = synthesize_viralls_beats(
         project.beats,
         build_dir / "tts",
@@ -727,6 +753,8 @@ def render_viralls(
         allow_fallback=not strict_tts,
         strict_tts=strict_tts,
     )
+    _check_cancel()
+    _notify(18.0, "Time-Lock", "Đang khóa nhịp Audio-Video Time Lock...")
     voice_durations = {bid: dur for bid, (_p, dur) in tts_res.items()}
     voice_wavs = {bid: p for bid, (p, _d) in tts_res.items()}
     plan = build_timelock_plan(
@@ -740,6 +768,8 @@ def render_viralls(
     )
 
     # 2. Preflight Gate & Storyboard 1 trang
+    _check_cancel()
+    _notify(26.0, "Preflight", "Đang kiểm định PreflightGate & dựng Storyboard...")
     preflight = run_viralls_preflight(project, src_path, plan, out_dir=pdir)
     if not preflight.ok:
         err_msgs = "; ".join(
@@ -748,6 +778,8 @@ def render_viralls(
         raise ValueError(f"VirallsPreflightGate chặn xuất: {err_msgs}")
 
     # 3. Unified Audio Director (-14 LUFS) + Whisper Karaoke
+    _check_cancel()
+    _notify(36.0, "Whisper", "Đang trộn âm -14 LUFS & căn chỉnh phụ đề Whisper...")
     is_preview = mode == "preview"
     voice_full_wav, master_wav, lufs_val = build_viralls_master_audio(
         plan,
@@ -758,6 +790,7 @@ def render_viralls(
         workspace_dir=ws,
         allow_online_assets=allow_online_assets,
         record_bgm_usage=not is_preview,
+        mute_source_on_vo=project.style.mute_source_on_vo,
     )
     phrases, align_src, align_reason = align_viralls_karaoke(
         plan,
@@ -767,6 +800,8 @@ def render_viralls(
     )
 
     # 4. Render Video Stream (NumPy + Pillow -> libx264 clamp)
+    _check_cancel()
+    _notify(52.0, "Render", f"Đang dựng khung hình {mode} ({30 if is_preview else 60}fps)...")
     out_w, out_h, fps = (540, 960, 30) if is_preview else (1080, 1920, 60)
     max_dur = 10.0 if is_preview else None
     raw_video_mp4 = build_dir / f"video_only_{mode}.mp4"
@@ -784,6 +819,8 @@ def render_viralls(
     )
 
     # 5. Mux Video + Master Audio (-c:v copy) + Outro (nếu Final & include_outro)
+    _check_cancel()
+    _notify(80.0, "Render", "Đang ghép âm thanh 48kHz & Outro...")
     body_dur = min(plan.total_duration_sec, 10.0) if is_preview else plan.total_duration_sec
     muxed_body = build_dir / f"body_muxed_{mode}.mp4"
     run_ffmpeg_low_prio(
@@ -867,6 +904,8 @@ def render_viralls(
 
     # 6. Xuất Thumbnail Pro (9:16 + 3:2) & Publish Kit (trước khi auto_cleanup xóa source.mp4)
     if not is_preview and generate_packaging:
+        _check_cancel()
+        _notify(88.0, "Packaging", "Đang tạo Thumbnail Pro (9:16 + 3:2) & Publish Kit...")
         try:
             thumb_out = generate_viralls_thumbnails(
                 project,
@@ -891,6 +930,8 @@ def render_viralls(
             extra_warnings.append(f"Không sinh được Publish Kit tự động: {exc}")
 
     # 7. Auto-cleanup source.mp4 khi xuất bản đẹp thành công
+    _check_cancel()
+    _notify(96.0, "Cleanup", "Đang dọn video nguồn tạm...")
     source_cleaned = False
     if (
         not is_preview
@@ -907,6 +948,7 @@ def render_viralls(
     if (pdir / "project.json").is_file() and pdir.parent.name == "viralls":
         save_viralls_project(pdir.parent.parent, project)
 
+    _notify(100.0, "Hoàn tất", "Hoàn tất xuất video Viralls")
     return VirallsRenderResult(
         mode=mode,
         output_path=final_out,

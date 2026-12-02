@@ -59,6 +59,15 @@ import type {
   OnlineTunaItem,
   PuppetSlotKey,
   PuppetStatusResponse,
+  VirallsCalloutRevealMode,
+  VirallsCandidate,
+  VirallsFrameLayout,
+  VirallsNarrativeTone,
+  VirallsPreflightReport,
+  VirallsProjectDetail,
+  VirallsProjectListItem,
+  VirallsProject,
+  VirallsThumbnailPreset,
 } from './types';
 
 const enc = encodeURIComponent;
@@ -611,4 +620,78 @@ export const api = {
       status: PuppetStatusResponse;
     }>('POST', `/asset-hub/stickman/puppet/${enc(slot)}`, { form });
   },
+
+  virallsRadar: (query_or_handle: string, limit = 25) =>
+    apiRequest<{ items: VirallsCandidate[] }>('POST', '/viralls/radar', {
+      json: { query_or_handle, limit },
+    }),
+  listVirallsProjects: () => apiGet<{ items: VirallsProjectListItem[] }>('/viralls/projects'),
+  createVirallsProject: (body: {
+    url: string;
+    slug?: string;
+    frame_layout?: VirallsFrameLayout;
+    narrative_tone?: VirallsNarrativeTone;
+    voice_id?: string;
+    context_notes?: string;
+    reference_urls?: string[];
+    callout_reveal_mode?: VirallsCalloutRevealMode;
+    mute_source_on_vo?: boolean;
+  }) => apiRequest<{ job_id: string; slug: string }>('POST', '/viralls/projects', { json: body }),
+  getVirallsProject: (slug: string) =>
+    apiGet<VirallsProjectDetail>(`/viralls/projects/${enc(slug)}`),
+  saveVirallsProject: (
+    slug: string,
+    body: Partial<
+      Pick<VirallsProject, 'source' | 'style' | 'thumbnail' | 'beats' | 'publish_draft'>
+    >,
+  ) => apiRequest<VirallsProjectDetail>('PUT', `/viralls/projects/${enc(slug)}`, { json: body }),
+  regenerateVirallsScript: (
+    slug: string,
+    body: {
+      narrative_tone?: VirallsNarrativeTone;
+      context_notes?: string;
+      reference_urls?: string[];
+      callout_reveal_mode?: VirallsCalloutRevealMode;
+      mute_source_on_vo?: boolean;
+    },
+  ) =>
+    apiRequest<VirallsProjectDetail>('POST', `/viralls/projects/${enc(slug)}/regenerate-script`, {
+      json: body,
+    }),
+  deleteVirallsProject: (slug: string) =>
+    apiRequest<{ ok: boolean; deleted: string }>('DELETE', `/viralls/projects/${enc(slug)}`),
+  runVirallsPreflight: (slug: string) =>
+    apiRequest<VirallsPreflightReport>('POST', `/viralls/projects/${enc(slug)}/preflight`, {
+      json: {},
+    }),
+  renderVirallsProject: (
+    slug: string,
+    body: { mode: 'preview' | 'final'; generate_packaging?: boolean },
+  ) =>
+    apiRequest<{ job_id: string; slug: string; mode: 'preview' | 'final' }>(
+      'POST',
+      `/viralls/projects/${enc(slug)}/render`,
+      { json: body },
+    ),
+  regenerateVirallsPackaging: (
+    slug: string,
+    body: {
+      hook_text?: string;
+      preset?: VirallsThumbnailPreset;
+      hero_beat_id?: string;
+      focus_xy?: [number, number];
+      regen_publish_kit?: boolean;
+      regen_thumbnails?: boolean;
+      use_llm?: boolean;
+    },
+  ) =>
+    apiRequest<VirallsProjectDetail>('POST', `/viralls/projects/${enc(slug)}/packaging`, {
+      json: body,
+    }),
+  virallsFileUrl: (slug: string, relpath: string) =>
+    `/api/viralls/projects/${enc(slug)}/file/${relpath.replace(/^\/+/, '')}`,
+  virallsBeatFrameUrl: (slug: string, beatId: string, version?: string | number) =>
+    `/api/viralls/projects/${enc(slug)}/beats/${enc(beatId)}/frame.jpg${
+      version !== undefined ? `?v=${enc(String(version))}` : ''
+    }`,
 };

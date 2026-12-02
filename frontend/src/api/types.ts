@@ -209,7 +209,7 @@ export interface JobOutput {
   warnings: string[];
 }
 
-export type StudioEngine = 'core' | 'postv' | 'chatting' | 'stickv';
+export type StudioEngine = 'core' | 'postv' | 'chatting' | 'stickv' | 'viralls';
 
 export interface Job {
   id: string;
@@ -260,7 +260,10 @@ export interface ActiveJob {
     | 'hbt_core_prepare'
     | 'chatting_auto'
     | 'chatting_render'
-    | 'stickv';
+    | 'stickv'
+    | 'viralls'
+    | 'viralls_create'
+    | 'viralls_render';
   mode?: 'preview' | 'final';
   status: JobStatus;
   progress: number;
@@ -993,7 +996,7 @@ export interface UnifiedRenderItem {
   id: string;
   slug: string;
   title: string;
-  engine: 'core' | 'postv' | 'chatting' | 'stickv';
+  engine: 'core' | 'postv' | 'chatting' | 'stickv' | 'viralls';
   duration_sec: number;
   size_mb: number;
   publish_text: string;
@@ -1190,4 +1193,161 @@ export interface CinemaRenderBeatResponse {
   elapsed_ms: number;
   width: number;
   height: number;
+}
+
+export type VirallsNarrativeTone = 'shock_twist' | 'myth_reveal' | 'dramatic_narration';
+export type VirallsFrameLayout = 'smart_blur' | 'headline_frame';
+export type VirallsOrigAudioMode = 'mute' | 'low' | 'pause_listen';
+export type VirallsImpactFx =
+  'none' | 'slow_push_in' | 'punch_zoom_shake' | 'freeze_red_callout' | 'slow_mo_twist';
+export type VirallsThumbnailPreset = 'red_spotlight' | 'split_contrast' | 'editorial_hook';
+export type VirallsCalloutRevealMode = 'tease_then_reveal' | 'direct_highlight' | 'off';
+
+export interface VirallsSourceMeta {
+  url: string;
+  platform: string;
+  video_id: string;
+  channel_name: string;
+  channel_handle: string;
+  original_title: string;
+  duration_sec: number;
+  section_start?: number | null;
+  section_end?: number | null;
+  auto_cleanup_source: boolean;
+  transcript?: string;
+  source_has_speech?: boolean;
+  context_notes?: string;
+  reference_urls?: string[];
+}
+
+export interface VirallsStyle {
+  narrative_tone: VirallsNarrativeTone;
+  frame_layout: VirallsFrameLayout;
+  headline_text: string;
+  credit_label: string;
+  voice_id: string;
+  voice_speed: number;
+  music_mood: string;
+  include_outro: boolean;
+  mute_source_on_vo?: boolean;
+  callout_reveal_mode?: VirallsCalloutRevealMode;
+}
+
+export interface VirallsScriptMeta {
+  used_fallback: boolean;
+  model_used: string;
+  fallback_reason: string;
+}
+
+export interface VirallsBeat {
+  id: string;
+  beat_role: string;
+  intensity: number;
+  src_start: number;
+  src_end: number;
+  voice: string;
+  orig_audio_mode: VirallsOrigAudioMode;
+  impact_fx: VirallsImpactFx;
+  impact_offset_ratio: number;
+  focus_xy: [number, number];
+  callout_text?: string | null;
+  sfx_query?: string | null;
+}
+
+export interface VirallsThumbnailConfig {
+  preset: VirallsThumbnailPreset;
+  hook_text: string;
+  hero_beat_id: string;
+  focus_xy: [number, number];
+}
+
+export interface VirallsProject {
+  slug: string;
+  source: VirallsSourceMeta;
+  style: VirallsStyle;
+  beats: VirallsBeat[];
+  thumbnail: VirallsThumbnailConfig;
+  publish_draft: Record<string, unknown>;
+  script_meta?: VirallsScriptMeta;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VirallsFileFlags {
+  has_source: boolean;
+  has_contact_sheet: boolean;
+  has_preflight: boolean;
+  has_preview: boolean;
+  has_final: boolean;
+  has_publish_kit: boolean;
+  has_thumbnails: boolean;
+}
+
+export interface VirallsProjectListItem {
+  slug: string;
+  title: string;
+  credit_label: string;
+  beat_count: number;
+  duration_sec: number;
+  updated_at: string;
+  files: VirallsFileFlags;
+}
+
+export interface VirallsPackagingInfo {
+  publish_kit: {
+    titles?: string[];
+    description?: string;
+    hashtags?: string[];
+    pinned_comment?: string;
+    thumbnail_hook?: string;
+    references?: string[];
+    source_credit?: string;
+    source_url?: string;
+  } | null;
+  publish_txt: string;
+  cover_9x16_url: string | null;
+  youtube_3x2_url: string | null;
+}
+
+export interface VirallsProjectDetail {
+  project: VirallsProject;
+  files: VirallsFileFlags;
+  packaging: VirallsPackagingInfo;
+  urls: {
+    contact_sheet: string | null;
+    preflight: string | null;
+    preview: string | null;
+    final: string | null;
+  };
+}
+
+export interface VirallsCandidate {
+  video_id: string;
+  url: string;
+  title: string;
+  channel: string;
+  duration: number;
+  duration_sec: number;
+  view_count: number;
+  thumbnail: string;
+  viral_score: number;
+  curiosity_hook: string;
+  reason: string;
+}
+
+export interface VirallsPreflightIssue {
+  level: 'error' | 'warn';
+  code: string;
+  beat_id?: string | null;
+  message: string;
+}
+
+export interface VirallsPreflightReport {
+  ok: boolean;
+  issues: VirallsPreflightIssue[];
+  storyboard_path?: string | null;
+  storyboard_url?: string | null;
+  elapsed_ms: number;
+  beat_count: number;
+  total_duration_sec: number;
 }

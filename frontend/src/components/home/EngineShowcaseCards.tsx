@@ -95,8 +95,31 @@ function StickvArt() {
   );
 }
 
+function VirallsArt() {
+  return (
+    <svg viewBox="0 0 160 64" className="h-14 w-full" fill="none" aria-hidden="true">
+      <rect
+        x="18"
+        y="10"
+        width="38"
+        height="44"
+        rx="6"
+        fill="var(--card)"
+        stroke="var(--border-subtle)"
+      />
+      <rect x="23" y="15" width="28" height="22" rx="3" fill="var(--soft-2)" />
+      <circle cx="37" cy="26" r="6" stroke="var(--brand)" strokeWidth="2" />
+      <circle cx="37" cy="26" r="2" fill="var(--brand)" />
+      <rect x="23" y="41" width="28" height="4" rx="2" fill="var(--brand)" />
+      <rect x="66" y="16" width="70" height="6" rx="3" fill="var(--text)" opacity="0.75" />
+      <rect x="66" y="28" width="54" height="5" rx="2.5" fill="var(--line-input)" />
+      <rect x="66" y="39" width="40" height="5" rx="2.5" fill="var(--soft-2)" />
+    </svg>
+  );
+}
+
 /**
- * 4 Thẻ Động cơ Sáng tạo tối giản cực đoan:
+ * 5 Thẻ Động cơ Sáng tạo tối giản cực đoan:
  * Tên 2 từ + mô tả <= 6 từ + minh họa SVG sắc nét + nút 2 từ.
  */
 export function EngineShowcaseCards() {
@@ -135,12 +158,21 @@ export function EngineShowcaseCards() {
       primary: true,
       art: <StickvArt />,
     },
+    {
+      key: 'viralls',
+      to: '/viralls',
+      title: E.virallsTitle,
+      desc: E.virallsDesc,
+      cta: E.virallsCta,
+      primary: true,
+      art: <VirallsArt />,
+    },
   ];
 
   return (
     <section
-      aria-label="4 Động cơ Sáng tạo"
-      className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
+      aria-label="5 Động cơ Sáng tạo"
+      className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5"
     >
       {cards.map((c) => (
         <div

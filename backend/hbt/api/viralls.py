@@ -1,0 +1,573 @@
+"""Router API cho động cơ thứ 5: Viralls (`/api/viralls/*`)."""
+
+from __future__ import annotations
+
+import json
+import re
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import APIRouter, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from hbt.api.deps import State
+from hbt.config import BRAND_DIR
+from hbt.shared.thumbnail_pro import VIRALLS_3X2_SIZE, generate_thumbnail_pro
+from hbt.storage import BadRequest, Conflict, NotFound, Unprocessable
+from hbt.viralls.ingest import (
+    _count_transcript_words,
+    extract_source_transcript_whisper,
+    scan_channel_or_search,
+)
+from hbt.viralls.models import (
+    CalloutRevealMode,
+    FrameLayout,
+    NarrativeTone,
+    ScriptMeta,
+    SourceMeta,
+    ThumbnailConfig,
+    ThumbnailPreset,
+    VirallsBeat,
+    VirallsProject,
+    VirallsStyle,
+)
+from hbt.viralls.packaging import (
+    _normalize_viralls_hook_text,
+    generate_viralls_publish_kit,
+    generate_viralls_thumbnails,
+)
+from hbt.viralls.preflight import _sample_frame_rgb, run_viralls_preflight
+from hbt.viralls.storage import (
+    delete_viralls_project,
+    list_viralls_projects,
+    load_viralls_project,
+    save_viralls_project,
+    viralls_project_dir,
+)
+from hbt.viralls.vision_director import generate_viralls_script, sanitize_viralls_beats
+
+router = APIRouter(prefix="/viralls", tags=["viralls"])
+
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SOURCE_NAMES = ("source.mp4", "source.mkv", "source.webm")
+
+
+class VirallsRadarBody(BaseModel):
+    query_or_handle: str = Field(min_length=1, max_length=240)
+    limit: int = Field(default=25, ge=1, le=50)
+
+
+class VirallsCreateBody(BaseModel):
+    url: str = Field(min_length=4, max_length=1500)
+    slug: str | None = None
+    frame_layout: FrameLayout = "smart_blur"
+    narrative_tone: NarrativeTone = "shock_twist"
+    voice_id: str = "adam_bua"
+    context_notes: str = ""
+    reference_urls: list[str] = Field(default_factory=list)
+    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal"
+    mute_source_on_vo: bool = True
+
+
+class VirallsRegenerateScriptBody(BaseModel):
+    narrative_tone: NarrativeTone | None = None
+    context_notes: str | None = None
+    reference_urls: list[str] | None = None
+    callout_reveal_mode: CalloutRevealMode | None = None
+    mute_source_on_vo: bool | None = None
+
+
+class VirallsUpdateBody(BaseModel):
+    source: SourceMeta | None = None
+    style: VirallsStyle | None = None
+    thumbnail: ThumbnailConfig | None = None
+    beats: list[VirallsBeat] | None = None
+    publish_draft: dict[str, Any] | None = None
+
+
+class VirallsRenderBody(BaseModel):
+    mode: Literal["preview", "final"] = "final"
+    generate_packaging: bool = True
+
+
+class VirallsPackagingBody(BaseModel):
+    hook_text: str | None = Field(default=None, max_length=120)
+    preset: ThumbnailPreset | None = None
+    hero_beat_id: str | None = None
+    focus_xy: tuple[float, float] | None = None
+    regen_publish_kit: bool = True
+    regen_thumbnails: bool = True
+    use_llm: bool = True
+
+
+def _find_source_video(pdir: Path) -> Path | None:
+    build_dir = pdir / "build"
+    for name in _SOURCE_NAMES:
+        cand = build_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _file_flags(pdir: Path) -> dict[str, bool]:
+    renders_dir = pdir / "renders"
+    return {
+        "has_source": _find_source_video(pdir) is not None,
+        "has_contact_sheet": (pdir / "contact_sheet.jpg").is_file(),
+        "has_preflight": (pdir / "preflight_contact_sheet.jpg").is_file(),
+        "has_preview": (renders_dir / "preview_10s.mp4").is_file(),
+        "has_final": (renders_dir / "final.mp4").is_file(),
+        "has_publish_kit": (
+            (renders_dir / "publish.txt").is_file() or (renders_dir / "publish_kit.json").is_file()
+        ),
+        "has_thumbnails": (
+            (renders_dir / "cover_9x16.jpg").is_file()
+            or (renders_dir / "youtube_3x2.jpg").is_file()
+        ),
+    }
+
+
+def _packaging_payload(pdir: Path, slug: str, project: VirallsProject) -> dict[str, Any]:
+    renders_dir = pdir / "renders"
+    kit_file = renders_dir / "publish_kit.json"
+    txt_file = renders_dir / "publish.txt"
+
+    publish_kit: dict[str, Any] | None = None
+    if kit_file.is_file():
+        try:
+            loaded = json.loads(kit_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                publish_kit = loaded
+        except Exception:
+            publish_kit = None
+    if publish_kit is None and isinstance(project.publish_draft, dict) and project.publish_draft:
+        publish_kit = project.publish_draft
+
+    publish_txt = (
+        txt_file.read_text(encoding="utf-8", errors="ignore").strip() if txt_file.is_file() else ""
+    )
+    return {
+        "publish_kit": publish_kit,
+        "publish_txt": publish_txt,
+        "cover_9x16_url": (
+            f"/api/viralls/projects/{slug}/file/renders/cover_9x16.jpg"
+            if (renders_dir / "cover_9x16.jpg").is_file()
+            else None
+        ),
+        "youtube_3x2_url": (
+            f"/api/viralls/projects/{slug}/file/renders/youtube_3x2.jpg"
+            if (renders_dir / "youtube_3x2.jpg").is_file()
+            else None
+        ),
+    }
+
+
+def _project_detail_payload(ws: Path, project: VirallsProject) -> dict[str, Any]:
+    slug = project.slug
+    pdir = viralls_project_dir(ws, slug)
+    flags = _file_flags(pdir)
+    return {
+        "project": project.model_dump(mode="json"),
+        "files": flags,
+        "packaging": _packaging_payload(pdir, slug, project),
+        "urls": {
+            "contact_sheet": (
+                f"/api/viralls/projects/{slug}/file/contact_sheet.jpg"
+                if flags["has_contact_sheet"]
+                else None
+            ),
+            "preflight": (
+                f"/api/viralls/projects/{slug}/file/preflight_contact_sheet.jpg"
+                if flags["has_preflight"]
+                else None
+            ),
+            "preview": (
+                f"/api/viralls/projects/{slug}/file/renders/preview_10s.mp4"
+                if flags["has_preview"]
+                else None
+            ),
+            "final": (
+                f"/api/viralls/projects/{slug}/file/renders/final.mp4"
+                if flags["has_final"]
+                else None
+            ),
+        },
+    }
+
+
+@router.post("/radar")
+def scan_viralls_radar(body: VirallsRadarBody) -> dict[str, Any]:
+    """Quét kênh `@handle` hoặc từ khóa bằng yt-dlp metadata-only (0 MB tải video), trả Top 5."""
+    try:
+        candidates = scan_channel_or_search(
+            body.query_or_handle.strip(),
+            limit=body.limit,
+            top_k=5,
+        )
+    except ValueError as exc:
+        raise BadRequest(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise Unprocessable(f"Không quét được Radar kênh: {exc}") from exc
+
+    items = []
+    for c in candidates:
+        row = c.model_dump(mode="json")
+        row["duration"] = c.duration_sec
+        items.append(row)
+    return {"items": items}
+
+
+@router.post("/projects", status_code=202)
+def create_viralls_project_job(body: VirallsCreateBody, state: State) -> dict[str, Any]:
+    """Khởi tạo job nền Viralls (Ingest -> Contact Sheet -> Vision Director -> project.json)."""
+    job = state.jobs.submit_viralls_create(
+        url=body.url,
+        slug=body.slug,
+        frame_layout=body.frame_layout,
+        narrative_tone=body.narrative_tone,
+        voice_id=body.voice_id,
+        context_notes=body.context_notes,
+        reference_urls=body.reference_urls,
+        callout_reveal_mode=body.callout_reveal_mode,
+        mute_source_on_vo=body.mute_source_on_vo,
+    )
+    return {"job_id": job.id, "slug": job.slug}
+
+
+@router.get("/projects")
+def list_viralls(state: State) -> dict[str, Any]:
+    """Liệt kê các dự án Viralls cùng cờ file hiện có."""
+    ws = state.settings.workspace_dir
+    projects = list_viralls_projects(ws)
+    items = []
+    for p in projects:
+        pdir = viralls_project_dir(ws, p.slug)
+        items.append(
+            {
+                "slug": p.slug,
+                "title": p.style.headline_text or p.source.original_title or p.slug,
+                "credit_label": p.style.credit_label,
+                "beat_count": len(p.beats),
+                "duration_sec": p.source.duration_sec,
+                "updated_at": p.updated_at,
+                "files": _file_flags(pdir),
+            }
+        )
+    return {"items": items}
+
+
+@router.get("/projects/{slug}")
+def get_viralls_project(slug: str, state: State) -> dict[str, Any]:
+    ws = state.settings.workspace_dir
+    proj = load_viralls_project(ws, slug)
+    return _project_detail_payload(ws, proj)
+
+
+@router.put("/projects/{slug}")
+def update_viralls_project(slug: str, body: VirallsUpdateBody, state: State) -> dict[str, Any]:
+    ws = state.settings.workspace_dir
+    current = load_viralls_project(ws, slug)
+
+    next_source = body.source if body.source is not None else current.source
+    next_style = body.style if body.style is not None else current.style
+    next_thumb = body.thumbnail if body.thumbnail is not None else current.thumbnail
+    next_draft = body.publish_draft if body.publish_draft is not None else current.publish_draft
+
+    if body.beats is not None:
+        ref_dur = (
+            next_source.duration_sec
+            if next_source.duration_sec > 0.0
+            else max((b.src_end for b in body.beats), default=10.0)
+        )
+        sanitized_beats, resolved_hero = sanitize_viralls_beats(
+            body.beats,
+            ref_dur,
+            hero_beat_id=next_thumb.hero_beat_id,
+            source_has_speech=next_source.source_has_speech,
+            mute_source_on_vo=next_style.mute_source_on_vo,
+            callout_reveal_mode=next_style.callout_reveal_mode,
+        )
+        next_beats = sanitized_beats
+        if resolved_hero and next_thumb.hero_beat_id != resolved_hero:
+            next_thumb = next_thumb.model_copy(update={"hero_beat_id": resolved_hero})
+    else:
+        next_beats = current.beats
+
+    updated = current.model_copy(
+        update={
+            "source": next_source,
+            "style": next_style,
+            "thumbnail": next_thumb,
+            "beats": next_beats,
+            "publish_draft": next_draft,
+        }
+    )
+    saved = save_viralls_project(ws, updated)
+    return _project_detail_payload(ws, saved)
+
+
+@router.post("/projects/{slug}/regenerate-script")
+def regenerate_viralls_script(
+    slug: str, body: VirallsRegenerateScriptBody, state: State
+) -> dict[str, Any]:
+    """Viết lại kịch bản AI từ `contact_sheet.jpg`, `transcript` và ngữ cảnh mới."""
+    ws = state.settings.workspace_dir
+    current = load_viralls_project(ws, slug)
+    pdir = viralls_project_dir(ws, slug)
+    src_video = _find_source_video(pdir)
+    cs_file = pdir / "contact_sheet.jpg"
+    if src_video is None and not cs_file.is_file():
+        raise Unprocessable("Thiếu cả video nguồn và `contact_sheet.jpg` để viết lại kịch bản")
+
+    next_source = current.source
+    src_updates: dict[str, Any] = {}
+    if body.context_notes is not None:
+        src_updates["context_notes"] = body.context_notes.strip()
+    if body.reference_urls is not None:
+        src_updates["reference_urls"] = [
+            str(u).strip() for u in body.reference_urls if str(u).strip()
+        ]
+    if len((next_source.transcript or "").strip()) < 40 and src_video is not None:
+        whisper_txt = extract_source_transcript_whisper(src_video)
+        if whisper_txt.strip():
+            src_updates["transcript"] = whisper_txt
+            src_updates["source_has_speech"] = _count_transcript_words(whisper_txt) >= 6
+    if src_updates:
+        next_source = next_source.model_copy(update=src_updates)
+
+    style_updates: dict[str, Any] = {}
+    if body.narrative_tone is not None:
+        style_updates["narrative_tone"] = body.narrative_tone
+    if body.callout_reveal_mode is not None:
+        style_updates["callout_reveal_mode"] = body.callout_reveal_mode
+    if body.mute_source_on_vo is not None:
+        style_updates["mute_source_on_vo"] = body.mute_source_on_vo
+    next_style = current.style.model_copy(update=style_updates) if style_updates else current.style
+
+    script_res = generate_viralls_script(
+        src_video if src_video is not None else cs_file,
+        next_source,
+        tone=next_style.narrative_tone,
+        transcript=next_source.transcript,
+        contact_sheet_path=cs_file,
+        context_notes=next_source.context_notes,
+        reference_urls=next_source.reference_urls,
+        callout_reveal_mode=next_style.callout_reveal_mode,
+        mute_source_on_vo=next_style.mute_source_on_vo,
+        reuse_existing_contact_sheet=cs_file.is_file(),
+        allow_offline_fallback=True,
+    )
+
+    final_style = next_style.model_copy(
+        update={"headline_text": script_res.headline_text or next_style.headline_text}
+    )
+    final_thumb = current.thumbnail.model_copy(
+        update={
+            "hook_text": script_res.thumbnail.hook_text or current.thumbnail.hook_text,
+            "hero_beat_id": script_res.hero_beat_id or current.thumbnail.hero_beat_id,
+            "focus_xy": script_res.thumbnail.focus_xy,
+        }
+    )
+    updated = current.model_copy(
+        update={
+            "source": next_source,
+            "style": final_style,
+            "beats": script_res.beats,
+            "thumbnail": final_thumb,
+            "script_meta": ScriptMeta(
+                used_fallback=script_res.used_fallback,
+                model_used=script_res.model,
+                fallback_reason=script_res.fallback_reason,
+            ),
+        }
+    )
+    saved = save_viralls_project(ws, updated)
+    return _project_detail_payload(ws, saved)
+
+
+@router.delete("/projects/{slug}")
+def remove_viralls_project(slug: str, state: State) -> dict[str, Any]:
+    if state.jobs.is_busy(slug):
+        raise Conflict("Dự án Viralls đang chạy job, hãy đợi hoặc huỷ trước khi xoá")
+    delete_viralls_project(state.settings.workspace_dir, slug)
+    return {"ok": True, "deleted": slug}
+
+
+@router.post("/projects/{slug}/preflight")
+def preflight_viralls_project(slug: str, state: State) -> dict[str, Any]:
+    """Chạy VirallsPreflightGate + sinh `preflight_contact_sheet.jpg`."""
+    ws = state.settings.workspace_dir
+    proj = load_viralls_project(ws, slug)
+    pdir = viralls_project_dir(ws, slug)
+    src_path = _find_source_video(pdir)
+    if src_path is None:
+        raise Unprocessable("Không tìm thấy video nguồn `build/source.mp4` để chạy Preflight")
+    report = run_viralls_preflight(proj, src_path, out_dir=pdir)
+    payload = report.model_dump(mode="json")
+    sb_file = pdir / "preflight_contact_sheet.jpg"
+    payload["storyboard_url"] = (
+        f"/api/viralls/projects/{slug}/file/preflight_contact_sheet.jpg"
+        if sb_file.is_file()
+        else None
+    )
+    return payload
+
+
+@router.post("/projects/{slug}/render", status_code=202)
+def render_viralls_endpoint(slug: str, body: VirallsRenderBody, state: State) -> dict[str, Any]:
+    """Khởi tạo job dựng Preview 10s (30fps) hoặc Final 60fps Viralls."""
+    job = state.jobs.submit_viralls_render(
+        slug,
+        mode=body.mode,
+        generate_packaging=body.generate_packaging,
+    )
+    return {"job_id": job.id, "slug": slug, "mode": body.mode}
+
+
+@router.post("/projects/{slug}/packaging")
+def regenerate_viralls_packaging(
+    slug: str, body: VirallsPackagingBody, state: State
+) -> dict[str, Any]:
+    """Tái sinh nhanh Publish Kit và/hoặc Thumbnail Pro (9:16 + 3:2) không cần render lại."""
+    ws = state.settings.workspace_dir
+    proj = load_viralls_project(ws, slug)
+    pdir = viralls_project_dir(ws, slug)
+    renders_dir = pdir / "renders"
+    build_dir = pdir / "build"
+    renders_dir.mkdir(parents=True, exist_ok=True)
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    thumb_updates: dict[str, Any] = {}
+    if body.hook_text is not None:
+        thumb_updates["hook_text"] = body.hook_text.strip()
+    if body.preset is not None:
+        thumb_updates["preset"] = body.preset
+    if body.hero_beat_id is not None:
+        thumb_updates["hero_beat_id"] = body.hero_beat_id.strip()
+    if body.focus_xy is not None:
+        thumb_updates["focus_xy"] = body.focus_xy
+
+    if thumb_updates:
+        proj = proj.model_copy(
+            update={"thumbnail": proj.thumbnail.model_copy(update=thumb_updates)}
+        )
+
+    if body.regen_publish_kit:
+        kit_res = generate_viralls_publish_kit(proj, renders_dir, use_llm=body.use_llm)
+        proj = proj.model_copy(update={"publish_draft": kit_res.get("publish_kit") or {}})
+
+    if body.regen_thumbnails:
+        video_cand = next(
+            (
+                p
+                for p in (
+                    _find_source_video(pdir),
+                    renders_dir / "final.mp4",
+                    renders_dir / "preview_10s.mp4",
+                )
+                if p is not None and p.is_file()
+            ),
+            None,
+        )
+        hero_cache = build_dir / "hero_frame.jpg"
+        if video_cand is not None:
+            generate_viralls_thumbnails(
+                proj,
+                video_cand,
+                renders_dir,
+                build_dir=build_dir,
+                brand_dir=BRAND_DIR,
+            )
+        elif hero_cache.is_file():
+            sec_cache = build_dir / "hero_secondary.jpg"
+            generate_thumbnail_pro(
+                hero_cache,
+                renders_dir,
+                hook_text=_normalize_viralls_hook_text(proj),
+                preset=proj.thumbnail.preset,
+                series="HAY BIẾT TUỐT",
+                secondary_image=sec_cache if sec_cache.is_file() else None,
+                brand_dir=BRAND_DIR,
+                focus_xy=proj.thumbnail.focus_xy,
+                size_3x2=VIRALLS_3X2_SIZE,
+            )
+        else:
+            raise Unprocessable("Chưa có video hoặc khung hero để tạo lại ảnh bìa")
+
+    saved = save_viralls_project(ws, proj)
+    return _project_detail_payload(ws, saved)
+
+
+@router.get("/projects/{slug}/beats/{beat_id}/frame.jpg")
+def get_viralls_beat_frame(slug: str, beat_id: str, state: State) -> Response:
+    """Trích nhanh khung hình JPEG đại diện cho beat đang chọn trong `FocusPickerPreview`."""
+    ws = state.settings.workspace_dir
+    proj = load_viralls_project(ws, slug)
+    beat = next((b for b in proj.beats if b.id == beat_id), None)
+    if beat is None:
+        raise NotFound(f"Không tìm thấy beat '{beat_id}'")
+
+    pdir = viralls_project_dir(ws, slug)
+    src_video = _find_source_video(pdir)
+    if src_video is not None:
+        sample_t = beat.src_start + max(0.0, beat.src_end - beat.src_start) * float(
+            beat.impact_offset_ratio
+        )
+        safe_id = _SAFE_ID_RE.sub("-", beat.id).strip("-.") or "beat"
+        cache_dir = pdir / "build" / "beat_frames"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / f"{safe_id}_{sample_t:.2f}.jpg"
+        if cache_file.is_file():
+            return FileResponse(
+                cache_file,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "no-cache"},
+            )
+        img = _sample_frame_rgb(src_video, sample_t, 540, 960)
+        try:
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=88)
+            raw = buf.getvalue()
+            cache_file.write_bytes(raw)
+            return Response(
+                content=raw,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "no-cache"},
+            )
+        finally:
+            img.close()
+
+    for fallback in (
+        pdir / "build" / "hero_frame.jpg",
+        pdir / "contact_sheet.jpg",
+        pdir / "renders" / "cover_9x16.jpg",
+    ):
+        if fallback.is_file():
+            return FileResponse(
+                fallback,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "no-cache"},
+            )
+
+    raise NotFound("Chưa có ảnh khung hình cho beat này")
+
+
+@router.get("/projects/{slug}/file/{relpath:path}")
+def serve_viralls_file(slug: str, relpath: str, state: State) -> FileResponse:
+    """Phục vụ tệp an toàn trong `workspace/viralls/<slug>/`, chặn tuyệt đối path traversal."""
+    clean_rel = (relpath or "").strip()
+    if not clean_rel or "\\" in clean_rel or ".." in Path(clean_rel).parts:
+        raise BadRequest("Đường dẫn tệp vượt khỏi phạm vi cho phép")
+
+    pdir = viralls_project_dir(state.settings.workspace_dir, slug).resolve()
+    target = (pdir / clean_rel).resolve()
+    try:
+        target.relative_to(pdir)
+    except ValueError as exc:
+        raise BadRequest("Đường dẫn tệp vượt khỏi phạm vi cho phép") from exc
+
+    if not target.is_file():
+        raise NotFound(f"Không tìm thấy tệp '{clean_rel}'")
+    return FileResponse(target, headers={"Cache-Control": "no-cache"})

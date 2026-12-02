@@ -8,10 +8,11 @@ from pathlib import Path
 from hbt.postv.voice import SynthItem, VoiceInfo, VoiceStatus
 from hbt.shared.audio_utils import write_fallback_speech_wav_atomic
 from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, probe_media_info, run_ffmpeg_low_prio
-from hbt.viralls.models import SourceMeta, VirallsBeat, VirallsProject, VirallsStyle
+from hbt.viralls.models import ScriptMeta, SourceMeta, VirallsBeat, VirallsProject, VirallsStyle
 from hbt.viralls.preflight import run_viralls_preflight
-from hbt.viralls.render import render_viralls
+from hbt.viralls.render import build_viralls_master_audio, render_viralls
 from hbt.viralls.storage import save_viralls_project
+from hbt.viralls.timelock import LockedBeat, TimeLockPlan
 
 
 class _MockVoiceProvider:
@@ -209,3 +210,146 @@ def test_render_viralls_preview_final_and_auto_cleanup(tmp_path: Path) -> None:
     assert not src_mp4.exists()
     assert (pdir / "project.json").is_file()
     assert (pdir / "renders" / "final.mp4").is_file()
+
+
+def test_build_viralls_master_audio_mutes_source_on_vo_and_warns_fallback(tmp_path: Path) -> None:
+    import wave
+
+    import numpy as np
+
+    src_mp4 = tmp_path / "source_speech.mp4"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x568:rate=30:duration=2.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1400:sample_rate=44100:duration=2.4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src_mp4),
+        ],
+        timeout=30.0,
+    )
+
+    silent_wav = tmp_path / "silent_vo.wav"
+    write_fallback_speech_wav_atomic(silent_wav, "Thử", sample_rate=24000, audible=False)
+
+    plan = TimeLockPlan(
+        source_duration_sec=2.4,
+        beats=[
+            LockedBeat(
+                beat_id="b01",
+                beat_index=0,
+                beat_role="hook",
+                intensity=4,
+                timeline_start=0.0,
+                timeline_end=1.2,
+                duration_sec=1.2,
+                orig_src_start=0.0,
+                orig_src_end=1.2,
+                eff_src_start=0.0,
+                eff_src_end=1.2,
+                speed_factor=1.0,
+                voice="Đang đọc thoại ở đây.",
+                voice_wav_path=silent_wav,
+                voice_dur_sec=0.8,
+                orig_audio_mode="low",
+                impact_fx="none",
+            ),
+            LockedBeat(
+                beat_id="b02",
+                beat_index=1,
+                beat_role="payoff",
+                intensity=3,
+                timeline_start=1.2,
+                timeline_end=2.4,
+                duration_sec=1.2,
+                orig_src_start=1.2,
+                orig_src_end=2.4,
+                eff_src_start=1.2,
+                eff_src_end=2.4,
+                speed_factor=1.0,
+                voice="",
+                voice_wav_path=None,
+                voice_dur_sec=0.0,
+                orig_audio_mode="pause_listen",
+                impact_fx="none",
+            ),
+        ],
+        total_duration_sec=2.4,
+    )
+
+    def _read_pcm(wav_path: Path) -> np.ndarray:
+        with wave.open(str(wav_path), "rb") as wf:
+            frames = wf.readframes(wf.getnframes())
+            return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+
+    # 1. mute_source_on_vo=True -> beat có lời đọc b01 tắt gốc 0.0 tuyệt đối; pause_listen giữ tiếng
+    bdir_mute = tmp_path / "build_mute"
+    build_viralls_master_audio(
+        plan,
+        src_mp4,
+        bdir_mute,
+        library_dir=tmp_path / "empty_lib",
+        workspace_dir=tmp_path / "ws",
+        mute_source_on_vo=True,
+    )
+    raw_mute = _read_pcm(bdir_mute / "viralls_raw_mix.wav")
+    mid = len(raw_mute) // 2
+    assert float(np.max(np.abs(raw_mute[: mid - 4000]))) == 0.0
+    assert float(np.max(np.abs(raw_mute[mid + 4000 :]))) > 0.05
+
+    # 2. mute_source_on_vo=False -> "low" suy giảm <= -32 dB + EQ cắt thoại (< 0.03 peak)
+    bdir_low = tmp_path / "build_low"
+    build_viralls_master_audio(
+        plan,
+        src_mp4,
+        bdir_low,
+        library_dir=tmp_path / "empty_lib",
+        workspace_dir=tmp_path / "ws",
+        mute_source_on_vo=False,
+    )
+    raw_low = _read_pcm(bdir_low / "viralls_raw_mix.wav")
+    b01_peak = float(np.max(np.abs(raw_low[: mid - 4000])))
+    assert 0.0 < b01_peak < 0.03
+
+    # 3. Preflight phát hiện FALLBACK_SCRIPT_USED
+    fb_proj = VirallsProject(
+        slug="fb-warn",
+        source=SourceMeta(url="https://youtube.com/shorts/x", duration_sec=2.4),
+        style=VirallsStyle(credit_label="Credit: @x"),
+        script_meta=ScriptMeta(
+            used_fallback=True, model_used="offline-fallback", fallback_reason="429"
+        ),
+        beats=[
+            VirallsBeat(
+                id="b01",
+                src_start=0.0,
+                src_end=1.2,
+                voice="Câu một.",
+                focus_xy=(0.5, 0.5),
+            ),
+            VirallsBeat(
+                id="b02",
+                src_start=1.2,
+                src_end=2.4,
+                voice="Câu hai.",
+                focus_xy=(0.5, 0.5),
+            ),
+        ],
+    )
+    rep = run_viralls_preflight(fb_proj, src_mp4)
+    assert any(
+        issue.code == "FALLBACK_SCRIPT_USED" and issue.level == "warn" for issue in rep.issues
+    )

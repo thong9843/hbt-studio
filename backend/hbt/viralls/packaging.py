@@ -259,6 +259,7 @@ def generate_viralls_publish_kit(
     ).strip()
     credit = (project.style.credit_label or project.source.default_credit_label()).strip()
     topic = "mystery" if project.style.narrative_tone == "myth_reveal" else "fun"
+    extra_refs = [f"Tham khảo: {u.strip()}" for u in project.source.reference_urls if u.strip()]
 
     kit = build_publish_kit(
         title,
@@ -273,6 +274,7 @@ def generate_viralls_publish_kit(
         source_url=project.source.url,
         source_title=project.source.original_title,
         source_platform=project.source.platform,
+        references=extra_refs,
     )
     hook_lines = [project.thumbnail.hook_text] if project.thumbnail.hook_text.strip() else None
     txt_path, json_path = write_publish_kit(

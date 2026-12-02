@@ -11,6 +11,7 @@ import {
   ChatIcon,
   EyeIcon,
   FilmIcon,
+  FlameIcon,
   FolderIcon,
   GripIcon,
   HomeIcon,
@@ -47,8 +48,8 @@ const ENV_ITEMS = [
 export interface RenderProgress {
   percent: number;
   step: string;
-  /** Động cơ sở hữu job (`core | postv | chatting | stickv`). */
-  engine?: 'core' | 'postv' | 'chatting' | 'stickv';
+  /** Động cơ sở hữu job (`core | postv | chatting | stickv | viralls`). */
+  engine?: 'core' | 'postv' | 'chatting' | 'stickv' | 'viralls';
   /** Tên dự án hiển thị gọn 1 dòng. */
   title?: string;
   /** Đường dẫn nhảy thẳng tới dự án đang chạy. */
@@ -223,7 +224,7 @@ function ThemeToggle({ mini }: { mini: boolean }) {
 }
 
 const ENGINE_BADGE_MAP: Record<
-  'core' | 'postv' | 'chatting' | 'stickv',
+  'core' | 'postv' | 'chatting' | 'stickv' | 'viralls',
   { label: string; badgeClass: string }
 > = {
   core: {
@@ -241,6 +242,10 @@ const ENGINE_BADGE_MAP: Record<
   stickv: {
     label: 'StickV',
     badgeClass: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
+  },
+  viralls: {
+    label: 'Viralls',
+    badgeClass: 'bg-[var(--tint-red)] text-[var(--on-tint-red)] border-brand/30',
   },
 };
 
@@ -485,6 +490,7 @@ export function Sidebar({ mini, onToggleMini, render, renderSlot }: SidebarProps
             mini={mini}
           />
           <NavItem to="/stickv" icon={<SparklesIcon />} label={vi.nav.stickv} mini={mini} />
+          <NavItem to="/viralls" icon={<FlameIcon />} label={vi.nav.viralls} mini={mini} />
           <NavItem to="/library" icon={<FolderIcon />} label={vi.nav.library} mini={mini} />
         </div>
         {videoSlug && <OpenProject slug={videoSlug} mini={mini} />}

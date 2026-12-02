@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import math
+import re
 import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,7 @@ from typing import Any
 import httpx
 from PIL import Image, ImageDraw
 
+from hbt.config import REPO_ROOT, _read_env_file
 from hbt.postv.voice_normalize import normalize_postv_voice, strip_voice_noise
 from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, probe_media_info, run_ffmpeg_low_prio
 from hbt.shared.llm.gemini import (
@@ -25,12 +29,14 @@ from hbt.shared.llm.gemini import (
     load_gemini_api_key,
 )
 from hbt.shared.pillow_utils import load_cached_font
+from hbt.viralls.ingest import fetch_reference_snippets
 from hbt.viralls.models import (
     MAX_FREEZE_CALLOUT_BEATS,
     MAX_INTENSITY_FIVE_BEATS,
     STRONG_IMPACT_FX,
     VIRALLS_AI_MODEL,
     BeatRole,
+    CalloutRevealMode,
     ContactSheetMeta,
     ImpactFx,
     OrigAudioMode,
@@ -50,6 +56,33 @@ _VALID_AUDIO_MODES: frozenset[str] = frozenset({"mute", "low", "pause_listen"})
 _VALID_IMPACT_FX: frozenset[str] = frozenset(
     {"none", "slow_push_in", "punch_zoom_shake", "freeze_red_callout", "slow_mo_twist"}
 )
+_FORBIDDEN_TECH_TOKEN_RE = re.compile(
+    r"(?i)\b(?:"
+    r"myth_reveal|shock_twist|dramatic_narration|smart_blur|headline_frame|"
+    r"freeze_red_callout|punch_zoom_shake|slow_push_in|slow_mo_twist|"
+    r"tease_then_reveal|direct_highlight|pause_listen"
+    r")\b"
+)
+_DEFAULT_CALLOUT_BANNED_RE = re.compile(r"(?i)^điểm\s*mấu\s*chốt[!.]*$")
+
+
+def _trim_on_word_boundary(text: str, max_chars: int) -> str:
+    """Cắt ngắn văn bản theo ranh giới từ, không bao giờ cắt ngang nửa từ."""
+    clean = " ".join((text or "").split()).strip()
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[: max_chars - 1].rsplit(" ", 1)[0].strip()
+    if len(cut) < max(8, max_chars // 3):
+        cut = clean[:max_chars].strip()
+    return cut.rstrip(" ,;:-")
+
+
+def _strip_forbidden_tech_tokens(text: str) -> str:
+    """Loại bỏ hoàn toàn raw enum kỹ thuật (`myth_reveal`...) khỏi lời đọc / callout."""
+    cleaned = _FORBIDDEN_TECH_TOKEN_RE.sub("", text or "")
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    return " ".join(cleaned.split()).strip(" -:;,")
+
 
 _TONE_GUIDES: dict[str, str] = {
     "shock_twist": (
@@ -177,7 +210,7 @@ def extract_timestamped_contact_sheet(
 def _normalize_beat_voice(voice: str, audio_mode: OrigAudioMode) -> str:
     if audio_mode == "pause_listen":
         return ""
-    cleaned = strip_voice_noise(voice or "")
+    cleaned = strip_voice_noise(_strip_forbidden_tech_tokens(voice or ""))
     return normalize_postv_voice(cleaned).strip()
 
 
@@ -204,8 +237,11 @@ def sanitize_viralls_beats(
     duration_sec: float,
     *,
     hero_beat_id: str | None = None,
+    source_has_speech: bool = False,
+    mute_source_on_vo: bool = False,
+    callout_reveal_mode: CalloutRevealMode | None = None,
 ) -> tuple[list[VirallsBeat], str]:
-    """Hậu kiểm bắt buộc: kẹp biên giây, chuẩn hóa tiếng Việt & khóa trần PacingGovernor."""
+    """Hậu kiểm bắt buộc: kẹp biên giây, tắt vọng tiếng gốc, lọc enum & khóa PacingGovernor."""
     dur = max(0.1, float(duration_sec))
     cleaned: list[VirallsBeat] = []
 
@@ -228,6 +264,8 @@ def sanitize_viralls_beats(
 
         fx_raw = str(data.get("impact_fx") or "none").strip().lower()
         impact_fx: ImpactFx = fx_raw if fx_raw in _VALID_IMPACT_FX else "none"  # type: ignore[assignment]
+        if callout_reveal_mode == "off" and impact_fx == "freeze_red_callout":
+            impact_fx = "slow_push_in"
 
         s, e = _clamp_beat_span(
             float(data.get("src_start") or 0.0),
@@ -236,12 +274,19 @@ def sanitize_viralls_beats(
         )
         voice = _normalize_beat_voice(str(data.get("voice") or ""), audio_mode)
 
+        # Chống vọng tiếng gốc: beat có lời đọc mặc định tắt âm nguồn
+        if audio_mode == "low" and voice.strip() and (source_has_speech or mute_source_on_vo):
+            audio_mode = "mute"
+
         try:
             offset_ratio = max(0.0, min(1.0, float(data.get("impact_offset_ratio") or 0.65)))
         except (TypeError, ValueError):
             offset_ratio = 0.65
 
-        callout = str(data.get("callout_text") or "").strip() or None
+        raw_callout = _strip_forbidden_tech_tokens(str(data.get("callout_text") or ""))
+        if _DEFAULT_CALLOUT_BANNED_RE.match(raw_callout):
+            raw_callout = ""
+        callout: str | None = raw_callout or None
         if impact_fx != "freeze_red_callout":
             callout = None if impact_fx == "none" else callout
 
@@ -394,11 +439,17 @@ def _offline_fallback_script(
     source_meta: SourceMeta,
     duration_sec: float,
     tone: str,
+    *,
+    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal",
 ) -> dict[str, Any]:
-    """Fallback cục bộ khi thiếu API key hoặc tắt gọi mạng (chỉ dùng khi được cho phép)."""
-    title = (source_meta.original_title or "KHOẢNH KHẮC KHÓ TIN").strip()
+    """Fallback cục bộ sạch (0 raw enum, 0 cắt nửa từ, 0 nhãn chữ thừa, 100% mute nền)."""
+    _ = tone
+    raw_title = (source_meta.original_title or "Câu chuyện đáng chú ý").strip()
+    short_title = _trim_on_word_boundary(raw_title, 44)
+    headline = _trim_on_word_boundary(raw_title, 52).upper() or "SỰ THẬT ĐẰNG SAU VIDEO NÀY"
     dur = max(4.0, duration_sec)
     seg = dur / 5.0
+    use_callout = callout_reveal_mode != "off"
     beats = [
         {
             "id": "b01",
@@ -406,7 +457,7 @@ def _offline_fallback_script(
             "intensity": 5,
             "src_start": round(max(0.0, dur * 0.60), 2),
             "src_end": round(min(dur, max(dur * 0.60 + 1.8, dur * 0.85)), 2),
-            "voice": "Khoan đã, bạn có chắc mình vừa nhìn thấy đúng thứ diễn ra ở đây không?",
+            "voice": f"Khoan đã, bạn có thấy điều bất thường trong {short_title} không?",
             "orig_audio_mode": "mute",
             "impact_fx": "punch_zoom_shake",
             "focus_xy": [0.5, 0.45],
@@ -418,34 +469,34 @@ def _offline_fallback_script(
             "intensity": 2,
             "src_start": 0.0,
             "src_end": round(seg, 2),
-            "voice": f"Ban đầu mọi thứ trong {title[:40]} trông hoàn toàn bình thường.",
-            "orig_audio_mode": "low",
+            "voice": "Thoạt nhìn khung cảnh mở đầu dễ khiến nhiều người hiểu nhầm.",
+            "orig_audio_mode": "mute",
             "impact_fx": "none",
             "focus_xy": [0.5, 0.5],
         },
         {
             "id": "b03",
             "beat_role": "build",
-            "intensity": 3,
+            "intensity": 4,
             "src_start": round(seg, 2),
             "src_end": round(seg * 2.5, 2),
-            "voice": "Nhưng chỉ vài giây sau, chi tiết quan trọng bắt đầu lộ rõ.",
-            "orig_audio_mode": "low",
-            "impact_fx": "slow_push_in",
+            "voice": "Hãy để ý kỹ vị trí vừa được khoanh lại trong khung hình này.",
+            "orig_audio_mode": "mute",
+            "impact_fx": "freeze_red_callout" if use_callout else "slow_push_in",
             "focus_xy": [0.52, 0.46],
+            "callout_text": None,
+            "sfx_query": "whoosh impact",
         },
         {
             "id": "b04",
-            "beat_role": "impact",
+            "beat_role": "twist",
             "intensity": 5,
             "src_start": round(seg * 2.5, 2),
             "src_end": round(seg * 4.0, 2),
-            "voice": "Và đây chính là khoảnh khắc khiến cả cộng đồng phải soi đi soi lại.",
+            "voice": "Hóa ra sự thật thực tế lại khác hẳn so với suy đoán ban đầu.",
             "orig_audio_mode": "mute",
-            "impact_fx": "freeze_red_callout",
+            "impact_fx": "slow_mo_twist",
             "focus_xy": [0.54, 0.44],
-            "callout_text": "ĐIỂM MẤU CHỐT",
-            "sfx_query": "whoosh impact",
         },
         {
             "id": "b05",
@@ -453,18 +504,48 @@ def _offline_fallback_script(
             "intensity": 3,
             "src_start": round(seg * 4.0, 2),
             "src_end": round(dur, 2),
-            "voice": f"Còn bạn nghĩ sao về tình huống kiểu {tone} này, bình luận bên dưới nhé.",
-            "orig_audio_mode": "low",
+            "voice": "Bạn nghĩ sao về cú bẻ lái này, để lại bình luận nhé.",
+            "orig_audio_mode": "mute",
             "impact_fx": "none",
             "focus_xy": [0.5, 0.5],
         },
     ]
     return {
-        "headline_text": title[:48].upper() or "SỰ THẬT ĐẰNG SAU VIDEO NÀY",
-        "thumbnail_hook": "SỰ THẬT KHÓ TIN",
-        "hero_beat_id": "b04",
+        "headline_text": headline,
+        "thumbnail_hook": "SỰ THẬT BẤT NGỜ",
+        "hero_beat_id": "b03" if use_callout else "b04",
         "beats": beats,
     }
+
+
+def _resolve_viralls_gemini_key(api_key: str | None = None) -> str:
+    direct = (api_key or "").strip()
+    if direct:
+        return direct
+    loaded = load_gemini_api_key()
+    if is_valid_gemini_api_key(loaded):
+        return loaded
+    env_fallback = _read_env_file(REPO_ROOT / ".env").get("GEMINI_API_KEY", "").strip()
+    return env_fallback or loaded
+
+
+def _encode_contact_sheet_b64(contact_sheet_path: Path) -> str:
+    raw = contact_sheet_path.read_bytes()
+    if len(raw) <= 550_000:
+        return base64.b64encode(raw).decode("ascii")
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            rgb = im.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=76, optimize=True)
+            data = buf.getvalue()
+            if len(data) <= 1_200_000:
+                return base64.b64encode(data).decode("ascii")
+            buf2 = io.BytesIO()
+            rgb.save(buf2, format="JPEG", quality=65, optimize=True)
+            return base64.b64encode(buf2.getvalue()).decode("ascii")
+    except Exception:
+        return base64.b64encode(raw).decode("ascii")
 
 
 def _call_gemini_vision_director(
@@ -474,11 +555,14 @@ def _call_gemini_vision_director(
     tone: str,
     transcript: str,
     *,
+    context_notes: str = "",
+    reference_snippets: str = "",
+    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal",
     api_key: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Gửi đúng 1 request Multimodal Vision lên `gemini-3.1-flash-lite`."""
-    key = (api_key or "").strip() or load_gemini_api_key()
+    """Gửi Multimodal Vision lên `gemini-3.1-flash-lite` (retry 1 lần khi chập chờn)."""
+    key = _resolve_viralls_gemini_key(api_key)
     if not is_valid_gemini_api_key(key):
         raise GeminiClientError(
             "Chưa cấu hình hoặc GEMINI_API_KEY không hợp lệ trong .env.",
@@ -486,8 +570,34 @@ def _call_gemini_vision_director(
             reason="invalid_or_missing_api_key",
         )
 
-    image_b64 = base64.b64encode(contact_sheet_path.read_bytes()).decode("ascii")
+    image_b64 = _encode_contact_sheet_b64(contact_sheet_path)
     tone_guide = _TONE_GUIDES.get(tone, _TONE_GUIDES["shock_twist"])
+
+    if callout_reveal_mode == "tease_then_reveal":
+        callout_guide = (
+            "CHIẾN LƯỢC VÒNG KHOANH ĐỎ (`tease_then_reveal`):\n"
+            "- Ở nửa đầu/giữa video (trong 50% đầu thời lượng, ở beat `hook` hoặc `build`): "
+            "nếu trên Contact Sheet có chi tiết manh mối quan trọng (nhân vật, vật thể...), "
+            'hãy đặt TỐI ĐA 1 beat `impact_fx: "freeze_red_callout"` với `"callout_text": ""` '
+            "(VÒNG TRÒN ĐỎ TRƠN KHÔNG CHỮ) và `focus_xy` trỏ ĐÚNG tọa độ `[x, y]` của manh mối đó; "
+            "lời đọc ở beat này chỉ gợi tò mò để người xem tự soi mà CHƯA nói đáp án ngay.\n"
+            "- Ở khúc gần cuối (`twist` hoặc `payoff`, khoảng 70–90% video): "
+            'BẮT BUỘC giải mã thẳng sự thật cụ thể ("hóa ra là...") gắn trực tiếp với manh mối '
+            "đã khoanh trước đó, đối chiếu rõ tưởng tượng ban đầu vs. thực tế."
+        )
+    elif callout_reveal_mode == "direct_highlight":
+        callout_guide = (
+            "CHIẾN LƯỢC VÒNG KHOANH ĐỎ (`direct_highlight`):\n"
+            '- Đặt TỐI ĐA 1 beat `impact_fx: "freeze_red_callout"` với `"callout_text": ""` '
+            "(VÒNG TRÒN ĐỎ TRƠN KHÔNG CHỮ) tại khoảnh khắc lật mở sự thật (`impact`/`twist`), "
+            "kèm `focus_xy` trỏ chính xác vào điểm mấu chốt."
+        )
+    else:
+        callout_guide = (
+            "CHIẾN LƯỢC KHUNG HÌNH (`off`): "
+            "KHÔNG dùng `freeze_red_callout`; chỉ dùng `slow_push_in`, `punch_zoom_shake` "
+            "hoặc `slow_mo_twist`."
+        )
 
     prompt = (
         "Bạn là AI Vision Director cho kênh video ngắn tiếng Việt Hay Biết Tuốt (HBT).\n"
@@ -498,22 +608,30 @@ def _call_gemini_vision_director(
         f"- Thời lượng video nguồn: {duration_sec:.2f} giây "
         f"(mọi `src_start`, `src_end` BẮT BUỘC nằm trong [0.0, {duration_sec:.2f}])\n"
         f"- Giọng điệu ({tone}): {tone_guide}\n"
-        f"- Transcript / mô tả gốc: {transcript[:1200] if transcript else '(không có)'}\n\n"
-        "YÊU CẦU:\n"
+        f"- Lời thoại / Transcript nguồn:\n{transcript[:1800] if transcript else '(không có)'}\n"
+        f"- Ghi chú sự thật / Ngữ cảnh bổ sung của biên tập viên:\n"
+        f"{context_notes.strip()[:1200] if context_notes.strip() else '(không có)'}\n"
+        f"- Thông tin trích từ link tham khảo:\n"
+        f"{reference_snippets.strip()[:1500] if reference_snippets.strip() else '(không có)'}\n\n"
+        f"{callout_guide}\n\n"
+        "LUẬT CỨNG BẮT BUỘC:\n"
         "1. Chia kịch bản thành **5 đến 10 beats** có mốc `[src_start, src_end]` thật đọc "
         "từ nhãn `[MM:SS.s]` trên ảnh (độ dài mỗi beat >= 0.8s).\n"
-        "2. Cho phép đảo `2.0–3.0s` cao trào nhất lên làm Beat 1 "
-        '(`beat_role: "hook"`) để câu giữ chân 3 giây đầu.\n'
-        '3. Có thể chèn tối đa 1 beat `orig_audio_mode: "pause_listen"` '
-        '(để `voice: ""`) nếu có khoảnh khắc âm thanh/thoại gốc đắt giá.\n'
-        "4. Chọn chính xác `focus_xy` `[x, y]` trong `[0.0, 1.0]` "
-        "trỏ vào tâm vật thể/nhân vật chính.\n"
+        '2. Cho phép đảo `2.0–3.0s` cao trào nhất lên làm Beat 1 (`beat_role: "hook"`).\n'
+        '3. MẶC ĐỊNH MỌI BEAT CÓ LỜI ĐỌC PHẢI ĐẶT `orig_audio_mode: "mute"` '
+        "để tuyệt đối không vọng tiếng nguồn. "
+        'Chỉ đặt `orig_audio_mode: "pause_listen"` (và `voice: ""`) nếu giữ thoại đắt giá.\n'
+        "4. CẤM TUYỆT ĐỐI văn mẫu sáo rỗng như 'ban đầu mọi thứ trông hoàn toàn bình thường', "
+        "'chi tiết quan trọng bắt đầu lộ rõ', 'cả cộng đồng phải soi đi soi lại', "
+        "'ĐIỂM MẤU CHỐT', hay tên biến kỹ thuật tiếng Anh (`myth_reveal`, `shock_twist`...) "
+        "trong `voice` hoặc `callout_text`.\n"
         "5. Luật PacingGovernor: tối đa 2 beat `intensity == 5`, tối đa 1 beat "
-        '`impact_fx == "freeze_red_callout"`, không đặt 2 beat `impact_fx` mạnh liên tiếp.\n'
+        '`impact_fx == "freeze_red_callout"`, không đặt 2 beat `impact_fx` mạnh liên tiếp; '
+        '`callout_text` của vòng khoanh đỏ để `""` (trống, chỉ vẽ vòng đỏ trơn).\n'
         "6. Trả về đúng JSON object:\n"
         "{\n"
         '  "headline_text": "TIÊU ĐỀ IN HOA NGẮN GỌN <= 55 KÝ TỰ",\n'
-        '  "thumbnail_hook": "2-5 TỪ CLICKBAIT SẠCH (VD: SỰ THẬT BUGATTI)",\n'
+        '  "thumbnail_hook": "2-5 TỪ CLICKBAIT SẠCH (VD: SỰ THẬT PHÍA SAU)",\n'
         '  "hero_beat_id": "b04",\n'
         '  "beats": [\n'
         "    {\n"
@@ -522,13 +640,13 @@ def _call_gemini_vision_director(
         '      "intensity": 1..5,\n'
         '      "src_start": 0.0,\n'
         '      "src_end": 2.5,\n'
-        '      "voice": "Lời thuyết minh tiếng Việt tự nhiên, không viết tắt",\n'
-        '      "orig_audio_mode": "mute|low|pause_listen",\n'
+        '      "voice": "Lời thuyết minh tiếng Việt cụ thể bám sát hình & sự thật",\n'
+        '      "orig_audio_mode": "mute|pause_listen",\n'
         '      "impact_fx": "none|slow_push_in|punch_zoom_shake|'
         'freeze_red_callout|slow_mo_twist",\n'
         '      "impact_offset_ratio": 0.65,\n'
         '      "focus_xy": [0.5, 0.5],\n'
-        '      "callout_text": "CHỮ NGẮN KHI KHOANH ĐỎ HOẶC null",\n'
+        '      "callout_text": "",\n'
         '      "sfx_query": "tên SFX tiếng Anh ngắn hoặc null"\n'
         "    }\n"
         "  ]\n"
@@ -553,29 +671,65 @@ def _call_gemini_vision_director(
 
     url = build_gemini_url(VIRALLS_AI_MODEL)
     headers = build_gemini_headers(key)
-    with httpx.Client(timeout=45.0, transport=transport) as client:
-        resp = client.post(url, json=payload, headers=headers)
+    last_exc: Exception | None = None
 
-    if resp.status_code >= 400:
-        raise GeminiClientError(
-            f"Gemini Vision trả HTTP {resp.status_code}: {resp.text[:240]}",
-            status_code=resp.status_code,
-            reason="http_error",
-        )
+    with httpx.Client(timeout=60.0, transport=transport) as client:
+        for attempt in range(2):
+            try:
+                resp = client.post(url, json=payload, headers=headers)
+            except (httpx.TimeoutException, httpx.RequestError) as exc:
+                last_exc = GeminiClientError(
+                    f"Lỗi kết nối/timeout Gemini Vision ({exc.__class__.__name__}: {exc})",
+                    reason="network_error",
+                )
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                raise last_exc from exc
 
-    data = resp.json()
-    candidates = data.get("candidates") or []
-    parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-    raw_text = "".join(str(p.get("text", "")) for p in parts).strip()
-    if not raw_text:
-        raise GeminiClientError(
-            "Gemini Vision không trả nội dung văn bản", reason="invalid_response"
-        )
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                time.sleep(1.0)
+                continue
 
-    parsed = json.loads(_extract_json_text(raw_text))
-    if not isinstance(parsed, dict):
-        raise GeminiClientError("Gemini Vision không trả JSON object", reason="invalid_response")
-    return parsed
+            if resp.status_code >= 400:
+                raise GeminiClientError(
+                    f"Gemini Vision trả HTTP {resp.status_code}: {resp.text[:240]}",
+                    status_code=resp.status_code,
+                    reason="http_error",
+                )
+
+            try:
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+                raw_text = "".join(str(p.get("text", "")) for p in parts).strip()
+                if not raw_text:
+                    raise GeminiClientError(
+                        "Gemini Vision không trả nội dung văn bản", reason="invalid_response"
+                    )
+                parsed = json.loads(_extract_json_text(raw_text))
+                if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+                    parsed = parsed[0]
+                if not isinstance(parsed, dict):
+                    raise GeminiClientError(
+                        "Gemini Vision không trả JSON object", reason="invalid_response"
+                    )
+                return parsed
+            except (GeminiClientError, json.JSONDecodeError, ValueError) as exc:
+                last_exc = (
+                    exc
+                    if isinstance(exc, GeminiClientError)
+                    else GeminiClientError(
+                        f"Gemini Vision trả JSON lỗi ({exc})", reason="invalid_response"
+                    )
+                )
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                raise last_exc from exc
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def generate_viralls_script(
@@ -585,11 +739,17 @@ def generate_viralls_script(
     transcript: str = "",
     *,
     contact_sheet_path: Path | None = None,
+    context_notes: str = "",
+    reference_urls: Sequence[str] = (),
+    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal",
+    mute_source_on_vo: bool = True,
+    reuse_existing_contact_sheet: bool = False,
     api_key: str | None = None,
     transport: httpx.BaseTransport | None = None,
+    reference_transport: httpx.BaseTransport | None = None,
     allow_offline_fallback: bool = False,
 ) -> VirallsScriptResult:
-    """Trích Contact Sheet -> 1 lượt Gemini 3.1 Flash Lite Vision -> `sanitize_viralls_beats`."""
+    """Trích/dùng lại Contact Sheet -> Gemini 3.1 Flash Lite Vision -> `sanitize_viralls_beats`."""
     src = Path(source_path)
     default_cs = (
         src.parent.parent / "contact_sheet.jpg"
@@ -597,45 +757,85 @@ def generate_viralls_script(
         else src.with_name("contact_sheet.jpg")
     )
     cs_path = Path(contact_sheet_path) if contact_sheet_path is not None else default_cs
-    cs_meta = extract_timestamped_contact_sheet(src, cs_path, max_frames=24)
+    if reuse_existing_contact_sheet and cs_path.is_file():
+        with Image.open(cs_path) as existing_im:
+            cs_w, cs_h = existing_im.size
+        cs_meta = ContactSheetMeta(
+            image_path=cs_path,
+            width=cs_w,
+            height=cs_h,
+            cols=6 if cs_w >= 1400 else 4,
+            rows=4,
+            frame_count=16,
+            duration_sec=round(float(source_meta.duration_sec or 15.0), 3),
+            timestamps_sec=[],
+        )
+    else:
+        cs_meta = extract_timestamped_contact_sheet(src, cs_path, max_frames=24)
 
-    duration_sec = cs_meta.duration_sec or source_meta.duration_sec or 5.0
+    duration_sec = float(source_meta.duration_sec or cs_meta.duration_sec or 5.0)
+    eff_transcript = (transcript or source_meta.transcript or "").strip()
+    eff_notes = (context_notes or source_meta.context_notes or "").strip()
+    eff_refs = list(reference_urls) if reference_urls else list(source_meta.reference_urls or [])
+    ref_snippets = fetch_reference_snippets(eff_refs, transport=reference_transport)
+
     used_fallback = False
+    fallback_reason = ""
     try:
         raw_script = _call_gemini_vision_director(
             cs_meta.image_path,
             source_meta,
             duration_sec,
             tone,
-            transcript,
+            eff_transcript,
+            context_notes=eff_notes,
+            reference_snippets=ref_snippets,
+            callout_reveal_mode=callout_reveal_mode,
             api_key=api_key,
             transport=transport,
         )
-    except Exception:
+    except Exception as exc:
         if not allow_offline_fallback:
             raise
         used_fallback = True
-        raw_script = _offline_fallback_script(source_meta, duration_sec, tone)
+        fallback_reason = f"{exc.__class__.__name__}: {exc}"
+        logger.warning("Gemini Vision Director rơi về fallback (%s)", fallback_reason)
+        raw_script = _offline_fallback_script(
+            source_meta, duration_sec, tone, callout_reveal_mode=callout_reveal_mode
+        )
 
     raw_beats = raw_script.get("beats") or []
     sanitized, resolved_hero = sanitize_viralls_beats(
         raw_beats,
         duration_sec,
         hero_beat_id=str(raw_script.get("hero_beat_id") or ""),
+        source_has_speech=source_meta.source_has_speech,
+        mute_source_on_vo=mute_source_on_vo,
+        callout_reveal_mode=callout_reveal_mode,
     )
     bounded = _ensure_beat_count_5_to_10(sanitized, duration_sec)
     final_beats, final_hero = sanitize_viralls_beats(
         bounded,
         duration_sec,
         hero_beat_id=resolved_hero,
+        source_has_speech=source_meta.source_has_speech,
+        mute_source_on_vo=mute_source_on_vo,
+        callout_reveal_mode=callout_reveal_mode,
     )
 
     headline = (
-        str(raw_script.get("headline_text") or source_meta.original_title or "VIDEO VIRALLS")
+        _strip_forbidden_tech_tokens(
+            str(raw_script.get("headline_text") or source_meta.original_title or "VIDEO VIRALLS")
+        )
         .strip()
         .upper()
     )
-    hook_words = str(raw_script.get("thumbnail_hook") or "SỰ THẬT BẤT NGỜ").strip().upper().split()
+    hook_words = (
+        _strip_forbidden_tech_tokens(str(raw_script.get("thumbnail_hook") or "SỰ THẬT BẤT NGỜ"))
+        .strip()
+        .upper()
+        .split()
+    )
     if len(hook_words) < 2:
         hook_words = ["SỰ", "THẬT", "BẤT", "NGỜ"]
     thumbnail_hook = " ".join(hook_words[:5])
@@ -661,4 +861,5 @@ def generate_viralls_script(
         contact_sheet=cs_meta,
         model=VIRALLS_AI_MODEL,
         used_fallback=used_fallback,
+        fallback_reason=fallback_reason,
     )

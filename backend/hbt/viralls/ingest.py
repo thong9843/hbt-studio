@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
+import html
 import importlib.util
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS, probe_media_info
+from hbt.config import load_settings
+from hbt.pipeline.whisper import WhisperConfig, WhisperFailed, is_installed, run_whisper
+from hbt.shared.ffmpeg_utils import (
+    FFMPEG_RESOURCE_CLAMP,
+    WINDOWS_LOW_PRIO_FLAGS,
+    probe_media_info,
+    run_ffmpeg_low_prio,
+)
 from hbt.shared.llm.gemini import GeminiClientError, generate_structured_json
 from hbt.viralls.models import (
     DEFAULT_SOURCE_CACHE_MAX_BYTES,
@@ -309,6 +320,177 @@ def _extract_channel_handle(meta: dict[str, Any]) -> str:
     return ""
 
 
+_TIMESTAMP_TAG_RE = re.compile(r"\[\d+(?::\d+)?(?:\.\d+)?s?\]")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _count_transcript_words(text: str) -> int:
+    """Đếm số từ thật trong transcript (loại nhãn thời gian `[MM:SS.s]`)."""
+    no_tags = _TIMESTAMP_TAG_RE.sub(" ", text or "")
+    return len(re.findall(r"[^\W_]+", no_tags))
+
+
+def _format_syllables_transcript(syllables: Sequence[tuple[str, float, float]]) -> str:
+    """Gom chuỗi âm tiết Whisper thành các dòng `[MM:SS.s] câu thoại` gọn cho LLM."""
+    if not syllables:
+        return ""
+    lines: list[str] = []
+    chunk_words: list[str] = []
+    chunk_start = float(syllables[0][1])
+    prev_end = chunk_start
+
+    for word, st, en in syllables:
+        clean_w = str(word or "").strip()
+        if not clean_w:
+            continue
+        if chunk_words and (
+            (st - prev_end) > 0.75 or (en - chunk_start) >= 4.2 or len(chunk_words) >= 14
+        ):
+            mins = int(chunk_start // 60)
+            rem = chunk_start - mins * 60
+            lines.append(f"[{mins:02d}:{rem:04.1f}] {' '.join(chunk_words)}")
+            chunk_words = []
+            chunk_start = float(st)
+        if not chunk_words:
+            chunk_start = float(st)
+        chunk_words.append(clean_w)
+        prev_end = float(en)
+
+    if chunk_words:
+        mins = int(chunk_start // 60)
+        rem = chunk_start - mins * 60
+        lines.append(f"[{mins:02d}:{rem:04.1f}] {' '.join(chunk_words)}")
+    return "\n".join(lines[:100])
+
+
+def extract_source_transcript_whisper(
+    source_path: Path,
+    *,
+    models_dir: Path | None = None,
+    timeout_s: int = 90,
+) -> str:
+    """Bóc lời thoại nguồn bằng Whisper local khi yt-dlp không lấy được phụ đề."""
+    src = Path(source_path)
+    if not src.is_file() or not is_installed():
+        return ""
+    resolved_models = Path(models_dir) if models_dir is not None else load_settings().models_dir
+    try:
+        with tempfile.TemporaryDirectory(prefix="viralls_whisper_src_") as tmp:
+            wav_path = Path(tmp) / "source_16k.wav"
+            run_ffmpeg_low_prio(
+                [
+                    *FFMPEG_RESOURCE_CLAMP,
+                    "-i",
+                    str(src),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(wav_path),
+                ],
+                timeout=45.0,
+            )
+            if not wav_path.is_file() or wav_path.stat().st_size < 1600:
+                return ""
+            cfg = WhisperConfig(
+                model="small",
+                device="cpu",
+                timeout=max(20, int(timeout_s)),
+                models_dir=resolved_models,
+            )
+            wrun = run_whisper(wav_path, "", cfg, log=lambda msg: logger.debug("%s", msg))
+            return _format_syllables_transcript(wrun.syllables)
+    except (WhisperFailed, Exception) as exc:
+        logger.info("Không bóc được transcript Whisper cho %s (%s)", src.name, exc)
+        return ""
+
+
+def _trim_snippet_words(text: str, max_chars: int = 600) -> str:
+    clean = " ".join(html.unescape(_HTML_TAG_RE.sub(" ", text or "")).split()).strip()
+    if len(clean) <= max_chars:
+        return clean
+    cut = clean[: max_chars - 1].rsplit(" ", 1)[0].strip()
+    return cut if len(cut) >= max_chars // 2 else clean[: max_chars - 1].strip()
+
+
+def _extract_meta_content(page_html: str, *names: str) -> str:
+    for name in names:
+        esc = re.escape(name)
+        m = re.search(
+            rf'<meta[^>]+(?:property|name)=["\']{esc}["\'][^>]+content=["\'](.*?)["\']',
+            page_html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not m:
+            m = re.search(
+                rf'<meta[^>]+content=["\'](.*?)["\'][^>]+(?:property|name)=["\']{esc}["\']',
+                page_html,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return ""
+
+
+def fetch_reference_snippets(
+    urls: Sequence[str],
+    *,
+    timeout: float = 4.0,
+    transport: httpx.BaseTransport | None = None,
+) -> str:
+    """Lấy tiêu đề / og:description gọn (<= 600 ký tự/link, chỉ http/https) cho AI Vision."""
+    clean_urls: list[str] = []
+    seen: set[str] = set()
+    for raw in urls or ():
+        u = str(raw or "").strip()
+        if not u or u in seen:
+            continue
+        if not re.match(r"^https?://", u, re.IGNORECASE):
+            continue
+        seen.add(u)
+        clean_urls.append(u)
+        if len(clean_urls) >= 5:
+            break
+
+    if not clean_urls:
+        return ""
+
+    blocks: list[str] = []
+    with httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; HBT-Studio/1.0)"},
+        transport=transport,
+    ) as client:
+        for u in clean_urls:
+            title_txt = ""
+            desc_txt = ""
+            try:
+                resp = client.get(u)
+                if resp.status_code < 400:
+                    raw_html = resp.text[:250_000]
+                    og_title = _extract_meta_content(raw_html, "og:title", "twitter:title")
+                    m_title = re.search(
+                        r"<title[^>]*>(.*?)</title>", raw_html, flags=re.IGNORECASE | re.DOTALL
+                    )
+                    title_txt = og_title or (m_title.group(1).strip() if m_title else "")
+                    desc_txt = _extract_meta_content(
+                        raw_html, "og:description", "description", "twitter:description"
+                    )
+            except Exception:
+                pass
+            combined = " — ".join(p for p in (title_txt, desc_txt) if p)
+            snippet = _trim_snippet_words(combined, 600) if combined else ""
+            if snippet:
+                blocks.append(f"- {u}: {snippet}")
+            else:
+                blocks.append(f"- Link tham khảo: {u}")
+    return "\n".join(blocks)
+
+
 def _extract_transcript_from_meta(meta: dict[str, Any]) -> str:
     """Trích văn bản phụ đề/transcript nhẹ từ metadata (hoặc description làm fallback)."""
     for bucket_key in ("subtitles", "automatic_captions"):
@@ -503,6 +685,7 @@ def ingest_source(
     cache_max_bytes: int = DEFAULT_SOURCE_CACHE_MAX_BYTES,
     api_key: str | None = None,
     transport: httpx.BaseTransport | None = None,
+    enable_whisper_transcript: bool | None = None,
 ) -> IngestResult:
     """Probe metadata 0 MB rồi tải `<=90s` trực tiếp hoặc cắt 45–90s qua `--download-sections`."""
     clean_url = (url or "").strip()
@@ -566,6 +749,18 @@ def ingest_source(
         )
     )
 
+    use_whisper = (
+        enable_whisper_transcript
+        if enable_whisper_transcript is not None
+        else (not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+    )
+    if len(transcript.strip()) < 40 and use_whisper and source_path.is_file():
+        whisper_txt = extract_source_transcript_whisper(source_path)
+        if whisper_txt.strip():
+            transcript = whisper_txt
+
+    has_speech = _count_transcript_words(transcript) >= 6
+
     source_meta = SourceMeta(
         url=str(meta.get("webpage_url") or clean_url),
         platform=str(meta.get("extractor_key") or "youtube").lower(),
@@ -577,6 +772,8 @@ def ingest_source(
         section_start=selected_section[0] if selected_section else None,
         section_end=selected_section[1] if selected_section else None,
         auto_cleanup_source=True,
+        transcript=transcript,
+        source_has_speech=has_speech,
     )
 
     ws_root = _resolve_workspace_root(dest, workspace_dir)

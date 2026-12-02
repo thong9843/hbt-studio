@@ -223,6 +223,17 @@ def run_viralls_preflight(
             )
         )
 
+    if project.script_meta.used_fallback:
+        reason = (project.script_meta.fallback_reason or "").strip()
+        suffix = f" ({reason})" if reason else ""
+        issues.append(
+            PreflightIssue(
+                level="warn",
+                code="FALLBACK_SCRIPT_USED",
+                message=f"Kịch bản hiện tại được sinh bằng chế độ dự phòng offline{suffix}.",
+            )
+        )
+
     src_dur = float(project.source.duration_sec or 0.0)
     if not src.is_file():
         issues.append(
