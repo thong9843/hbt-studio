@@ -3,7 +3,16 @@ import { cx } from './cx';
 import './ui.css';
 
 export type BadgeTone =
-  'neutral' | 'red' | 'yel' | 'ok' | 'danger' | 'core' | 'postv' | 'chatting' | 'stickv';
+  | 'neutral'
+  | 'red'
+  | 'yel'
+  | 'ok'
+  | 'danger'
+  | 'core'
+  | 'postv'
+  | 'chatting'
+  | 'stickv'
+  | 'viralls';
 
 interface Props extends HTMLAttributes<HTMLSpanElement> {
   tone?: BadgeTone;

@@ -40,9 +40,13 @@ export function inferJobEngine(
     explicitEngine === 'core' ||
     explicitEngine === 'postv' ||
     explicitEngine === 'chatting' ||
-    explicitEngine === 'stickv'
+    explicitEngine === 'stickv' ||
+    explicitEngine === 'viralls'
   ) {
     return explicitEngine;
+  }
+  if (kind === 'viralls' || kind === 'viralls_create' || kind === 'viralls_render') {
+    return 'viralls';
   }
   if (kind === 'stickv') return 'stickv';
   if (kind === 'postv_quick' || kind === 'postv_auto') return 'postv';
@@ -61,6 +65,9 @@ export function resolveJobRoute(
   }
   const cleanSlug = (slug ?? '').trim();
   const encSlug = cleanSlug ? encodeURIComponent(cleanSlug) : '';
+  if (engine === 'viralls') {
+    return encSlug ? `/viralls?slug=${encSlug}` : '/viralls';
+  }
   if (engine === 'stickv') {
     return encSlug ? `/stickv?slug=${encSlug}` : '/stickv';
   }

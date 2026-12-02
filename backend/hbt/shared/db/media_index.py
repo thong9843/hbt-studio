@@ -11,7 +11,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_DB_PATH = REPO_ROOT / "workspace" / "studio.db"
 PIPELINE_STAGES = ("draft", "rendered", "edited", "scheduled", "published")
-VALID_ENGINES = ("core", "postv", "chatting", "clipper", "editor", "stickv")
+VALID_ENGINES = ("core", "postv", "chatting", "clipper", "editor", "stickv", "viralls")
 _SKIP_DIR_PARTS = {"build", "chunks", ".git", "node_modules"}
 
 
@@ -514,6 +514,39 @@ def sync_renders_from_disk(
                         publish_text=pub_txt,
                         cover_path=cover_p,
                     )
+
+        # 5. workspace/viralls/<slug>/renders/final.mp4 (Viralls)
+        viralls_dir = workspace_dir / "viralls"
+        if viralls_dir.is_dir():
+            for vdir in viralls_dir.iterdir():
+                rdir = vdir / "renders"
+                final_mp4 = rdir / "final.mp4"
+                if not (vdir.is_dir() and _is_valid_render_mp4(final_mp4)):
+                    continue
+                v_title = vdir.name
+                vjson = vdir / "project.json"
+                if vjson.is_file():
+                    try:
+                        vdata = json.loads(vjson.read_text(encoding="utf-8"))
+                        vstyle = vdata.get("style") or {}
+                        vsource = vdata.get("source") or {}
+                        v_title = str(
+                            vstyle.get("headline_text")
+                            or vsource.get("original_title")
+                            or vdir.name
+                        )
+                    except Exception:
+                        pass
+                dur, pub_txt, cover_p, _ = _read_render_sidecars(final_mp4)
+                _index_mp4(
+                    final_mp4,
+                    engine="viralls",
+                    slug=vdir.name,
+                    title=v_title,
+                    duration_sec=dur,
+                    publish_text=pub_txt,
+                    cover_path=cover_p,
+                )
 
     conn = init_db(db_path)
     try:

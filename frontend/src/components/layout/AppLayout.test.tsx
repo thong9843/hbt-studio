@@ -71,6 +71,7 @@ describe('Unified Studio UI: AppLayout & Sidebar & HbtCorePage', () => {
       'PostV',
       'Chatting',
       'StickV',
+      'Viralls',
       'Thư viện',
     ]);
 

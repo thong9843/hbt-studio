@@ -1,6 +1,13 @@
 import { useNavigate } from 'react-router-dom';
 import { useNewProject } from '../../hooks/newProject';
-import { MessagesSquareIcon, PlusIcon, SmartphoneIcon, SparklesIcon, ZapIcon } from '../icons';
+import {
+  FlameIcon,
+  MessagesSquareIcon,
+  PlusIcon,
+  SmartphoneIcon,
+  SparklesIcon,
+  ZapIcon,
+} from '../icons';
 import { Drawer } from '../ui/Drawer';
 
 interface QuickCreateDrawerProps {
@@ -48,6 +55,16 @@ const ENGINES = [
     icon: SparklesIcon,
     accent: 'border-engine-stickv/30 bg-engine-stickv-soft/60 hover:border-engine-stickv',
     badge: 'bg-engine-stickv text-white',
+  },
+  {
+    id: 'viralls',
+    to: '/viralls',
+    title: 'Viralls — Biên tập & Lồng tiếng 60fps',
+    desc: 'Quét Radar kênh hoặc dán link clip hot, đạo diễn cắt beat, khóa nhịp TTS & bìa 9:16/3:2.',
+    cta: 'Tạo video Viralls',
+    icon: FlameIcon,
+    accent: 'border-engine-core/30 bg-engine-core-soft/60 hover:border-engine-core',
+    badge: 'bg-brand text-white',
   },
 ] as const;
 

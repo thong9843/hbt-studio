@@ -18,7 +18,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from hbt.app_settings import AppSettingsStore
 from hbt.config import ALLOWED_FPS
@@ -217,9 +217,12 @@ def check_render_tools() -> None:
 def infer_engine_and_route(
     kind: str, slug: str, *, engine_hint: str = "", route_hint: str = ""
 ) -> tuple[str, str]:
-    """Chuẩn hoá cặp `(engine, route)` cho mọi loại job của 4 động cơ."""
+    """Chuẩn hoá cặp `(engine, route)` cho mọi loại job của 5 động cơ."""
     raw = (kind or "").strip()
-    if raw in ("stickv", "stickv_render"):
+    if raw in ("viralls", "viralls_create", "viralls_render"):
+        engine = "viralls"
+        route = f"/viralls?slug={slug}" if slug else "/viralls"
+    elif raw in ("stickv", "stickv_render"):
         engine = "stickv"
         route = f"/stickv?slug={slug}" if slug else "/stickv"
     elif raw in ("chatting_auto", "chatting_render"):
@@ -660,6 +663,12 @@ class JobManager:
                 return
             if job.kind in ("stickv", "stickv_render"):
                 self._run_stickv_render(job)
+                return
+            if job.kind == "viralls_create":
+                self._run_viralls_create(job)
+                return
+            if job.kind == "viralls_render":
+                self._run_viralls_render(job)
                 return
             folder = self.storage.project_dir(job.slug)
             cfg = self.app_settings.load() if self.app_settings is not None else None
@@ -2050,4 +2059,296 @@ class JobManager:
             job._finish(CANCELLED)
         except BaseException as e:  # noqa: BLE001
             log.exception("Lỗi job stickv: %s", e)
+            job._finish(FAILED, error=str(e) or e.__class__.__name__)
+
+    @staticmethod
+    def _unique_viralls_slug(ws: Path, url: str, requested_slug: str | None = None) -> str:
+        from hbt.viralls.storage import slugify_viralls, viralls_root
+
+        root = viralls_root(ws)
+        if requested_slug and requested_slug.strip():
+            base = slugify_viralls(requested_slug)
+        else:
+            m = re.search(r"(?:v=|/shorts/|youtu\.be/|/video/)([A-Za-z0-9_-]{5,18})", url or "")
+            raw_hint = f"viralls-{m.group(1).lower()}" if m else f"viralls-{uuid.uuid4().hex[:6]}"
+            base = slugify_viralls(raw_hint)
+        if not (root / base).exists():
+            return base
+        idx = 2
+        while (root / f"{base}-{idx}").exists():
+            idx += 1
+        return f"{base}-{idx}"
+
+    def submit_viralls_create(
+        self,
+        *,
+        url: str,
+        slug: str | None = None,
+        frame_layout: str = "smart_blur",
+        narrative_tone: str = "shock_twist",
+        voice_id: str = "adam_bua",
+    ) -> Job:
+        """Đưa job tạo dự án Viralls (Ingest + Vision Director) vào hàng đợi chung."""
+        clean_url = (url or "").strip()
+        if not clean_url:
+            raise Unprocessable("Thiếu URL video nguồn để tạo dự án Viralls")
+        ws = self.storage.workspace_dir
+        chosen_slug = self._unique_viralls_slug(ws, clean_url, slug)
+        if self.is_busy(chosen_slug):
+            raise Conflict("Dự án Viralls đang bận, hãy đợi xong hoặc huỷ")
+
+        job = Job(
+            uuid.uuid4().hex[:12],
+            chosen_slug,
+            False,
+            None,
+            None,
+            False,
+            kind="viralls_create",
+            mode="final",
+            stage="Tải nguồn",
+            engine="viralls",
+            title=chosen_slug,
+            route=f"/viralls?slug={chosen_slug}",
+        )
+        job.viralls_create_options = {  # type: ignore[attr-defined]
+            "url": clean_url,
+            "frame_layout": frame_layout,
+            "narrative_tone": narrative_tone,
+            "voice_id": voice_id,
+        }
+        job._progress(
+            3.0,
+            "Tải nguồn",
+            "Đang đưa tác vụ phân tích nguồn Viralls vào hàng đợi...",
+            stage="Tải nguồn",
+            percent=3.0,
+        )
+        with self._lock:
+            self._jobs[job.id] = job
+            self._prune()
+        self._pool.submit(self._run, job)
+        return job
+
+    def _run_viralls_create(self, job: Job) -> None:
+        """Thực thi chuỗi Ingest -> Contact Sheet -> AI Vision Director cho dự án Viralls."""
+        from hbt.viralls.ingest import ingest_source
+        from hbt.viralls.models import VirallsProject, VirallsStyle
+        from hbt.viralls.storage import save_viralls_project, viralls_project_dir
+        from hbt.viralls.vision_director import generate_viralls_script
+
+        opts: dict[str, Any] = getattr(job, "viralls_create_options", {}) or {}
+        url = str(opts.get("url") or "").strip()
+        frame_layout = str(opts.get("frame_layout") or "smart_blur")
+        tone = str(opts.get("narrative_tone") or "shock_twist")
+        voice_id = str(opts.get("voice_id") or "adam_bua")
+        ws = self.storage.workspace_dir
+        pdir = viralls_project_dir(ws, job.slug)
+        pdir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            with cancel.use_token(job.token):
+                job.token.check()
+                job._progress(10.0, "Tải nguồn", "Đang tải video nguồn & trích metadata...")
+                ing = ingest_source(url, pdir, workspace_dir=ws)
+                job.token.check()
+
+                job._progress(
+                    45.0,
+                    "AI Vision Director",
+                    "Đang trích Contact Sheet & phân tích kịch bản Gemini Vision...",
+                )
+                script_res = generate_viralls_script(
+                    ing.source_path,
+                    ing.source_meta,
+                    tone=tone,
+                    transcript=ing.transcript,
+                    contact_sheet_path=pdir / "contact_sheet.jpg",
+                    allow_offline_fallback=True,
+                )
+                job.token.check()
+
+                proj = VirallsProject(
+                    slug=job.slug,
+                    source=ing.source_meta,
+                    style=VirallsStyle(
+                        narrative_tone=tone,  # type: ignore[arg-type]
+                        frame_layout=frame_layout,  # type: ignore[arg-type]
+                        headline_text=script_res.headline_text,
+                        credit_label=ing.source_meta.default_credit_label(),
+                        voice_id=voice_id or "adam_bua",
+                    ),
+                    beats=script_res.beats,
+                    thumbnail=script_res.thumbnail,
+                )
+                saved = save_viralls_project(ws, proj)
+                job.title = saved.style.headline_text or saved.slug
+                job._progress(
+                    100.0,
+                    "Hoàn tất",
+                    "Đã phân tích xong kịch bản Viralls",
+                    stage="Hoàn tất",
+                    percent=100.0,
+                )
+                job._finish(
+                    DONE,
+                    output={
+                        "slug": saved.slug,
+                        "project": saved.model_dump(mode="json"),
+                        "contact_sheet": (
+                            f"/api/viralls/projects/{saved.slug}/file/contact_sheet.jpg"
+                        ),
+                        "used_fallback": script_res.used_fallback,
+                    },
+                )
+        except RenderCancelled:
+            job._finish(CANCELLED)
+        except BaseException as e:  # noqa: BLE001
+            log.exception("Lỗi job viralls_create '%s': %s", job.slug, e)
+            job._finish(FAILED, error=str(e) or e.__class__.__name__)
+
+    def submit_viralls_render(
+        self,
+        slug: str,
+        *,
+        mode: Literal["preview", "final"] = "final",
+        generate_packaging: bool = True,
+    ) -> Job:
+        """Đưa job dựng video Viralls (Preview 10s / Final 60fps) vào hàng đợi chung."""
+        from hbt.viralls.storage import load_viralls_project
+
+        proj = load_viralls_project(self.storage.workspace_dir, slug)
+        if not proj.beats:
+            raise Unprocessable("Dự án Viralls chưa có beat nào để dựng")
+        if self.is_busy(slug):
+            raise Conflict("Dự án Viralls đang bận, hãy đợi xong hoặc huỷ")
+        if self._tool_check is not None:
+            self._tool_check()
+
+        total_beats = len(proj.beats)
+        job = Job(
+            uuid.uuid4().hex[:12],
+            slug,
+            mode == "preview",
+            None,
+            None,
+            False,
+            kind="viralls_render",
+            mode=mode,
+            stage="TTS",
+            current_beat=0 if total_beats else None,
+            total_beats=total_beats,
+            engine="viralls",
+            title=proj.style.headline_text or proj.source.original_title or slug,
+            route=f"/viralls?slug={slug}",
+        )
+        job.viralls_generate_packaging = bool(generate_packaging)  # type: ignore[attr-defined]
+        job._progress(
+            2.0,
+            "TTS",
+            "Đã đưa vào hàng đợi dựng Viralls...",
+            stage="TTS",
+            current_beat=0 if total_beats else None,
+            total_beats=total_beats,
+            percent=2.0,
+        )
+        with self._lock:
+            self._jobs[job.id] = job
+            self._prune()
+        self._pool.submit(self._run, job)
+        return job
+
+    def _run_viralls_render(self, job: Job) -> None:
+        """Thực thi pipeline render_viralls (TTS -> Time-Lock -> Whisper -> Render -> Packaging)."""
+        from hbt.viralls.render import render_viralls
+        from hbt.viralls.storage import load_viralls_project, viralls_project_dir
+
+        def on_progress(pct: float, stage: str, msg: str) -> None:
+            job._progress(
+                pct,
+                stage,
+                msg,
+                stage=stage,
+                percent=round(float(pct), 1),
+                text=msg,
+            )
+
+        try:
+            ws = self.storage.workspace_dir
+            proj = load_viralls_project(ws, job.slug)
+            pdir = viralls_project_dir(ws, job.slug)
+            gen_pkg = bool(getattr(job, "viralls_generate_packaging", True))
+            mode: Literal["preview", "final"] = "preview" if job.preview else "final"
+
+            active_voice = self.voice
+            if active_voice is not None:
+                try:
+                    v_status = active_voice.status()
+                    if not getattr(v_status, "ok", False):
+                        active_voice = None
+                except Exception:
+                    active_voice = None
+
+            with cancel.use_token(job.token):
+                res = render_viralls(
+                    proj,
+                    pdir,
+                    mode=mode,
+                    voice_provider=active_voice,
+                    library_dir=self.library_dir,
+                    workspace_dir=ws,
+                    brand_dir=self.brand_dir,
+                    generate_packaging=gen_pkg,
+                    on_progress=on_progress,
+                    cancel_token=job.token,
+                )
+
+            proj_title = proj.style.headline_text or proj.source.original_title or job.slug
+            if mode == "final":
+                self._upsert_render_index(
+                    engine="viralls",
+                    slug=job.slug,
+                    title=proj_title,
+                    video_path=res.output_path,
+                    cover_path=res.cover_9x16_path or "",
+                    duration_sec=float(res.duration_sec or 0.0),
+                    publish_path=res.publish_txt_path,
+                )
+
+            def _file_url(path: Path | None) -> str | None:
+                if path is None:
+                    return None
+                try:
+                    rel = Path(path).resolve().relative_to(pdir.resolve()).as_posix()
+                    return f"/api/viralls/projects/{job.slug}/file/{rel}"
+                except ValueError:
+                    return None
+
+            job.stage = "Hoàn tất"
+            job.progress = 100.0
+            job._finish(
+                DONE,
+                output={
+                    "slug": job.slug,
+                    "mode": mode,
+                    "video": _file_url(res.output_path),
+                    "cover_9x16": _file_url(res.cover_9x16_path),
+                    "youtube_3x2": _file_url(res.youtube_3x2_path),
+                    "publish_txt": _file_url(res.publish_txt_path),
+                    "publish_kit_json": _file_url(res.publish_kit_path),
+                    "storyboard": _file_url(res.storyboard_path),
+                    "duration": round(float(res.duration_sec or 0.0), 3),
+                    "width": res.width,
+                    "height": res.height,
+                    "fps": res.fps,
+                    "lufs": res.integrated_lufs,
+                    "alignment_source": res.alignment_source,
+                    "source_cleaned": res.source_cleaned,
+                    "warnings": list(res.warnings),
+                },
+            )
+        except RenderCancelled:
+            job._finish(CANCELLED)
+        except BaseException as e:  # noqa: BLE001
+            log.exception("Lỗi job viralls_render '%s': %s", job.slug, e)
             job._finish(FAILED, error=str(e) or e.__class__.__name__)

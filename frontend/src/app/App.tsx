@@ -21,6 +21,7 @@ import { SettingsPage } from '../pages/SettingsPage';
 import { ChattingHome } from '../pages/chatting/ChattingHome';
 import { ChattingEditor } from '../pages/chatting/ChattingEditor';
 import { StickvPage } from '../pages/StickvPage';
+import { VirallsPage } from '../pages/viralls/VirallsPage';
 
 export function App() {
   return (
@@ -48,6 +49,7 @@ export function App() {
           <Route path="chatting" element={<ChattingHome />} />
           <Route path="chatting/:slug" element={<ChattingEditor />} />
           <Route path="stickv" element={<StickvPage />} />
+          <Route path="viralls" element={<VirallsPage />} />
           <Route path="library" element={<AssetHubPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />

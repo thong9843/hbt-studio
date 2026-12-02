@@ -27,6 +27,7 @@ from hbt.api import (
     projects,
     script,
     stickv,
+    viralls,
     voices,
 )
 from hbt.api import render as render_api
@@ -164,6 +165,7 @@ def create_app(
         core,
         stickv,
         cinema,
+        viralls,
     ):
         app.include_router(module.router, prefix="/api")
     return app

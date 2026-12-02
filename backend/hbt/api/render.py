@@ -48,6 +48,9 @@ def _public_kind(job: Job) -> str:
         "hbt_core_prepare",
         "chatting_auto",
         "chatting_render",
+        "viralls",
+        "viralls_create",
+        "viralls_render",
     ):
         return raw
     return "preview" if job.preview else "final"

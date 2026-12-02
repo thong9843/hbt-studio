@@ -352,7 +352,8 @@
   white-space: nowrap;
 }
 .ui-badge-red,
-.ui-badge-core {
+.ui-badge-core,
+.ui-badge-viralls {
   background: var(--tint-red);
   color: var(--on-tint-red);
 }
