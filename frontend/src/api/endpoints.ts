@@ -59,6 +59,7 @@ import type {
   OnlineTunaItem,
   PuppetSlotKey,
   PuppetStatusResponse,
+  VirallsCalloutRevealMode,
   VirallsCandidate,
   VirallsFrameLayout,
   VirallsNarrativeTone,
@@ -631,6 +632,10 @@ export const api = {
     frame_layout?: VirallsFrameLayout;
     narrative_tone?: VirallsNarrativeTone;
     voice_id?: string;
+    context_notes?: string;
+    reference_urls?: string[];
+    callout_reveal_mode?: VirallsCalloutRevealMode;
+    mute_source_on_vo?: boolean;
   }) => apiRequest<{ job_id: string; slug: string }>('POST', '/viralls/projects', { json: body }),
   getVirallsProject: (slug: string) =>
     apiGet<VirallsProjectDetail>(`/viralls/projects/${enc(slug)}`),
@@ -640,6 +645,19 @@ export const api = {
       Pick<VirallsProject, 'source' | 'style' | 'thumbnail' | 'beats' | 'publish_draft'>
     >,
   ) => apiRequest<VirallsProjectDetail>('PUT', `/viralls/projects/${enc(slug)}`, { json: body }),
+  regenerateVirallsScript: (
+    slug: string,
+    body: {
+      narrative_tone?: VirallsNarrativeTone;
+      context_notes?: string;
+      reference_urls?: string[];
+      callout_reveal_mode?: VirallsCalloutRevealMode;
+      mute_source_on_vo?: boolean;
+    },
+  ) =>
+    apiRequest<VirallsProjectDetail>('POST', `/viralls/projects/${enc(slug)}/regenerate-script`, {
+      json: body,
+    }),
   deleteVirallsProject: (slug: string) =>
     apiRequest<{ ok: boolean; deleted: string }>('DELETE', `/viralls/projects/${enc(slug)}`),
   runVirallsPreflight: (slug: string) =>

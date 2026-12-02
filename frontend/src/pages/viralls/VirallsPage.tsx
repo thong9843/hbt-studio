@@ -4,6 +4,7 @@ import { useSearchParams } from 'react-router-dom';
 import { api } from '../../api/endpoints';
 import type {
   VirallsBeat,
+  VirallsCalloutRevealMode,
   VirallsCandidate,
   VirallsFrameLayout,
   VirallsNarrativeTone,
@@ -20,7 +21,7 @@ import { CopyIcon, DownloadIcon, SparklesIcon } from '../../components/icons';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
-import { Input } from '../../components/ui/Field';
+import { Input, Textarea } from '../../components/ui/Field';
 import { SegmentedControl } from '../../components/ui/SegmentedControl';
 import { StudioSelect } from '../../components/ui/StudioSelect';
 import { Switch } from '../../components/ui/Switch';
@@ -40,6 +41,25 @@ const PRESET_OPTIONS: { id: VirallsThumbnailPreset; label: string }[] = [
   { id: 'split_contrast', label: vi.viralls.presets.split_contrast },
   { id: 'editorial_hook', label: vi.viralls.presets.editorial_hook },
 ];
+
+const CALLOUT_MODE_OPTIONS: { id: VirallsCalloutRevealMode; label: string }[] = [
+  { id: 'tease_then_reveal', label: vi.viralls.calloutRevealModes.tease_then_reveal },
+  { id: 'direct_highlight', label: vi.viralls.calloutRevealModes.direct_highlight },
+  { id: 'off', label: vi.viralls.calloutRevealModes.off },
+];
+
+function parseRefUrlsText(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\n,]+/)) {
+    const trimmed = part.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
 
 function VirallsVideoStage({
   src,
@@ -91,12 +111,17 @@ export function VirallsPage() {
   const [createFrameLayout, setCreateFrameLayout] = useState<VirallsFrameLayout>('smart_blur');
   const [createTone, setCreateTone] = useState<VirallsNarrativeTone>('shock_twist');
   const [createVoiceId, setCreateVoiceId] = useState('adam_bua');
+  const [createContextOpen, setCreateContextOpen] = useState(false);
+  const [createContextNotes, setCreateContextNotes] = useState('');
+  const [createRefUrlsText, setCreateRefUrlsText] = useState('');
   const [radarCandidates, setRadarCandidates] = useState<VirallsCandidate[]>([]);
 
   // Dự án đang chọn & bản nháp biên tập
   const [selectedSlug, setSelectedSlug] = useState<string>(urlSlug);
   const [draft, setDraft] = useState<VirallsProject | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [editContextOpen, setEditContextOpen] = useState(false);
+  const [editRefUrlsText, setEditRefUrlsText] = useState('');
   const [selectedBeatId, setSelectedBeatId] = useState<string | null>(null);
   const [preflightReport, setPreflightReport] = useState<VirallsPreflightReport | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
@@ -141,11 +166,13 @@ export function VirallsPage() {
       if (!selectedSlug) {
         setDraft(null);
         setSelectedBeatId(null);
+        setEditRefUrlsText('');
         setDirty(false);
       }
       return;
     }
     setDraft(p);
+    setEditRefUrlsText((p.source.reference_urls ?? []).join('\n'));
     setDirty(false);
     setSelectedBeatId((prev) =>
       prev && p.beats.some((b) => b.id === prev) ? prev : (p.beats[0]?.id ?? null),
@@ -208,6 +235,10 @@ export function VirallsPage() {
         frame_layout: createFrameLayout,
         narrative_tone: createTone,
         voice_id: createVoiceId,
+        context_notes: createContextNotes.trim(),
+        reference_urls: parseRefUrlsText(createRefUrlsText),
+        callout_reveal_mode: 'tease_then_reveal',
+        mute_source_on_vo: true,
       }),
     onSuccess: (res) => {
       renderStatus.attachJob({
@@ -228,9 +259,32 @@ export function VirallsPage() {
   const applyDetailPayload = (res: VirallsProjectDetail) => {
     queryClient.setQueryData(['viralls-project', res.project.slug], res);
     setDraft(res.project);
+    setEditRefUrlsText((res.project.source.reference_urls ?? []).join('\n'));
     setDirty(false);
     void queryClient.invalidateQueries({ queryKey: ['viralls-projects'] });
   };
+
+  const regenScriptMut = useMutation({
+    mutationFn: () => {
+      if (!draft) throw new Error('Chưa chọn dự án');
+      return api.regenerateVirallsScript(draft.slug, {
+        narrative_tone: draft.style.narrative_tone,
+        context_notes: (draft.source.context_notes ?? '').trim(),
+        reference_urls: parseRefUrlsText(editRefUrlsText),
+        callout_reveal_mode: draft.style.callout_reveal_mode ?? 'tease_then_reveal',
+        mute_source_on_vo: draft.style.mute_source_on_vo ?? true,
+      });
+    },
+    onSuccess: (res) => {
+      applyDetailPayload(res);
+      if (res.project.script_meta?.used_fallback) {
+        toast.error(new Error(res.project.script_meta.fallback_reason || T.fallbackBannerTitle));
+      } else {
+        toast.info(T.regenScriptOk);
+      }
+    },
+    onError: (err) => toast.error(err),
+  });
 
   const saveMut = useMutation({
     mutationFn: (proj: VirallsProject) =>
@@ -583,6 +637,36 @@ export function VirallsPage() {
                     />
                   </div>
 
+                  <div className="rounded-inner border border-line bg-soft px-3 py-2">
+                    <button
+                      type="button"
+                      aria-expanded={createContextOpen}
+                      onClick={() => setCreateContextOpen((v) => !v)}
+                      className="flex w-full items-center justify-between text-left text-tiny font-bold text-text"
+                    >
+                      <span>{T.contextToggle}</span>
+                      <span className="text-muted">{createContextOpen ? '▲' : '▼'}</span>
+                    </button>
+                    {createContextOpen && (
+                      <div className="mt-3 space-y-2.5">
+                        <Textarea
+                          label={T.contextNotesLabel}
+                          placeholder={T.contextNotesPlaceholder}
+                          rows={2}
+                          value={createContextNotes}
+                          onChange={(e) => setCreateContextNotes(e.target.value)}
+                        />
+                        <Textarea
+                          label={T.refUrlsLabel}
+                          placeholder={T.refUrlsPlaceholder}
+                          rows={2}
+                          value={createRefUrlsText}
+                          onChange={(e) => setCreateRefUrlsText(e.target.value)}
+                        />
+                      </div>
+                    )}
+                  </div>
+
                   <div className="flex items-center justify-end pt-1">
                     <Button
                       tone="brand"
@@ -699,6 +783,140 @@ export function VirallsPage() {
                     }
                     options={voiceOptions}
                   />
+                </div>
+
+                {draft.script_meta?.used_fallback && (
+                  <div
+                    role="alert"
+                    data-testid="viralls-fallback-banner"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-inner border-2 border-red-400 bg-red-50 px-3.5 py-2.5 text-red-900"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <p className="text-small font-extrabold">{T.fallbackBannerTitle}</p>
+                      {draft.script_meta.fallback_reason && (
+                        <p className="text-tiny text-red-800">
+                          {T.fallbackBannerReasonPrefix} {draft.script_meta.fallback_reason}
+                        </p>
+                      )}
+                    </div>
+                    <Button
+                      tone="danger"
+                      size="sm"
+                      icon={<SparklesIcon size={14} />}
+                      busy={regenScriptMut.isPending}
+                      disabled={regenScriptMut.isPending}
+                      onClick={() => regenScriptMut.mutate()}
+                    >
+                      {T.regenScriptAiBtn}
+                    </Button>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="flex items-center justify-between gap-3 rounded-inner border border-line bg-soft px-3 py-2">
+                    <div className="min-w-0">
+                      <p className="text-tiny font-bold text-text">{T.muteSourceOnVoLabel}</p>
+                      <p className="text-[11px] text-muted">{T.muteSourceOnVoDesc}</p>
+                    </div>
+                    <Switch
+                      checked={draft.style.mute_source_on_vo ?? true}
+                      onChange={(checked) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          style: { ...prev.style, mute_source_on_vo: checked },
+                        }))
+                      }
+                      label={T.muteSourceOnVoLabel}
+                    />
+                  </div>
+
+                  <div className="space-y-1.5 rounded-inner border border-line bg-soft px-3 py-2">
+                    <span className="block text-tiny font-bold text-muted">
+                      {T.calloutRevealLabel}
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {CALLOUT_MODE_OPTIONS.map((opt) => {
+                        const active =
+                          (draft.style.callout_reveal_mode ?? 'tease_then_reveal') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() =>
+                              updateDraft((prev) => ({
+                                ...prev,
+                                style: { ...prev.style, callout_reveal_mode: opt.id },
+                              }))
+                            }
+                            className={cx(
+                              'ui-chip ui-chip-sm',
+                              active && '!bg-primary !text-on-primary',
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-inner border border-line bg-soft px-3 py-2">
+                  <button
+                    type="button"
+                    aria-expanded={editContextOpen}
+                    onClick={() => setEditContextOpen((v) => !v)}
+                    className="flex w-full items-center justify-between text-left text-tiny font-bold text-text"
+                  >
+                    <span>{T.contextToggle}</span>
+                    <span className="text-muted">{editContextOpen ? '▲' : '▼'}</span>
+                  </button>
+                  {editContextOpen && (
+                    <div className="mt-3 space-y-2.5">
+                      <Textarea
+                        label={T.contextNotesLabel}
+                        placeholder={T.contextNotesPlaceholder}
+                        rows={2}
+                        value={draft.source.context_notes ?? ''}
+                        onChange={(e) =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            source: { ...prev.source, context_notes: e.target.value },
+                          }))
+                        }
+                      />
+                      <Textarea
+                        label={T.refUrlsLabel}
+                        placeholder={T.refUrlsPlaceholder}
+                        rows={2}
+                        value={editRefUrlsText}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setEditRefUrlsText(raw);
+                          updateDraft((prev) => ({
+                            ...prev,
+                            source: {
+                              ...prev.source,
+                              reference_urls: parseRefUrlsText(raw),
+                            },
+                          }));
+                        }}
+                      />
+                      <div className="flex items-center justify-end">
+                        <Button
+                          tone="brand"
+                          size="sm"
+                          icon={<SparklesIcon size={14} />}
+                          busy={regenScriptMut.isPending}
+                          disabled={regenScriptMut.isPending}
+                          onClick={() => regenScriptMut.mutate()}
+                        >
+                          {T.regenScriptBtn}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <BeatEditorList

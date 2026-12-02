@@ -174,18 +174,21 @@ def _extract_source_beat_audio_48k(
     speed_factor: float,
     gain: float,
     tmp_wav: Path,
+    low_speech_cut: bool = False,
 ) -> np.ndarray:
     span = max(0.05, src_end - src_start)
     spd = max(0.4, min(2.0, float(speed_factor)))
-    if spd < 0.5:
+    tempo = f"atempo=0.5,atempo={spd / 0.5:.4f}" if spd < 0.5 else f"atempo={spd:.4f}"
+    if low_speech_cut:
         af = (
-            f"atempo=0.5,atempo={spd / 0.5:.4f},"
-            f"volume={gain:.5f},aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
+            f"{tempo},highpass=f=120,lowpass=f=3800,"
+            f"equalizer=f=1400:t=q:w=1.0:g=-14,volume=-32dB,"
+            f"aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
         )
     else:
         af = (
-            f"atempo={spd:.4f},"
-            f"volume={gain:.5f},aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
+            f"{tempo},volume={gain:.5f},"
+            f"aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
         )
     run_ffmpeg_low_prio(
         [
@@ -281,6 +284,7 @@ def build_viralls_master_audio(
     workspace_dir: Path | None = None,
     allow_online_assets: bool = False,
     record_bgm_usage: bool = False,
+    mute_source_on_vo: bool = True,
 ) -> tuple[Path, Path, float | None]:
     """Dựng `viralls_voice_full.wav` + trộn OrigAudio/SFX/BGM (-14 LUFS) -> `master_audio`."""
     bdir = Path(build_dir)
@@ -305,7 +309,11 @@ def build_viralls_master_audio(
         for beat in plan.beats:
             if beat.orig_audio_mode == "mute":
                 continue
-            gain = 1.0 if beat.orig_audio_mode == "pause_listen" else 0.0794  # -22 dB
+            has_vo = beat.voice_wav_path is not None or bool((beat.voice or "").strip())
+            if mute_source_on_vo and beat.orig_audio_mode != "pause_listen" and has_vo:
+                continue
+            is_pause = beat.orig_audio_mode == "pause_listen"
+            gain = 1.0 if is_pause else 0.0251  # -32 dB nền môi trường
             tmp_orig = bdir / f"orig_{beat.beat_id}.wav"
             try:
                 clip = _extract_source_beat_audio_48k(
@@ -315,6 +323,7 @@ def build_viralls_master_audio(
                     speed_factor=beat.speed_factor,
                     gain=gain,
                     tmp_wav=tmp_orig,
+                    low_speech_cut=not is_pause,
                 )
                 s0 = int(round(beat.timeline_start * MASTER_SR))
                 max_n = int(round(beat.duration_sec * MASTER_SR))
@@ -781,6 +790,7 @@ def render_viralls(
         workspace_dir=ws,
         allow_online_assets=allow_online_assets,
         record_bgm_usage=not is_preview,
+        mute_source_on_vo=project.style.mute_source_on_vo,
     )
     phrases, align_src, align_reason = align_viralls_karaoke(
         plan,

@@ -602,7 +602,7 @@ def draw_freeze_red_callout(
     progress: float,
     safe_zone: tuple[int, int, int, int],
 ) -> Image.Image:
-    """Vẽ vòng khoanh đỏ `#EF4444`, mũi tên động & nhãn chữ trong Safe-Zone tại `focus_xy`."""
+    """Vẽ vòng khoanh đỏ `#EF4444` tại `focus_xy` (trơn không chữ khi `callout_text` rỗng)."""
     w, h = img.size
     s = w / 1080.0
     safe_l, safe_t, safe_r, safe_b = safe_zone
@@ -628,30 +628,32 @@ def draw_freeze_red_callout(
         width=ring_w,
     )
 
-    # Mũi tên chỉ vào vòng tròn từ phía còn nhiều khoảng trống Safe-Zone
-    arrow_above = cy - safe_t > safe_b - cy
-    tip_y = cy - radius - int(round(12 * s)) if arrow_above else cy + radius + int(round(12 * s))
-    tail_y = tip_y - int(round(88 * s)) if arrow_above else tip_y + int(round(88 * s))
-    tail_y = max(safe_t + 42, min(safe_b - 42, tail_y))
-    tip_x = cx
-    tail_x = cx - int(round(46 * s)) if cx > (safe_l + safe_r) // 2 else cx + int(round(46 * s))
-    tail_x = max(safe_l + 40, min(safe_r - 40, tail_x))
-
-    draw.line([(tail_x, tail_y), (tip_x, tip_y)], fill=(*RED_CALLOUT_HEX, 255), width=ring_w)
-    ang = math.atan2(tip_y - tail_y, tip_x - tail_x)
-    head_len = max(12, int(round(24 * s)))
-    p1 = (
-        tip_x - head_len * math.cos(ang - 0.52),
-        tip_y - head_len * math.sin(ang - 0.52),
-    )
-    p2 = (
-        tip_x - head_len * math.cos(ang + 0.52),
-        tip_y - head_len * math.sin(ang + 0.52),
-    )
-    draw.polygon([(tip_x, tip_y), p1, p2], fill=(*RED_CALLOUT_HEX, 255))
-
     clean_label = (callout_text or "").strip().upper()
     if clean_label:
+        # Chỉ vẽ mũi tên & hộp chữ khi người dùng chủ động nhập nhãn callout
+        arrow_above = cy - safe_t > safe_b - cy
+        tip_y = (
+            cy - radius - int(round(12 * s)) if arrow_above else cy + radius + int(round(12 * s))
+        )
+        tail_y = tip_y - int(round(88 * s)) if arrow_above else tip_y + int(round(88 * s))
+        tail_y = max(safe_t + 42, min(safe_b - 42, tail_y))
+        tip_x = cx
+        tail_x = cx - int(round(46 * s)) if cx > (safe_l + safe_r) // 2 else cx + int(round(46 * s))
+        tail_x = max(safe_l + 40, min(safe_r - 40, tail_x))
+
+        draw.line([(tail_x, tail_y), (tip_x, tip_y)], fill=(*RED_CALLOUT_HEX, 255), width=ring_w)
+        ang = math.atan2(tip_y - tail_y, tip_x - tail_x)
+        head_len = max(12, int(round(24 * s)))
+        p1 = (
+            tip_x - head_len * math.cos(ang - 0.52),
+            tip_y - head_len * math.sin(ang - 0.52),
+        )
+        p2 = (
+            tip_x - head_len * math.cos(ang + 0.52),
+            tip_y - head_len * math.sin(ang + 0.52),
+        )
+        draw.polygon([(tip_x, tip_y), p1, p2], fill=(*RED_CALLOUT_HEX, 255))
+
         font = load_cached_font(FONT_EXTRABOLD, max(16, int(round(36 * s))))
         tb = draw.textbbox((0, 0), clean_label, font=font)
         tw = tb[2] - tb[0]

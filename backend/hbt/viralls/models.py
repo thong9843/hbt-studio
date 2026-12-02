@@ -35,6 +35,7 @@ ImpactFx = Literal[
     "freeze_red_callout",
     "slow_mo_twist",
 ]
+CalloutRevealMode = Literal["tease_then_reveal", "direct_highlight", "off"]
 ThumbnailPreset = Literal["red_spotlight", "split_contrast", "editorial_hook"]
 
 
@@ -68,6 +69,10 @@ class SourceMeta(BaseModel):
     section_start: float | None = Field(default=None, ge=0.0)
     section_end: float | None = Field(default=None, ge=0.0)
     auto_cleanup_source: bool = True
+    transcript: str = ""
+    source_has_speech: bool = False
+    context_notes: str = ""
+    reference_urls: list[str] = Field(default_factory=list)
 
     def default_credit_label(self) -> str:
         """Sinh nhãn nguồn chuẩn `Credit: @handle` (luôn khác rỗng)."""
@@ -92,6 +97,8 @@ class VirallsStyle(BaseModel):
     voice_speed: float = Field(default=1.08, ge=0.7, le=1.5)
     music_mood: str = "kich_tinh"
     include_outro: bool = True
+    mute_source_on_vo: bool = True
+    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal"
 
     @field_validator("credit_label")
     @classmethod
@@ -138,6 +145,14 @@ class ThumbnailConfig(BaseModel):
         return _clamp_focus_xy(value)
 
 
+class ScriptMeta(BaseModel):
+    """Metadata lần sinh kịch bản (phát hiện fallback và lý do lỗi thật)."""
+
+    used_fallback: bool = False
+    model_used: str = VIRALLS_AI_MODEL
+    fallback_reason: str = ""
+
+
 class VirallsProject(BaseModel):
     """Schema tổng của dự án Viralls lưu tại `workspace/viralls/<slug>/project.json`."""
 
@@ -147,6 +162,7 @@ class VirallsProject(BaseModel):
     beats: list[VirallsBeat] = Field(default_factory=list)
     thumbnail: ThumbnailConfig = Field(default_factory=ThumbnailConfig)
     publish_draft: dict[str, Any] = Field(default_factory=dict)
+    script_meta: ScriptMeta = Field(default_factory=ScriptMeta)
     created_at: str = Field(default_factory=now_iso)
     updated_at: str = Field(default_factory=now_iso)
 
@@ -202,3 +218,4 @@ class VirallsScriptResult(BaseModel):
     contact_sheet: ContactSheetMeta
     model: str = VIRALLS_AI_MODEL
     used_fallback: bool = False
+    fallback_reason: str = ""

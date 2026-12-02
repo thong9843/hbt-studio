@@ -1201,6 +1201,7 @@ export type VirallsOrigAudioMode = 'mute' | 'low' | 'pause_listen';
 export type VirallsImpactFx =
   'none' | 'slow_push_in' | 'punch_zoom_shake' | 'freeze_red_callout' | 'slow_mo_twist';
 export type VirallsThumbnailPreset = 'red_spotlight' | 'split_contrast' | 'editorial_hook';
+export type VirallsCalloutRevealMode = 'tease_then_reveal' | 'direct_highlight' | 'off';
 
 export interface VirallsSourceMeta {
   url: string;
@@ -1213,6 +1214,10 @@ export interface VirallsSourceMeta {
   section_start?: number | null;
   section_end?: number | null;
   auto_cleanup_source: boolean;
+  transcript?: string;
+  source_has_speech?: boolean;
+  context_notes?: string;
+  reference_urls?: string[];
 }
 
 export interface VirallsStyle {
@@ -1224,6 +1229,14 @@ export interface VirallsStyle {
   voice_speed: number;
   music_mood: string;
   include_outro: boolean;
+  mute_source_on_vo?: boolean;
+  callout_reveal_mode?: VirallsCalloutRevealMode;
+}
+
+export interface VirallsScriptMeta {
+  used_fallback: boolean;
+  model_used: string;
+  fallback_reason: string;
 }
 
 export interface VirallsBeat {
@@ -1255,6 +1268,7 @@ export interface VirallsProject {
   beats: VirallsBeat[];
   thumbnail: VirallsThumbnailConfig;
   publish_draft: Record<string, unknown>;
+  script_meta?: VirallsScriptMeta;
   created_at: string;
   updated_at: string;
 }

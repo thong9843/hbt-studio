@@ -18,6 +18,7 @@ from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS
 from hbt.viralls.models import (
     ContactSheetMeta,
     IngestResult,
+    ScriptMeta,
     SourceMeta,
     ThumbnailConfig,
     ViralCandidate,
@@ -417,3 +418,135 @@ def test_viralls_render_job_packaging_and_media_index(tmp_path: Path) -> None:
     assert items[0]["slug"] == slug
     assert items[0]["cover_url"] is not None
     assert "Credit: @kenh_goc" in items[0]["publish_text"]
+
+
+def test_viralls_regenerate_script_and_references_export(tmp_path: Path) -> None:
+    from PIL import Image
+
+    client, ws = _make_client(tmp_path)
+    slug = "regen-demo"
+    pdir = viralls_project_dir(ws, slug)
+    src = _make_tiny_mp4(pdir / "build" / "source.mp4", duration=5.0)
+    cs_path = pdir / "contact_sheet.jpg"
+    Image.new("RGB", (64, 36), (30, 30, 30)).save(cs_path)
+
+    proj = VirallsProject(
+        slug=slug,
+        source=SourceMeta(
+            url="https://youtube.com/watch?v=DKXRM3C6oYw",
+            channel_handle="@duoc2003",
+            duration_sec=5.0,
+            transcript="[0.0s] Xe showroom đang bán.",
+            source_has_speech=True,
+        ),
+        style=VirallsStyle(credit_label="Credit: @duoc2003"),
+        script_meta=ScriptMeta(
+            used_fallback=True,
+            model_used="offline-fallback",
+            fallback_reason="HTTP 503 Timeout",
+        ),
+        beats=[
+            VirallsBeat(
+                id="b01",
+                beat_role="hook",
+                intensity=5,
+                src_start=0.0,
+                src_end=2.0,
+                voice="Kịch bản fallback cũ.",
+                orig_audio_mode="low",
+            ),
+            VirallsBeat(
+                id="b02",
+                beat_role="payoff",
+                intensity=4,
+                src_start=2.0,
+                src_end=4.5,
+                voice="Đoạn kết fallback cũ.",
+                orig_audio_mode="mute",
+            ),
+        ],
+    )
+    save_viralls_project(ws, proj)
+
+    seen_kwargs: dict[str, object] = {}
+
+    def fake_regen(source_path: Path, source_meta: SourceMeta, **kwargs):
+        _ = source_path
+        seen_kwargs.update(kwargs)
+        seen_kwargs["context_notes_meta"] = source_meta.context_notes
+        return VirallsScriptResult(
+            headline_text="NHÂN VIÊN SHOWROOM LÁI SIÊU XE",
+            thumbnail_hook="SỰ THẬT SHOWROOM",
+            hero_beat_id="b02",
+            beats=[
+                VirallsBeat(
+                    id="b01",
+                    beat_role="hook",
+                    intensity=5,
+                    src_start=0.0,
+                    src_end=2.2,
+                    voice="Nhìn kỹ người lái chiếc xe này trước khi tin.",
+                    orig_audio_mode="mute",
+                    impact_fx="freeze_red_callout",
+                    callout_text=None,
+                    focus_xy=(0.52, 0.44),
+                ),
+                VirallsBeat(
+                    id="b02",
+                    beat_role="payoff",
+                    intensity=5,
+                    src_start=2.2,
+                    src_end=4.6,
+                    voice="Hóa ra đây là nhân viên showroom quay clip quảng cáo xe.",
+                    orig_audio_mode="mute",
+                    impact_fx="slow_mo_twist",
+                    focus_xy=(0.55, 0.48),
+                ),
+            ],
+            thumbnail=ThumbnailConfig(
+                preset="red_spotlight",
+                hook_text="SỰ THẬT SHOWROOM",
+                hero_beat_id="b02",
+                focus_xy=(0.55, 0.48),
+            ),
+            contact_sheet=ContactSheetMeta(
+                image_path=cs_path,
+                width=640,
+                height=360,
+                cols=2,
+                rows=1,
+                frame_count=2,
+                duration_sec=5.0,
+                timestamps_sec=[0.5, 2.5],
+            ),
+            used_fallback=False,
+            model="gemini-3.1-flash-lite",
+            fallback_reason="",
+        )
+
+    ref_url = "https://www.tiktok.com/@duoc2003/video/123"
+    with patch("hbt.api.viralls.generate_viralls_script", side_effect=fake_regen):
+        r = client.post(
+            f"/api/viralls/projects/{slug}/regenerate-script",
+            json={
+                "narrative_tone": "shock_twist",
+                "context_notes": "Nhân vật là nhân viên showroom xe sang.",
+                "reference_urls": [ref_url],
+                "callout_reveal_mode": "tease_then_reveal",
+                "mute_source_on_vo": True,
+            },
+        )
+    assert r.status_code == 200
+    assert seen_kwargs.get("reuse_existing_contact_sheet") is True
+    assert seen_kwargs.get("allow_offline_fallback") is True
+    data = r.json()
+    assert data["project"]["script_meta"]["used_fallback"] is False
+    assert data["project"]["script_meta"]["model_used"] == "gemini-3.1-flash-lite"
+    assert ref_url in data["project"]["source"]["reference_urls"]
+    r_pkg = client.post(
+        f"/api/viralls/projects/{slug}/packaging",
+        json={"regen_publish_kit": True, "regen_thumbnails": False, "use_llm": False},
+    )
+    assert r_pkg.status_code == 200
+    assert ref_url in r_pkg.json()["packaging"]["publish_txt"]
+    assert src.is_file()

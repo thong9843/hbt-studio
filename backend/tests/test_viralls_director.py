@@ -10,8 +10,10 @@ from PIL import Image
 
 from hbt.shared.asset_director.models import PacingPolicy
 from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
+from hbt.viralls.ingest import fetch_reference_snippets
 from hbt.viralls.models import SourceMeta
 from hbt.viralls.vision_director import (
+    _offline_fallback_script,
     extract_timestamped_contact_sheet,
     generate_viralls_script,
     sanitize_viralls_beats,
@@ -261,3 +263,125 @@ def test_pacing_policy_for_viralls_leaves_other_engines_intact() -> None:
     assert PacingPolicy.for_engine("chatting").max_visual_memes == 4
     assert PacingPolicy.for_engine("postv").max_visual_memes == 4
     assert PacingPolicy.for_engine("stickv").max_visual_memes == 3
+
+
+def test_v45_sanitize_fallback_strip_enums_and_mute_low() -> None:
+    beats = [
+        {
+            "id": "b01",
+            "beat_role": "hook",
+            "intensity": 5,
+            "src_start": 0.0,
+            "src_end": 1.5,
+            "voice": "Góc nhìn myth_reveal gây shock_twist",
+            "orig_audio_mode": "low",
+            "impact_fx": "freeze_red_callout",
+            "callout_text": "ĐIỂM MẤU CHỐT",
+        },
+        {
+            "id": "b02",
+            "beat_role": "payoff",
+            "intensity": 2,
+            "src_start": 1.5,
+            "src_end": 3.0,
+            "voice": "",
+            "orig_audio_mode": "pause_listen",
+            "impact_fx": "none",
+        },
+    ]
+    cleaned, _hero = sanitize_viralls_beats(
+        beats,
+        duration_sec=4.0,
+        source_has_speech=True,
+        mute_source_on_vo=True,
+        callout_reveal_mode="tease_then_reveal",
+    )
+    assert cleaned[0].orig_audio_mode == "mute"
+    assert "myth_reveal" not in cleaned[0].voice
+    assert "shock_twist" not in cleaned[0].voice
+    assert cleaned[0].callout_text is None
+    assert cleaned[1].orig_audio_mode == "pause_listen"
+
+    cleaned_off, _ = sanitize_viralls_beats(
+        beats,
+        duration_sec=4.0,
+        callout_reveal_mode="off",
+    )
+    assert cleaned_off[0].impact_fx == "slow_push_in"
+
+    src_meta = SourceMeta(
+        url="https://youtube.com/shorts/x",
+        original_title=(
+            "Chàng trai lái siêu xe Lamborghini đi tốt nghiệp đại học trước hàng trăm sinh viên"
+        ),
+        duration_sec=10.0,
+        source_has_speech=True,
+    )
+    fb = _offline_fallback_script(src_meta, 10.0, "myth_reveal")
+    joined_voice = " ".join(b["voice"] for b in fb["beats"])
+    assert "myth_reveal" not in joined_voice
+    assert "đi tố?" not in joined_voice
+    assert "đi tố " not in joined_voice
+    for b in fb["beats"]:
+        assert b.get("callout_text") is None
+        assert b["orig_audio_mode"] == "mute"
+
+
+def test_v45_fetch_reference_snippets_and_prompt_with_context(tmp_path: Path) -> None:
+    def html_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                "<html><head>"
+                '<meta property="og:title" content="Nhân viên showroom xe sang quay clip" />'
+                '<meta property="og:description" content="Không phải tự mua Lamborghini." />'
+                "</head><body>ok</body></html>"
+            ),
+        )
+
+    summary = fetch_reference_snippets(
+        ["javascript:alert(1)", "https://www.tiktok.com/@duoc2003"],
+        transport=httpx.MockTransport(html_handler),
+    )
+    assert "alert" not in summary
+    assert "Nhân viên showroom xe sang" in summary
+
+    clip = tmp_path / "build" / "source.mp4"
+    _make_synthetic_clip(clip, duration_s=5.0)
+    cs_path = tmp_path / "contact_sheet.jpg"
+    Image.new("RGB", (640, 360), (20, 20, 20)).save(cs_path)
+
+    captured_prompts: list[str] = []
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        for p in json.loads(request.content)["contents"][0]["parts"]:
+            if "text" in p:
+                captured_prompts.append(p["text"])
+        return httpx.Response(503, text="Upstream unavailable")
+
+    src_meta = SourceMeta(
+        url="https://youtube.com/watch?v=DKXRM3C6oYw",
+        original_title="Chàng trai đi lễ tốt nghiệp",
+        duration_sec=5.0,
+        transcript="[0.0s] Đây là xe của showroom chúng tôi đang chào bán",
+        source_has_speech=True,
+    )
+    res = generate_viralls_script(
+        clip,
+        src_meta,
+        tone="shock_twist",
+        context_notes="Nhân vật là nhân viên showroom xe sang.",
+        reference_urls=["https://www.tiktok.com/@duoc2003"],
+        callout_reveal_mode="tease_then_reveal",
+        reuse_existing_contact_sheet=True,
+        contact_sheet_path=cs_path,
+        api_key="AIzaSyTestKey123456789012345678901234",
+        transport=httpx.MockTransport(fail_handler),
+        allow_offline_fallback=True,
+    )
+    assert captured_prompts
+    assert "showroom xe sang" in captured_prompts[0]
+    assert "tease_then_reveal" in captured_prompts[0]
+    assert "nhân viên showroom" in captured_prompts[0]
+    assert res.used_fallback is True
+    assert res.fallback_reason != ""

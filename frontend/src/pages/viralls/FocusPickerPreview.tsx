@@ -2,11 +2,7 @@ import type { MouseEvent } from 'react';
 import { vi } from '../../i18n/vi';
 import type { VirallsBeat } from '../../api/types';
 import { SafeZoneOverlay, type SafeZonePlatform } from '../../components/SafeZoneOverlay';
-
-export function clampFocusCoord(v: number): number {
-  const clamped = Math.min(0.95, Math.max(0.05, Number.isFinite(v) ? v : 0.5));
-  return Math.round(clamped * 10000) / 10000;
-}
+import { clampFocusCoord } from './focusCoords';
 
 export interface FocusPickerPreviewProps {
   beat: VirallsBeat | null;

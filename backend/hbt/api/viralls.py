@@ -16,10 +16,16 @@ from hbt.api.deps import State
 from hbt.config import BRAND_DIR
 from hbt.shared.thumbnail_pro import VIRALLS_3X2_SIZE, generate_thumbnail_pro
 from hbt.storage import BadRequest, Conflict, NotFound, Unprocessable
-from hbt.viralls.ingest import scan_channel_or_search
+from hbt.viralls.ingest import (
+    _count_transcript_words,
+    extract_source_transcript_whisper,
+    scan_channel_or_search,
+)
 from hbt.viralls.models import (
+    CalloutRevealMode,
     FrameLayout,
     NarrativeTone,
+    ScriptMeta,
     SourceMeta,
     ThumbnailConfig,
     ThumbnailPreset,
@@ -40,7 +46,7 @@ from hbt.viralls.storage import (
     save_viralls_project,
     viralls_project_dir,
 )
-from hbt.viralls.vision_director import sanitize_viralls_beats
+from hbt.viralls.vision_director import generate_viralls_script, sanitize_viralls_beats
 
 router = APIRouter(prefix="/viralls", tags=["viralls"])
 
@@ -59,6 +65,18 @@ class VirallsCreateBody(BaseModel):
     frame_layout: FrameLayout = "smart_blur"
     narrative_tone: NarrativeTone = "shock_twist"
     voice_id: str = "adam_bua"
+    context_notes: str = ""
+    reference_urls: list[str] = Field(default_factory=list)
+    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal"
+    mute_source_on_vo: bool = True
+
+
+class VirallsRegenerateScriptBody(BaseModel):
+    narrative_tone: NarrativeTone | None = None
+    context_notes: str | None = None
+    reference_urls: list[str] | None = None
+    callout_reveal_mode: CalloutRevealMode | None = None
+    mute_source_on_vo: bool | None = None
 
 
 class VirallsUpdateBody(BaseModel):
@@ -210,6 +228,10 @@ def create_viralls_project_job(body: VirallsCreateBody, state: State) -> dict[st
         frame_layout=body.frame_layout,
         narrative_tone=body.narrative_tone,
         voice_id=body.voice_id,
+        context_notes=body.context_notes,
+        reference_urls=body.reference_urls,
+        callout_reveal_mode=body.callout_reveal_mode,
+        mute_source_on_vo=body.mute_source_on_vo,
     )
     return {"job_id": job.id, "slug": job.slug}
 
@@ -263,6 +285,9 @@ def update_viralls_project(slug: str, body: VirallsUpdateBody, state: State) -> 
             body.beats,
             ref_dur,
             hero_beat_id=next_thumb.hero_beat_id,
+            source_has_speech=next_source.source_has_speech,
+            mute_source_on_vo=next_style.mute_source_on_vo,
+            callout_reveal_mode=next_style.callout_reveal_mode,
         )
         next_beats = sanitized_beats
         if resolved_hero and next_thumb.hero_beat_id != resolved_hero:
@@ -277,6 +302,85 @@ def update_viralls_project(slug: str, body: VirallsUpdateBody, state: State) -> 
             "thumbnail": next_thumb,
             "beats": next_beats,
             "publish_draft": next_draft,
+        }
+    )
+    saved = save_viralls_project(ws, updated)
+    return _project_detail_payload(ws, saved)
+
+
+@router.post("/projects/{slug}/regenerate-script")
+def regenerate_viralls_script(
+    slug: str, body: VirallsRegenerateScriptBody, state: State
+) -> dict[str, Any]:
+    """Viết lại kịch bản AI từ `contact_sheet.jpg`, `transcript` và ngữ cảnh mới."""
+    ws = state.settings.workspace_dir
+    current = load_viralls_project(ws, slug)
+    pdir = viralls_project_dir(ws, slug)
+    src_video = _find_source_video(pdir)
+    cs_file = pdir / "contact_sheet.jpg"
+    if src_video is None and not cs_file.is_file():
+        raise Unprocessable("Thiếu cả video nguồn và `contact_sheet.jpg` để viết lại kịch bản")
+
+    next_source = current.source
+    src_updates: dict[str, Any] = {}
+    if body.context_notes is not None:
+        src_updates["context_notes"] = body.context_notes.strip()
+    if body.reference_urls is not None:
+        src_updates["reference_urls"] = [
+            str(u).strip() for u in body.reference_urls if str(u).strip()
+        ]
+    if len((next_source.transcript or "").strip()) < 40 and src_video is not None:
+        whisper_txt = extract_source_transcript_whisper(src_video)
+        if whisper_txt.strip():
+            src_updates["transcript"] = whisper_txt
+            src_updates["source_has_speech"] = _count_transcript_words(whisper_txt) >= 6
+    if src_updates:
+        next_source = next_source.model_copy(update=src_updates)
+
+    style_updates: dict[str, Any] = {}
+    if body.narrative_tone is not None:
+        style_updates["narrative_tone"] = body.narrative_tone
+    if body.callout_reveal_mode is not None:
+        style_updates["callout_reveal_mode"] = body.callout_reveal_mode
+    if body.mute_source_on_vo is not None:
+        style_updates["mute_source_on_vo"] = body.mute_source_on_vo
+    next_style = current.style.model_copy(update=style_updates) if style_updates else current.style
+
+    script_res = generate_viralls_script(
+        src_video if src_video is not None else cs_file,
+        next_source,
+        tone=next_style.narrative_tone,
+        transcript=next_source.transcript,
+        contact_sheet_path=cs_file,
+        context_notes=next_source.context_notes,
+        reference_urls=next_source.reference_urls,
+        callout_reveal_mode=next_style.callout_reveal_mode,
+        mute_source_on_vo=next_style.mute_source_on_vo,
+        reuse_existing_contact_sheet=cs_file.is_file(),
+        allow_offline_fallback=True,
+    )
+
+    final_style = next_style.model_copy(
+        update={"headline_text": script_res.headline_text or next_style.headline_text}
+    )
+    final_thumb = current.thumbnail.model_copy(
+        update={
+            "hook_text": script_res.thumbnail.hook_text or current.thumbnail.hook_text,
+            "hero_beat_id": script_res.hero_beat_id or current.thumbnail.hero_beat_id,
+            "focus_xy": script_res.thumbnail.focus_xy,
+        }
+    )
+    updated = current.model_copy(
+        update={
+            "source": next_source,
+            "style": final_style,
+            "beats": script_res.beats,
+            "thumbnail": final_thumb,
+            "script_meta": ScriptMeta(
+                used_fallback=script_res.used_fallback,
+                model_used=script_res.model,
+                fallback_reason=script_res.fallback_reason,
+            ),
         }
     )
     saved = save_viralls_project(ws, updated)

@@ -157,3 +157,29 @@ def test_draw_freeze_red_callout_and_credit_badge_inside_safe_zone() -> None:
     cx, cy = bank.credit_xy
     assert cx >= safe_l and cx + bank.credit_badge.width <= safe_r
     assert cy >= safe_t and cy + bank.credit_badge.height <= safe_b
+
+
+def test_draw_freeze_red_callout_empty_text_renders_plain_circle_without_label() -> None:
+    w, h = 540, 960
+    safe_zone = compute_safe_zone(w, h)
+    safe_l, safe_t, safe_r, safe_b = safe_zone
+    base = Image.new("RGB", (w, h), (128, 128, 128))
+    drawn = draw_freeze_red_callout(
+        base,
+        focus_xy=(0.55, 0.45),
+        callout_text="",
+        progress=1.0,
+        safe_zone=safe_zone,
+    )
+    arr = np.asarray(drawn)
+    red_mask = (arr[..., 0] >= 220) & (arr[..., 1] <= 90) & (arr[..., 2] <= 90)
+    assert int(red_mask.sum()) > 100
+    ys, xs = np.where(red_mask)
+    assert int(xs.min()) >= safe_l and int(xs.max()) <= safe_r
+    assert int(ys.min()) >= safe_t and int(ys.max()) <= safe_b
+
+    # Không vẽ hộp nền tối hay chữ trắng khi callout_text rỗng
+    dark_box_mask = (arr[..., 0] < 40) & (arr[..., 1] < 40) & (arr[..., 2] < 60)
+    white_text_mask = (arr[..., 0] > 235) & (arr[..., 1] > 235) & (arr[..., 2] > 235)
+    assert int(dark_box_mask.sum()) == 0
+    assert int(white_text_mask.sum()) == 0

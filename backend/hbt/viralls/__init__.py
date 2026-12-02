@@ -7,8 +7,10 @@ from hbt.viralls.models import (
     MAX_INTENSITY_FIVE_BEATS,
     STRONG_IMPACT_FX,
     VIRALLS_AI_MODEL,
+    CalloutRevealMode,
     ContactSheetMeta,
     IngestResult,
+    ScriptMeta,
     SourceMeta,
     ThumbnailConfig,
     ViralCandidate,
@@ -49,6 +51,7 @@ from hbt.viralls.vision_director import (
 )
 
 __all__ = [
+    "CalloutRevealMode",
     "ContactSheetMeta",
     "DEFAULT_SOURCE_CACHE_MAX_BYTES",
     "IngestResult",
@@ -58,6 +61,7 @@ __all__ = [
     "PreflightIssue",
     "PreflightReport",
     "STRONG_IMPACT_FX",
+    "ScriptMeta",
     "SourceMeta",
     "ThumbnailConfig",
     "TimeLockPlan",

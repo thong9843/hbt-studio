@@ -2087,6 +2087,10 @@ class JobManager:
         frame_layout: str = "smart_blur",
         narrative_tone: str = "shock_twist",
         voice_id: str = "adam_bua",
+        context_notes: str = "",
+        reference_urls: list[str] | None = None,
+        callout_reveal_mode: str = "tease_then_reveal",
+        mute_source_on_vo: bool = True,
     ) -> Job:
         """Đưa job tạo dự án Viralls (Ingest + Vision Director) vào hàng đợi chung."""
         clean_url = (url or "").strip()
@@ -2111,11 +2115,16 @@ class JobManager:
             title=chosen_slug,
             route=f"/viralls?slug={chosen_slug}",
         )
+        clean_refs = [str(u).strip() for u in (reference_urls or []) if str(u).strip()]
         job.viralls_create_options = {  # type: ignore[attr-defined]
             "url": clean_url,
             "frame_layout": frame_layout,
             "narrative_tone": narrative_tone,
             "voice_id": voice_id,
+            "context_notes": (context_notes or "").strip(),
+            "reference_urls": clean_refs,
+            "callout_reveal_mode": callout_reveal_mode,
+            "mute_source_on_vo": bool(mute_source_on_vo),
         }
         job._progress(
             3.0,
@@ -2133,7 +2142,7 @@ class JobManager:
     def _run_viralls_create(self, job: Job) -> None:
         """Thực thi chuỗi Ingest -> Contact Sheet -> AI Vision Director cho dự án Viralls."""
         from hbt.viralls.ingest import ingest_source
-        from hbt.viralls.models import VirallsProject, VirallsStyle
+        from hbt.viralls.models import ScriptMeta, VirallsProject, VirallsStyle
         from hbt.viralls.storage import save_viralls_project, viralls_project_dir
         from hbt.viralls.vision_director import generate_viralls_script
 
@@ -2142,6 +2151,12 @@ class JobManager:
         frame_layout = str(opts.get("frame_layout") or "smart_blur")
         tone = str(opts.get("narrative_tone") or "shock_twist")
         voice_id = str(opts.get("voice_id") or "adam_bua")
+        context_notes = str(opts.get("context_notes") or "").strip()
+        reference_urls = [
+            str(u).strip() for u in (opts.get("reference_urls") or []) if str(u).strip()
+        ]
+        callout_reveal_mode = str(opts.get("callout_reveal_mode") or "tease_then_reveal")
+        mute_source_on_vo = bool(opts.get("mute_source_on_vo", True))
         ws = self.storage.workspace_dir
         pdir = viralls_project_dir(ws, job.slug)
         pdir.mkdir(parents=True, exist_ok=True)
@@ -2149,9 +2164,18 @@ class JobManager:
         try:
             with cancel.use_token(job.token):
                 job.token.check()
-                job._progress(10.0, "Tải nguồn", "Đang tải video nguồn & trích metadata...")
+                job._progress(10.0, "Tải nguồn", "Đang tải video nguồn & trích thoại Whisper...")
                 ing = ingest_source(url, pdir, workspace_dir=ws)
                 job.token.check()
+
+                eff_transcript = (ing.transcript or ing.source_meta.transcript or "").strip()
+                eff_source = ing.source_meta.model_copy(
+                    update={
+                        "transcript": eff_transcript,
+                        "context_notes": context_notes,
+                        "reference_urls": reference_urls,
+                    }
+                )
 
                 job._progress(
                     45.0,
@@ -2160,26 +2184,37 @@ class JobManager:
                 )
                 script_res = generate_viralls_script(
                     ing.source_path,
-                    ing.source_meta,
+                    eff_source,
                     tone=tone,
-                    transcript=ing.transcript,
+                    transcript=eff_transcript,
                     contact_sheet_path=pdir / "contact_sheet.jpg",
+                    context_notes=context_notes,
+                    reference_urls=reference_urls,
+                    callout_reveal_mode=callout_reveal_mode,  # type: ignore[arg-type]
+                    mute_source_on_vo=mute_source_on_vo,
                     allow_offline_fallback=True,
                 )
                 job.token.check()
 
                 proj = VirallsProject(
                     slug=job.slug,
-                    source=ing.source_meta,
+                    source=eff_source,
                     style=VirallsStyle(
                         narrative_tone=tone,  # type: ignore[arg-type]
                         frame_layout=frame_layout,  # type: ignore[arg-type]
                         headline_text=script_res.headline_text,
-                        credit_label=ing.source_meta.default_credit_label(),
+                        credit_label=eff_source.default_credit_label(),
                         voice_id=voice_id or "adam_bua",
+                        mute_source_on_vo=mute_source_on_vo,
+                        callout_reveal_mode=callout_reveal_mode,  # type: ignore[arg-type]
                     ),
                     beats=script_res.beats,
                     thumbnail=script_res.thumbnail,
+                    script_meta=ScriptMeta(
+                        used_fallback=script_res.used_fallback,
+                        model_used=script_res.model,
+                        fallback_reason=script_res.fallback_reason,
+                    ),
                 )
                 saved = save_viralls_project(ws, proj)
                 job.title = saved.style.headline_text or saved.slug
@@ -2199,6 +2234,7 @@ class JobManager:
                             f"/api/viralls/projects/{saved.slug}/file/contact_sheet.jpg"
                         ),
                         "used_fallback": script_res.used_fallback,
+                        "fallback_reason": script_res.fallback_reason,
                     },
                 )
         except RenderCancelled:

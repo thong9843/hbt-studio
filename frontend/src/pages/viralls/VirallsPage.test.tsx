@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppLayout } from '../../components/layout/AppLayout';
 import { NewProjectProvider } from '../../components/NewProjectDialog';
 import { resetActiveStreams } from '../../hooks/useJob';
-import { FakeEventSource, stubFetch } from '../../test/fakes';
+import { FakeEventSource, json as jsonResp, stubFetch } from '../../test/fakes';
 import { renderWithProviders } from '../../test/render';
 import { AssetHubPage } from '../AssetHubPage';
 import { HomePage } from '../HomePage';
@@ -335,5 +335,69 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     );
     const libSection = await screen.findByRole('region', { name: 'Video đã xuất trên hệ thống' });
     expect(within(libSection).getByRole('button', { name: 'Viralls' })).toBeInTheDocument();
+  });
+
+  it('shows red fallback warning banner, regenerates AI script, and renders V4.5 controls', async () => {
+    const user = userEvent.setup();
+    const fallbackDetail = structuredClone(demoDetail);
+    (fallbackDetail.project as Record<string, unknown>).script_meta = {
+      used_fallback: true,
+      model_used: 'offline-fallback',
+      fallback_reason: 'HTTP 503 Timeout',
+    };
+    const regeneratedDetail = structuredClone(demoDetail);
+    (regeneratedDetail.project as Record<string, unknown>).script_meta = {
+      used_fallback: false,
+      model_used: 'gemini-3.1-flash-lite',
+      fallback_reason: '',
+    };
+    regeneratedDetail.project.beats[0].voice = 'Kịch bản mới chuẩn xác từ Gemini Vision.';
+
+    let regenCalls = 0;
+    stubFetch(
+      baseRoutes({
+        'GET /api/viralls/projects/demo-viralls': fallbackDetail,
+        'POST /api/viralls/projects/demo-viralls/regenerate-script': () => {
+          regenCalls += 1;
+          return jsonResp(regeneratedDetail);
+        },
+      }),
+    );
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/viralls" element={<VirallsPage />} />
+      </Routes>,
+      '/viralls?slug=demo-viralls',
+    );
+
+    const banner = await screen.findByTestId('viralls-fallback-banner');
+    expect(banner).toHaveTextContent('AI Vision chưa kết nối được');
+    expect(banner).toHaveTextContent('HTTP 503 Timeout');
+
+    // Switch tắt tiếng gốc + 3 nút chế độ vòng khoanh đỏ hiển thị đầy đủ
+    expect(screen.getByRole('switch', { name: 'Tắt hẳn tiếng gốc khi đọc thoại' })).toBeChecked();
+    await user.click(screen.getByRole('button', { name: 'Tắt vòng đỏ' }));
+    expect(screen.getByRole('button', { name: 'Tắt vòng đỏ' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // Mở khung Ghi chú sự thật & Link tham khảo (tùy chọn) trên form Tạo dự án
+    const toggles = screen.getAllByRole('button', {
+      name: /Ghi chú sự thật & Link tham khảo/,
+    });
+    await user.click(toggles[0]);
+    expect(screen.getAllByLabelText('Ghi chú sự thật / Bối cảnh nhân vật').length).toBeGreaterThan(
+      0,
+    );
+
+    // Bấm nút Viết lại bằng AI (Gemini) trên banner đỏ
+    await user.click(within(banner).getByRole('button', { name: 'Viết lại bằng AI (Gemini)' }));
+    expect(regenCalls).toBe(1);
+    expect(
+      await screen.findByDisplayValue('Kịch bản mới chuẩn xác từ Gemini Vision.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('viralls-fallback-banner')).not.toBeInTheDocument();
   });
 });
