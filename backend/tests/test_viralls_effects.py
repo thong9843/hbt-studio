@@ -76,7 +76,7 @@ def test_compute_effect_transform_punch_freeze_push_and_slowmo() -> None:
     )
     assert s0 == 1.0 and abs(s1 - 1.26) < 1e-3
 
-    # punch_zoom_shake: tại impact_t bật 1.38 + shake != 0, sau đó hạ về 1.20
+    # punch_zoom_shake: tại impact_t bật 1.32 + shake != 0, sau đó hạ về 1.18
     sp, dx, dy, _, _ = compute_effect_transform(
         "punch_zoom_shake",
         local_t=1.0,
@@ -85,7 +85,7 @@ def test_compute_effect_transform_punch_freeze_push_and_slowmo() -> None:
         fps=60,
         width=1080,
     )
-    assert abs(sp - 1.38) < 1e-3
+    assert abs(sp - 1.32) < 1e-3
     assert abs(dx) > 0 and abs(dy) > 0
     sp_after, dx_after, dy_after, _, _ = compute_effect_transform(
         "punch_zoom_shake",
@@ -95,7 +95,7 @@ def test_compute_effect_transform_punch_freeze_push_and_slowmo() -> None:
         fps=60,
         width=1080,
     )
-    assert abs(sp_after - 1.20) < 1e-3
+    assert abs(sp_after - 1.18) < 1e-3
     assert (dx_after, dy_after) == (0, 0)
 
     # freeze_red_callout: 3 frame đầu có flash trắng
@@ -190,14 +190,35 @@ def test_draw_freeze_red_callout_empty_text_renders_plain_circle_without_label()
 def test_v5_balanced_16_9_framing_and_offcenter_focus_projection() -> None:
     sx, sy, stg_w, stg_h = compute_smart_blur_stage_rect(1080, 1920, 16.0 / 9.0)
     assert (sx, stg_w) == (0, 1080)
-    assert stg_h == 900  # ~46.9% chiều cao 1920
-    assert sy == 430
+    assert stg_h == 624  # <= 4% crop ngang trên 16:9
+    assert sy == 590
 
-    style = VirallsStyle(credit_label="Credit: @MartiniOfficial")
+    style = VirallsStyle(
+        headline_text="SIÊU XE TRIỆU ĐÔ GẶP SỰ CỐ",
+        credit_label="Credit: @MartiniOfficial",
+    )
     bank = VirallsOverlayBank(style, width=1080, height=1920, src_aspect=16.0 / 9.0)
     safe_l, safe_t, safe_r, safe_b = bank.safe_zone
-    assert safe_t <= bank.credit_xy[1] < sy
+    assert bank.smart_blur_headline is not None
+    assert safe_t <= bank.credit_xy[1] < bank.smart_blur_headline_xy[1]
+    assert bank.smart_blur_headline_xy[1] + bank.smart_blur_headline.height < sy
     assert sy + stg_h < bank._karaoke_bottom_y <= safe_b
+
+    # Kiểm tra bảo toàn chữ rìa trái & rìa phải (x=3% và x=97%) khi không zoom (scale=1.0)
+    edge_src = np.full((540, 960, 3), 20, dtype=np.uint8)
+    edge_src[:, 24:44] = (0, 240, 120)  # vạch rìa trái (x ~ 3.5%)
+    edge_src[:, 916:936] = (0, 220, 250)  # vạch rìa phải (x ~ 96.5%)
+    uncropped_canvas, _ = compose_frame_with_camera(
+        edge_src,
+        width=540,
+        height=960,
+        frame_layout="smart_blur",
+        focus_xy=(0.5, 0.5),
+        scale=1.0,
+    )
+    u_arr = np.asarray(uncropped_canvas)[295 : 295 + 312]  # dải video chính ở scale 0.5x
+    assert int(((u_arr[..., 1] > 200) & (u_arr[..., 2] < 150)).sum()) > 100
+    assert int(((u_arr[..., 1] > 190) & (u_arr[..., 2] > 210)).sum()) > 100
 
     # Tạo ảnh 16:9 960x540 với ô vàng đánh dấu tại góc dưới-trái focus_xy=(0.15, 0.85)
     src = np.full((540, 960, 3), 30, dtype=np.uint8)

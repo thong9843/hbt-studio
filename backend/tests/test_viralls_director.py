@@ -11,9 +11,10 @@ from PIL import Image
 from hbt.shared.asset_director.models import PacingPolicy
 from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
 from hbt.viralls.ingest import fetch_reference_snippets
-from hbt.viralls.models import SourceMeta
+from hbt.viralls.models import ShotInfo, SourceMeta
 from hbt.viralls.vision_director import (
     _offline_fallback_script,
+    extract_shot_contact_sheet,
     extract_timestamped_contact_sheet,
     generate_viralls_script,
     sanitize_viralls_beats,
@@ -469,4 +470,97 @@ def test_v5_duration_presets_antiduplicate_and_prompt_rules(tmp_path: Path) -> N
     )
     assert len(res_story.beats) == 12
     assert "260–340" in prompts[0]
-    assert "LỌT MẶT HOST" in prompts[0]
+    assert "banned_shot_ids" in prompts[0]
+
+
+def test_v51_shot_contact_sheet_banned_exclusion_and_single_shot_zoom_lock(
+    tmp_path: Path,
+) -> None:
+    clip = tmp_path / "build" / "source.mp4"
+    _make_synthetic_clip(clip, duration_s=5.0)
+    # > 36 shots -> tự tách thành 2 ảnh <= 1600px
+    many_shots = [
+        ShotInfo(
+            shot_id=f"S{i + 1:02d}",
+            start=round(i * 0.12, 3),
+            end=round(min(5.0, (i + 1) * 0.12), 3),
+            mid=round(min(4.95, (i + 0.5) * 0.12), 3),
+        )
+        for i in range(40)
+    ]
+    cs_meta = extract_shot_contact_sheet(clip, many_shots, tmp_path / "contact_sheet.jpg")
+    assert cs_meta.image_path.is_file()
+    assert len(cs_meta.extra_image_paths) == 1
+    assert cs_meta.extra_image_paths[0].is_file()
+    assert cs_meta.width <= 1600
+    assert len(cs_meta.shot_ids) == 40
+
+    # Sanitize: cấm shot S02 (host), chống trùng S01 across beats, khóa Zoom 1 Shot
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.0, mid=1.0),
+        ShotInfo(shot_id="S02", start=2.0, end=4.0, mid=3.0),  # BANNED host
+        ShotInfo(shot_id="S03", start=4.0, end=6.5, mid=5.2),
+        ShotInfo(shot_id="S04", start=6.5, end=8.5, mid=7.5),
+        ShotInfo(shot_id="S05", start=8.5, end=10.0, mid=9.25),
+        ShotInfo(shot_id="S06", start=10.0, end=11.5, mid=10.75),
+    ]
+    raw_beats = [
+        {
+            "id": "b01",
+            "beat_role": "hook",
+            "intensity": 5,
+            "shot_ids": ["S01"],
+            "src_start": 0.0,
+            "src_end": 2.0,
+            "voice": "Bằng chứng đầu tiên.",
+            "impact_fx": "slow_push_in",
+            "focus_shot_id": "S01",
+            "focus_subject": "vết dầu tràn dưới gầm xe",
+            "focus_xy": [0.45, 0.62],
+        },
+        {
+            "id": "b02",
+            "beat_role": "setup",
+            "intensity": 3,
+            "shot_ids": ["S02"],  # Trúng shot cấm -> phải né sang shot sạch chưa dùng!
+            "src_start": 2.0,
+            "src_end": 4.0,
+            "voice": "Cảnh kế tiếp.",
+            "impact_fx": "punch_zoom_shake",  # thiếu focus_subject -> ép về none
+        },
+        {
+            "id": "b03",
+            "beat_role": "build",
+            "intensity": 4,
+            "shot_ids": ["S01", "S04"],  # trùng S01 -> giữ S04 sạch
+            "src_start": 0.0,
+            "src_end": 8.5,
+            "voice": "Chi tiết thứ ba.",
+            "impact_fx": "slow_push_in",
+            "focus_shot_id": "S04",
+            "focus_subject": "màn hình báo lỗi phanh",
+        },
+        {
+            "id": "b04",
+            "beat_role": "payoff",
+            "intensity": 3,
+            "shot_ids": ["S05", "S06"],  # 2 shot -> bắt buộc impact_fx == none
+            "src_start": 8.5,
+            "src_end": 11.5,
+            "voice": "Kết thúc.",
+            "impact_fx": "punch_zoom_shake",
+            "focus_subject": "xe kéo lên cứu hộ",
+        },
+    ]
+    cleaned, _ = sanitize_viralls_beats(
+        raw_beats,
+        duration_sec=11.5,
+        shots=shots,
+        banned_shot_ids=["S02"],
+    )
+    all_used = [sid for b in cleaned for sid in b.shot_ids]
+    assert "S02" not in all_used
+    assert len(all_used) == len(set(all_used))
+    assert cleaned[0].impact_fx == "slow_push_in" and cleaned[0].focus_shot_id == "S01"
+    assert cleaned[1].impact_fx == "none"
+    assert cleaned[3].impact_fx == "none"

@@ -18,6 +18,7 @@ from hbt.shared.thumbnail_pro import VIRALLS_3X2_SIZE, generate_thumbnail_pro
 from hbt.storage import BadRequest, Conflict, NotFound, Unprocessable
 from hbt.viralls.ingest import (
     _count_transcript_words,
+    detect_shots,
     extract_source_transcript_whisper,
     scan_channel_or_search,
 )
@@ -293,6 +294,8 @@ def update_viralls_project(slug: str, body: VirallsUpdateBody, state: State) -> 
             mute_source_on_vo=next_style.mute_source_on_vo,
             callout_reveal_mode=next_style.callout_reveal_mode,
             target_duration_preset=next_style.target_duration_preset,
+            shots=next_source.shots,
+            banned_shot_ids=next_source.banned_shot_ids,
         )
         next_beats = sanitized_beats
         if resolved_hero and next_thumb.hero_beat_id != resolved_hero:
@@ -339,6 +342,10 @@ def regenerate_viralls_script(
         if whisper_txt.strip():
             src_updates["transcript"] = whisper_txt
             src_updates["source_has_speech"] = _count_transcript_words(whisper_txt) >= 6
+    if not next_source.shots and src_video is not None:
+        detected = detect_shots(src_video)
+        if detected:
+            src_updates["shots"] = detected
     if src_updates:
         next_source = next_source.model_copy(update=src_updates)
 
@@ -378,9 +385,10 @@ def regenerate_viralls_script(
             "focus_xy": script_res.thumbnail.focus_xy,
         }
     )
+    final_source = next_source.model_copy(update={"banned_shot_ids": script_res.banned_shot_ids})
     updated = current.model_copy(
         update={
-            "source": next_source,
+            "source": final_source,
             "style": final_style,
             "beats": script_res.beats,
             "thumbnail": final_thumb,

@@ -22,7 +22,7 @@ from hbt.shared.ffmpeg_utils import (
 from hbt.shared.pillow_utils import load_cached_font
 from hbt.shared.pipeline.watermark import resolve_watermark_logo
 from hbt.viralls.models import FrameLayout, ImpactFx, VirallsStyle
-from hbt.viralls.timelock import TimeLockPlan
+from hbt.viralls.timelock import ShotClip, TimeLockPlan
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +173,65 @@ def build_headline_bar_rgba(
         y += lh + gap
     _ = safe_t
     return bar
+
+
+def build_smart_blur_headline_rgba(
+    headline_text: str,
+    *,
+    width: int,
+    height: int,
+) -> Image.Image | None:
+    """Vẽ hộp tiêu đề ngắn 1–2 dòng gọn trong Safe-Zone ngay trên video `smart_blur` 16:9."""
+    _ = height
+    clean = (headline_text or "").strip().upper()
+    if not clean:
+        return None
+    s = width / 1080.0
+    safe_l, _, safe_r, _ = compute_safe_zone(width, max(1, height))
+    box_w = max(180, safe_r - safe_l)
+    font, lines = _fit_font_and_wrap(
+        clean,
+        FONT_EXTRABOLD,
+        max_width=max(120, box_w - int(round(76 * s))),
+        start_size=max(16, int(round(34 * s))),
+        min_size=max(13, int(round(22 * s))),
+        max_lines=2,
+    )
+    probe = Image.new("RGBA", (16, 16))
+    d0 = ImageDraw.Draw(probe)
+    line_boxes = [d0.textbbox((0, 0), ln, font=font) for ln in lines]
+    probe.close()
+    gap = max(4, int(round(8 * s)))
+    text_h = sum(max(12, b[3] - b[1]) for b in line_boxes) + gap * max(0, len(lines) - 1)
+    pad_y = max(10, int(round(16 * s)))
+    box_h = min(max(64, int(round(126 * s))), text_h + pad_y * 2)
+
+    card = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(card)
+    draw.rounded_rectangle(
+        (0, 0, box_w - 1, box_h - 1),
+        radius=max(10, int(round(16 * s))),
+        fill=(11, 13, 18, 185),
+        outline=(250, 204, 21, 95),
+        width=max(1, int(round(2 * s))),
+    )
+    stripe_w = max(4, int(round(6 * s)))
+    draw.rounded_rectangle(
+        (0, 0, stripe_w, box_h - 1),
+        radius=max(2, stripe_w // 2),
+        fill=(*BRAND_RED_HEX, 235),
+    )
+
+    y = max(4, (box_h - text_h) // 2)
+    for ln, lb in zip(lines, line_boxes, strict=True):
+        tw = lb[2] - lb[0]
+        lh = max(12, lb[3] - lb[1])
+        tx = max(stripe_w + 10, (box_w - tw) // 2)
+        ty = y - lb[1]
+        draw.text((tx + 2, ty + 2), ln, font=font, fill=(0, 0, 0, 190))
+        draw.text((tx, ty), ln, font=font, fill=(255, 255, 255, 252))
+        y += lh + gap
+    return card
 
 
 def build_credit_badge_rgba(
@@ -382,15 +441,31 @@ class VirallsOverlayBank:
         is_landscape_blur = (
             style.frame_layout == "smart_blur" and src_aspect is not None and src_aspect > 1.25
         )
+        self.smart_blur_headline: Image.Image | None = None
+        self.smart_blur_headline_xy: tuple[int, int] = (safe_l, safe_t)
         if is_landscape_blur:
             _, stg_y, _, stg_h = compute_smart_blur_stage_rect(width, height, src_aspect or 1.777)
-            badge_y = max(
-                safe_t + max(4, int(round(6 * s))),
-                stg_y - self.credit_badge.height - max(8, int(round(16 * s))),
+            self.smart_blur_headline = build_smart_blur_headline_rgba(
+                style.headline_text, width=width, height=height
             )
+            if self.smart_blur_headline is not None:
+                hl_y = max(
+                    safe_t + max(36, int(round(62 * s))),
+                    stg_y - self.smart_blur_headline.height - max(12, int(round(22 * s))),
+                )
+                self.smart_blur_headline_xy = (safe_l, hl_y)
+                badge_y = max(
+                    safe_t + max(4, int(round(6 * s))),
+                    hl_y - self.credit_badge.height - max(10, int(round(16 * s))),
+                )
+            else:
+                badge_y = max(
+                    safe_t + max(4, int(round(6 * s))),
+                    stg_y - self.credit_badge.height - max(10, int(round(18 * s))),
+                )
             karaoke_bottom_y = min(
-                safe_b - max(8, int(round(12 * s))),
-                stg_y + stg_h + max(44, int(round(135 * s))),
+                safe_b - max(12, int(round(18 * s))),
+                stg_y + stg_h + max(80, int(round(196 * s))),
             )
         else:
             badge_y = (
@@ -464,14 +539,24 @@ def compute_smart_blur_stage_rect(
     height: int,
     src_aspect: float,
 ) -> tuple[int, int, int, int]:
-    """Tính khung hiển thị chính `(x, y, w, h)` cân đối cho nguồn 9:16 và nguồn ngang 16:9."""
+    """Tính khung hiển thị chính `(x, y, w, h)` không cắt rìa ngang (<=4% crop trên 16:9)."""
     dst_aspect = width / max(1, height)
     if abs(src_aspect - dst_aspect) <= 0.08:
         return (0, 0, width, height)
+    if src_aspect >= 1.45:
+        sy = height / 1920.0
+        stage_h = max(64, int(round(624.0 * sy)))
+        if stage_h % 2 == 1:
+            stage_h += 1
+        stage_y = max(0, int(round(590.0 * sy)))
+        return (0, stage_y, width, min(height - stage_y, stage_h))
     if src_aspect > 1.25:
         sy = height / 1920.0
-        stage_h = max(64, int(round(900.0 * sy)))  # ~47% chiều cao, tỉ lệ ~1.20:1
-        stage_y = max(0, int(round(430.0 * sy)))
+        stg_aspect = max(1.22, src_aspect * 0.97)
+        stage_h = min(int(round(780.0 * sy)), max(64, int(round(width / stg_aspect))))
+        if stage_h % 2 == 1:
+            stage_h += 1
+        stage_y = max(0, int(round(540.0 * sy)))
         return (0, stage_y, width, min(height - stage_y, stage_h))
     fg_h = min(int(round(height * 0.65)), max(64, int(round(width / max(0.25, src_aspect)))))
     return (0, max(0, (height - fg_h) // 2), width, fg_h)
@@ -678,7 +763,7 @@ def compute_effect_transform(
         settle_s = 0.42
         u = min(1.0, dt / settle_s)
         ease_out = 1.0 - (1.0 - u) ** 3
-        scale = 1.38 - 0.18 * ease_out  # 1.38 -> 1.20
+        scale = 1.32 - 0.14 * ease_out  # 1.32 -> 1.18
         frame_after = int(round(dt * max(1, fps)))
         dx = dy = 0
         if 0 <= frame_after < 5:
@@ -864,7 +949,7 @@ def _compute_decode_size(
         scale = max(target_w / sw, target_h / sh)
     elif frame_layout == "smart_blur" and src_aspect > 1.25:
         _, _, _, stg_h = compute_smart_blur_stage_rect(target_w, target_h, src_aspect)
-        scale = min(1.0, (stg_h * 1.25) / sh)
+        scale = min(1.0, (stg_h * 1.45) / sh)
     elif frame_layout == "headline_frame":
         scale = min(1.0, max(target_w / sw, (target_h * 0.72) / sh))
     else:
@@ -972,65 +1057,116 @@ def render_viralls_video_stream(
             if beat_frames <= 0:
                 continue
 
+            clips = list(beat.shot_clips or [])
+            if not clips:
+                clips = [
+                    ShotClip(
+                        shot_id="",
+                        src_start=beat.eff_src_start,
+                        src_end=beat.eff_src_end,
+                        speed_factor=beat.speed_factor,
+                        timeline_dur=max(0.1, beat.duration_sec - beat.freeze_dur_s),
+                    )
+                ]
+
+            effective_fx: ImpactFx = "none" if len(clips) > 1 else beat.impact_fx
+            effective_focus = (0.5, 0.5) if effective_fx == "none" else beat.focus_xy
+
             freeze_start_idx = -1
             freeze_count = 0
-            if beat.impact_fx == "freeze_red_callout" and beat.freeze_dur_s > 0.0:
+            if effective_fx == "freeze_red_callout" and beat.freeze_dur_s > 0.0:
                 freeze_count = min(beat_frames, max(1, int(round(beat.freeze_dur_s * fps))))
                 f_local = float(beat.freeze_at_local_s or 0.0)
                 freeze_start_idx = max(
                     0, min(beat_frames - freeze_count, int(round(f_local * fps)))
                 )
 
-            eff_src_span = max(0.1, beat.eff_src_end - beat.eff_src_start)
-            dec_cmd = [
-                ffmpeg_exe(),
-                "-hide_banner",
-                "-v",
-                "error",
-                "-threads",
-                "1",
-                "-filter_threads",
-                "1",
-                "-ss",
-                f"{beat.eff_src_start:.3f}",
-                "-t",
-                f"{eff_src_span:.3f}",
-                "-i",
-                str(src),
-                "-vf",
-                (
-                    f"setpts=(PTS-STARTPTS)/{beat.speed_factor:.5f},"
-                    f"fps={fps},scale={dec_w}:{dec_h}:flags=bilinear"
-                ),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-",
-            ]
-            dec_proc = subprocess.Popen(
-                dec_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=frame_bytes * 2,
-                creationflags=WINDOWS_LOW_PRIO_FLAGS,
-            )
+            if len(clips) == 1:
+                clip_frame_counts = [beat_frames]
+            else:
+                tot_clip_t = max(0.05, sum(max(0.05, c.timeline_dur) for c in clips))
+                clip_frame_counts = []
+                acc_f = 0
+                for ci, c in enumerate(clips):
+                    if ci == len(clips) - 1:
+                        cf = max(0, beat_frames - acc_f)
+                    else:
+                        cf = max(
+                            1, int(round(beat_frames * (max(0.05, c.timeline_dur) / tot_clip_t)))
+                        )
+                        cf = min(cf, max(0, beat_frames - acc_f))
+                    clip_frame_counts.append(cf)
+                    acc_f += cf
 
-            last_rgb = np.zeros((dec_h, dec_w, 3), dtype=np.uint8)
-            has_frame = False
+            beat_f_idx = 0
             frozen_rgb: np.ndarray | None = None
-            eof = False
 
-            try:
-                assert dec_proc.stdout is not None
-                for f_idx in range(beat_frames):
-                    in_freeze = (
-                        freeze_count > 0
-                        and freeze_start_idx <= f_idx < freeze_start_idx + freeze_count
-                    )
-                    if in_freeze:
-                        if frozen_rgb is None:
-                            if not has_frame and not eof:
+            for clip, clip_frames in zip(clips, clip_frame_counts, strict=True):
+                if clip_frames <= 0:
+                    continue
+                clip_span = max(0.1, clip.src_end - clip.src_start)
+                dec_cmd = [
+                    ffmpeg_exe(),
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-threads",
+                    "1",
+                    "-filter_threads",
+                    "1",
+                    "-ss",
+                    f"{clip.src_start:.3f}",
+                    "-t",
+                    f"{clip_span:.3f}",
+                    "-i",
+                    str(src),
+                    "-vf",
+                    (
+                        f"setpts=(PTS-STARTPTS)/{clip.speed_factor:.5f},"
+                        f"fps={fps},scale={dec_w}:{dec_h}:flags=bilinear"
+                    ),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-",
+                ]
+                dec_proc = subprocess.Popen(
+                    dec_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=frame_bytes * 2,
+                    creationflags=WINDOWS_LOW_PRIO_FLAGS,
+                )
+
+                last_rgb = np.zeros((dec_h, dec_w, 3), dtype=np.uint8)
+                has_frame = False
+                eof = False
+
+                try:
+                    assert dec_proc.stdout is not None
+                    for _local_cf in range(clip_frames):
+                        f_idx = beat_f_idx
+                        in_freeze = (
+                            freeze_count > 0
+                            and freeze_start_idx <= f_idx < freeze_start_idx + freeze_count
+                        )
+                        if in_freeze:
+                            if frozen_rgb is None:
+                                if not has_frame and not eof:
+                                    chunk = dec_proc.stdout.read(frame_bytes)
+                                    if len(chunk) == frame_bytes:
+                                        last_rgb = np.frombuffer(chunk, dtype=np.uint8).reshape(
+                                            (dec_h, dec_w, 3)
+                                        )
+                                        has_frame = True
+                                    else:
+                                        eof = True
+                                frozen_rgb = last_rgb.copy()
+                            cur_rgb = frozen_rgb
+                            freeze_elapsed = (f_idx - freeze_start_idx) / float(fps)
+                        else:
+                            if not eof:
                                 chunk = dec_proc.stdout.read(frame_bytes)
                                 if len(chunk) == frame_bytes:
                                     last_rgb = np.frombuffer(chunk, dtype=np.uint8).reshape(
@@ -1039,83 +1175,77 @@ def render_viralls_video_stream(
                                     has_frame = True
                                 else:
                                     eof = True
-                            frozen_rgb = last_rgb.copy()
-                        cur_rgb = frozen_rgb
-                        freeze_elapsed = (f_idx - freeze_start_idx) / float(fps)
-                    else:
-                        if not eof:
-                            chunk = dec_proc.stdout.read(frame_bytes)
-                            if len(chunk) == frame_bytes:
-                                last_rgb = np.frombuffer(chunk, dtype=np.uint8).reshape(
-                                    (dec_h, dec_w, 3)
-                                )
-                                has_frame = True
-                            else:
-                                eof = True
-                        cur_rgb = last_rgb
-                        freeze_elapsed = 0.0
+                            cur_rgb = last_rgb
+                            freeze_elapsed = 0.0
 
-                    local_t = f_idx / float(fps)
-                    global_t = (emitted_frames + f_idx) / float(fps)
+                        local_t = f_idx / float(fps)
+                        global_t = (emitted_frames + f_idx) / float(fps)
 
-                    scale_v, dx, dy, vig_s, flash_a = compute_effect_transform(
-                        beat.impact_fx,
-                        local_t=local_t,
-                        duration_sec=beat.duration_sec,
-                        impact_offset_ratio=beat.impact_offset_ratio,
-                        fps=fps,
-                        width=width,
-                        is_frozen=in_freeze,
-                        freeze_elapsed_s=freeze_elapsed,
-                    )
-                    frame_img, projected_focus = compose_frame_with_camera(
-                        cur_rgb,
-                        width=width,
-                        height=height,
-                        frame_layout=style.frame_layout,
-                        headline_bar=bank.headline_bar,
-                        headline_y=bank.headline_y,
-                        focus_xy=beat.focus_xy,
-                        scale=scale_v,
-                        dx=dx,
-                        dy=dy,
-                    )
-                    frame_img = _apply_vignette_and_flash(
-                        frame_img,
-                        bank.vignette,
-                        bank.vignette_soft,
-                        vignette_strength=vig_s,
-                        flash_alpha=flash_a,
-                    )
-                    if in_freeze:
-                        prog = (f_idx - freeze_start_idx) / max(1.0, float(freeze_count - 1))
-                        drawn_freeze = draw_freeze_red_callout(
-                            frame_img,
-                            focus_xy=projected_focus,
-                            callout_text=beat.callout_text,
-                            progress=prog,
-                            safe_zone=bank.safe_zone,
+                        scale_v, dx, dy, vig_s, flash_a = compute_effect_transform(
+                            effective_fx,
+                            local_t=local_t,
+                            duration_sec=beat.duration_sec,
+                            impact_offset_ratio=beat.impact_offset_ratio,
+                            fps=fps,
+                            width=width,
+                            is_frozen=in_freeze,
+                            freeze_elapsed_s=freeze_elapsed,
                         )
+                        frame_img, projected_focus = compose_frame_with_camera(
+                            cur_rgb,
+                            width=width,
+                            height=height,
+                            frame_layout=style.frame_layout,
+                            headline_bar=bank.headline_bar,
+                            headline_y=bank.headline_y,
+                            focus_xy=effective_focus,
+                            scale=scale_v,
+                            dx=dx,
+                            dy=dy,
+                        )
+                        frame_img = _apply_vignette_and_flash(
+                            frame_img,
+                            bank.vignette,
+                            bank.vignette_soft,
+                            vignette_strength=vig_s,
+                            flash_alpha=flash_a,
+                        )
+                        if in_freeze:
+                            prog = (f_idx - freeze_start_idx) / max(1.0, float(freeze_count - 1))
+                            drawn_freeze = draw_freeze_red_callout(
+                                frame_img,
+                                focus_xy=projected_focus,
+                                callout_text=beat.callout_text,
+                                progress=prog,
+                                safe_zone=bank.safe_zone,
+                            )
+                            frame_img.close()
+                            frame_img = drawn_freeze
+
+                        # Phủ nhãn Credit + Tiêu đề 3 tầng + Watermark + Karaoke trong Safe-Zone
+                        frame_img.paste(bank.credit_badge, bank.credit_xy, bank.credit_badge)
+                        if bank.smart_blur_headline is not None:
+                            frame_img.paste(
+                                bank.smart_blur_headline,
+                                bank.smart_blur_headline_xy,
+                                bank.smart_blur_headline,
+                            )
+                        if bank.watermark is not None:
+                            frame_img.paste(bank.watermark, bank.watermark_xy, bank.watermark)
+                        k_res = bank.get_karaoke_overlay(karaoke_phrases, global_t)
+                        if k_res is not None:
+                            k_pill, k_xy = k_res
+                            frame_img.paste(k_pill, k_xy, k_pill)
+
+                        enc_proc.stdin.write(frame_img.tobytes())
                         frame_img.close()
-                        frame_img = drawn_freeze
-
-                    # Phủ nhãn Credit nguồn + Watermark HBT + Karaoke trong Safe-Zone
-                    frame_img.paste(bank.credit_badge, bank.credit_xy, bank.credit_badge)
-                    if bank.watermark is not None:
-                        frame_img.paste(bank.watermark, bank.watermark_xy, bank.watermark)
-                    k_res = bank.get_karaoke_overlay(karaoke_phrases, global_t)
-                    if k_res is not None:
-                        k_pill, k_xy = k_res
-                        frame_img.paste(k_pill, k_xy, k_pill)
-
-                    enc_proc.stdin.write(frame_img.tobytes())
-                    frame_img.close()
-            finally:
-                if dec_proc.stdout is not None:
-                    dec_proc.stdout.close()
-                if dec_proc.poll() is None:
-                    dec_proc.kill()
-                dec_proc.wait()
+                        beat_f_idx += 1
+                finally:
+                    if dec_proc.stdout is not None:
+                        dec_proc.stdout.close()
+                    if dec_proc.poll() is None:
+                        dec_proc.kill()
+                    dec_proc.wait()
 
             emitted_frames += beat_frames
 

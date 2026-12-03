@@ -23,7 +23,14 @@ from hbt.shared.ffmpeg_utils import (
     run_ffmpeg_low_prio,
 )
 from hbt.stickv.audio import clean_tts_wav
-from hbt.viralls.models import BeatRole, ImpactFx, OrigAudioMode, VirallsBeat
+from hbt.viralls.models import (
+    BeatRole,
+    ImpactFx,
+    OrigAudioMode,
+    SelectedSegment,
+    ShotInfo,
+    VirallsBeat,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +45,16 @@ STANDARD_SPEED_MAX = 1.25
 EXTENDED_SPEED_FLOOR = 0.65
 SLOW_MO_TARGET_SPEED = 0.45
 SLOW_MO_MAX_SPEED = 0.65
+
+
+class ShotClip(BaseModel):
+    """Một đoạn phát cụ thể bên trong đúng 1 shot sạch (không chồng shot bị cấm)."""
+
+    shot_id: str = ""
+    src_start: float = Field(ge=0.0)
+    src_end: float = Field(ge=0.0)
+    speed_factor: float = Field(default=1.0, gt=0.0)
+    timeline_dur: float = Field(ge=0.0)
 
 
 class LockedBeat(BaseModel):
@@ -66,6 +83,11 @@ class LockedBeat(BaseModel):
     focus_xy: tuple[float, float] = (0.5, 0.5)
     callout_text: str | None = None
     sfx_query: str | None = None
+    shot_ids: list[str] = Field(default_factory=list)
+    shot_clips: list[ShotClip] = Field(default_factory=list)
+    focus_shot_id: str | None = None
+    focus_subject: str = ""
+    is_single_shot: bool = True
 
 
 class TimeLockPlan(BaseModel):
@@ -316,6 +338,186 @@ def _fit_motion_window(
     return round(s, 3), round(e, 3), round(speed, 4)
 
 
+def _seg_idx_for_time(t: float, selected_segments: Sequence[SelectedSegment]) -> int:
+    for i, seg in enumerate(selected_segments):
+        if seg.local_start - 0.1 <= t <= seg.local_end + 0.1:
+            return i
+    return -1
+
+
+def _plan_clean_shot_clips_for_beat(
+    beat: VirallsBeat,
+    *,
+    motion_dur: float,
+    target_dur_no_freeze: float,
+    clean_shots: Sequence[ShotInfo],
+    shot_map: dict[str, ShotInfo],
+    banned_set: set[str],
+    used_counts: dict[str, int],
+    reserved_later_ids: set[str],
+    selected_segments: Sequence[SelectedSegment],
+) -> tuple[list[ShotClip], ImpactFx, float, float | None, str | None, str | None]:
+    """Khớp 1 beat vào 1 hoặc nhiều shot sạch (0.00s chạm shot bị cấm) + Single-Shot Zoom Lock."""
+    anchor_t = (float(beat.src_start) + float(beat.src_end)) / 2.0
+    anchor_seg = _seg_idx_for_time(anchor_t, selected_segments)
+
+    def _pick_next(exclude_ids: set[str], after_t: float | None = None) -> ShotInfo | None:
+        pool = [s for s in clean_shots if s.shot_id.upper() not in exclude_ids]
+        if not pool:
+            return None
+        local_pool = [s for s in pool if abs(s.mid - anchor_t) <= 32.0]
+        unused_local = [s for s in local_pool if used_counts.get(s.shot_id.upper(), 0) == 0]
+        unused_global = [s for s in pool if used_counts.get(s.shot_id.upper(), 0) == 0]
+        tiers = (
+            [s for s in unused_local if s.shot_id.upper() not in reserved_later_ids],
+            unused_local,
+            [s for s in unused_global if s.shot_id.upper() not in reserved_later_ids],
+            unused_global,
+            local_pool if local_pool else pool,
+        )
+        cand_pool = next((t for t in tiers if t), pool)
+
+        def _key(s: ShotInfo) -> tuple[int, int, int, float]:
+            uses = used_counts.get(s.shot_id.upper(), 0)
+            same_seg = 0 if _seg_idx_for_time(s.mid, selected_segments) == anchor_seg else 1
+            fwd = 0 if (after_t is None or s.start >= after_t - 0.05) else 1
+            return (uses, same_seg, fwd, abs(s.mid - anchor_t))
+
+        return min(cand_pool, key=_key)
+
+    seed_shots: list[ShotInfo] = []
+    seen_local: set[str] = set()
+    for raw_sid in beat.shot_ids or ():
+        sid = str(raw_sid).strip().upper()
+        if sid in shot_map and sid not in banned_set and sid not in seen_local:
+            if used_counts.get(sid, 0) == 0:
+                seed_shots.append(shot_map[sid])
+                seen_local.add(sid)
+
+    if not seed_shots:
+        # Tìm shot sạch chồng lấn khoảng gốc chưa bị dùng
+        ov_cands = [
+            s
+            for s in clean_shots
+            if s.shot_id.upper() not in seen_local
+            and used_counts.get(s.shot_id.upper(), 0) == 0
+            and s.end > beat.src_start + 0.05
+            and s.start < beat.src_end - 0.05
+        ]
+        if ov_cands:
+            best = max(
+                ov_cands,
+                key=lambda s: min(beat.src_end, s.end) - max(beat.src_start, s.start),
+            )
+            seed_shots.append(best)
+            seen_local.add(best.shot_id.upper())
+        else:
+            picked = _pick_next(seen_local)
+            if picked is not None:
+                seed_shots.append(picked)
+                seen_local.add(picked.shot_id.upper())
+
+    if not seed_shots:
+        return ([], "none", 0.0, None, None, None)
+
+    fx: ImpactFx = beat.impact_fx
+    f_subj = (beat.focus_subject or "").strip()
+    f_shot = (beat.focus_shot_id or "").strip().upper()
+    callout = beat.callout_text
+    freeze_dur = FREEZE_CALLOUT_DURATION_S if fx == "freeze_red_callout" else 0.0
+    freeze_at = round(motion_dur * float(beat.impact_offset_ratio), 3) if freeze_dur > 0.0 else None
+
+    eff_motion_dur = motion_dur
+    single_shot_ok = False
+    if fx != "none" and len(seed_shots) == 1 and len(f_subj) >= 2:
+        s0 = seed_shots[0]
+        sid0 = s0.shot_id.upper()
+        if f_shot in ("", sid0) and sid0 not in banned_set:
+            s0_span = max(0.05, s0.end - s0.start)
+            if fx == "slow_mo_twist":
+                single_shot_ok = s0_span >= (eff_motion_dur * SLOW_MO_TARGET_SPEED - 0.03)
+            elif fx == "freeze_red_callout":
+                # Cho phép giữ freeze tới 1.65s để cảnh bằng chứng ngắn >=2s vẫn trọn trong 1 shot
+                needed_freeze = max(
+                    FREEZE_CALLOUT_DURATION_S,
+                    min(1.65, target_dur_no_freeze - s0_span / EXTENDED_SPEED_FLOOR),
+                )
+                cand_motion = max(MIN_MOTION_DURATION_S, target_dur_no_freeze - needed_freeze)
+                if s0_span >= (cand_motion * EXTENDED_SPEED_FLOOR - 0.03):
+                    freeze_dur = round(needed_freeze, 3)
+                    eff_motion_dur = cand_motion
+                    freeze_at = round(eff_motion_dur * float(beat.impact_offset_ratio), 3)
+                    single_shot_ok = True
+            else:
+                single_shot_ok = s0_span >= (eff_motion_dur * EXTENDED_SPEED_FLOOR - 0.03)
+
+    if single_shot_ok:
+        s0 = seed_shots[0]
+        s0_span = max(0.1, s0.end - s0.start)
+        if fx == "slow_mo_twist":
+            take = min(s0_span, max(0.25, eff_motion_dur * SLOW_MO_MAX_SPEED))
+            spd = max(SLOW_MO_TARGET_SPEED, min(SLOW_MO_MAX_SPEED, take / eff_motion_dur))
+        else:
+            take = min(s0_span, max(eff_motion_dur * EXTENDED_SPEED_FLOOR, eff_motion_dur * 1.08))
+            spd = max(EXTENDED_SPEED_FLOOR, min(STANDARD_SPEED_MAX, take / eff_motion_dur))
+        used_counts[s0.shot_id.upper()] = used_counts.get(s0.shot_id.upper(), 0) + 1
+        clip = ShotClip(
+            shot_id=s0.shot_id,
+            src_start=round(s0.start, 3),
+            src_end=round(min(s0.end, s0.start + take), 3),
+            speed_factor=round(spd, 4),
+            timeline_dur=round(eff_motion_dur, 3),
+        )
+        return ([clip], fx, freeze_dur, freeze_at, callout, s0.shot_id)
+
+    # Không đủ điều kiện Single-Shot Zoom Lock -> ép impact_fx = "none" & ghép đủ shot sạch
+    fx = "none"
+    freeze_dur = 0.0
+    freeze_at = None
+    callout = None
+    active_motion_dur = target_dur_no_freeze
+
+    chosen = list(seed_shots)
+    total_avail = sum(max(0.1, s.end - s.start) for s in chosen)
+    while total_avail < active_motion_dur * 0.80:
+        nxt = _pick_next(seen_local, after_t=chosen[-1].end)
+        if nxt is None:
+            break
+        chosen.append(nxt)
+        seen_local.add(nxt.shot_id.upper())
+        total_avail += max(0.1, nxt.end - nxt.start)
+
+    chosen.sort(key=lambda s: s.start)
+
+    spans = [max(0.1, s.end - s.start) for s in chosen]
+    max_raw = active_motion_dur * STANDARD_SPEED_MAX
+    if sum(spans) > max_raw:
+        excess = sum(spans) - max_raw
+        spans[-1] = max(min(0.45, spans[-1]), spans[-1] - excess)
+
+    total_u = max(0.1, sum(spans))
+    clips: list[ShotClip] = []
+    acc_tl = 0.0
+    for i, (sh, u_span) in enumerate(zip(chosen, spans, strict=True)):
+        used_counts[sh.shot_id.upper()] = used_counts.get(sh.shot_id.upper(), 0) + 1
+        if i == len(chosen) - 1:
+            tl_d = round(max(0.1, active_motion_dur - acc_tl), 3)
+        else:
+            tl_d = round(max(0.15, active_motion_dur * (u_span / total_u)), 3)
+            acc_tl += tl_d
+        c_spd = max(0.65, min(1.35, u_span / max(0.05, tl_d)))
+        clips.append(
+            ShotClip(
+                shot_id=sh.shot_id,
+                src_start=round(sh.start, 3),
+                src_end=round(min(sh.end, sh.start + u_span), 3),
+                speed_factor=round(c_spd, 4),
+                timeline_dur=tl_d,
+            )
+        )
+    return (clips, "none", 0.0, None, None, None)
+
+
 def build_timelock_plan(
     beats: Sequence[VirallsBeat],
     source_duration_sec: float,
@@ -325,8 +527,11 @@ def build_timelock_plan(
     voice_speed: float = 1.08,
     voice_id: str = "adam_bua",
     used_fallback_tts: bool = False,
+    shots: Sequence[ShotInfo] = (),
+    banned_shot_ids: Sequence[str] = (),
+    selected_segments: Sequence[SelectedSegment] = (),
 ) -> TimeLockPlan:
-    """Tính lịch timeline liên tục từng beat và khóa tốc độ/biên cắt nguồn."""
+    """Tính lịch timeline liên tục từng beat và khóa tốc độ/biên cắt nguồn sạch."""
     src_dur = max(0.2, float(source_duration_sec))
     wav_map = voice_wavs or {}
     locked: list[LockedBeat] = []
@@ -340,13 +545,81 @@ def build_timelock_plan(
         default=-1,
     )
 
+    raw_shot_map = {s.shot_id.upper(): s for s in shots}
+    banned_set = {
+        str(x).strip().upper()
+        for x in banned_shot_ids
+        if str(x).strip() and str(x).strip().upper() in raw_shot_map
+    }
+    # Cắt lùi biên 0.15s ở shot sạch kề shot bị cấm để tuyệt đối không lọt 1 khung chuyển cảnh
+    trimmed_clean_shots: list[ShotInfo] = []
+    for i, s in enumerate(shots):
+        sid = s.shot_id.upper()
+        if sid in banned_set:
+            continue
+        adj_prev = i > 0 and shots[i - 1].shot_id.upper() in banned_set
+        adj_next = i + 1 < len(shots) and shots[i + 1].shot_id.upper() in banned_set
+        st, en = s.start, s.end
+        if en - st > 0.65:
+            if adj_prev:
+                st = round(min(en - 0.35, st + 0.15), 3)
+            if adj_next and (en - st) > 0.50:
+                en = round(max(st + 0.35, en - 0.15), 3)
+        trimmed_clean_shots.append(
+            ShotInfo(shot_id=s.shot_id, start=st, end=en, mid=round((st + en) / 2.0, 3))
+        )
+
+    shot_map = {s.shot_id.upper(): s for s in trimmed_clean_shots}
+    clean_shots = trimmed_clean_shots
+    has_clean_shot_mode = bool(shots and clean_shots)
+    used_counts: dict[str, int] = {}
+
     for idx, beat in enumerate(beats):
         orig_s = max(0.0, min(float(beat.src_start), src_dur))
         orig_e = max(orig_s, min(float(beat.src_end), src_dur))
+        b_shot_ids = list(beat.shot_ids or [])
+        b_clips: list[ShotClip] = []
+        b_fx = beat.impact_fx
+        b_callout = beat.callout_text
+        b_focus_shot = beat.focus_shot_id
+        b_focus_subj = (beat.focus_subject or "").strip()
+        is_single = True
 
         if beat.orig_audio_mode == "pause_listen" or not (beat.voice or "").strip():
-            target_dur = round(max(MIN_PAUSE_LISTEN_S, orig_e - orig_s), 3)
-            eff_s, eff_e, speed = round(orig_s, 3), round(orig_e, 3), 1.0
+            if has_clean_shot_mode:
+                req = next(
+                    (
+                        shot_map[sid.upper()]
+                        for sid in b_shot_ids
+                        if sid.upper() in shot_map and sid.upper() not in banned_set
+                    ),
+                    None,
+                )
+                if req is None:
+                    req = min(
+                        clean_shots,
+                        key=lambda s: abs(s.mid - (orig_s + orig_e) / 2.0),
+                    )
+                used_counts[req.shot_id.upper()] = used_counts.get(req.shot_id.upper(), 0) + 1
+                eff_s, eff_e, speed = round(req.start, 3), round(req.end, 3), 1.0
+                b_shot_ids = [req.shot_id]
+                target_dur = round(max(MIN_PAUSE_LISTEN_S, eff_e - eff_s), 3)
+                speed = round(max(0.5, (eff_e - eff_s) / target_dur), 4)
+                b_clips = [
+                    ShotClip(
+                        shot_id=req.shot_id,
+                        src_start=eff_s,
+                        src_end=eff_e,
+                        speed_factor=speed,
+                        timeline_dur=target_dur,
+                    )
+                ]
+                b_fx = "none"
+                b_callout = None
+                b_focus_shot = None
+            else:
+                target_dur = round(max(MIN_PAUSE_LISTEN_S, orig_e - orig_s), 3)
+                eff_s, eff_e, speed = round(orig_s, 3), round(orig_e, 3), 1.0
             freeze_dur = 0.0
             freeze_at: float | None = None
             v_dur = 0.0
@@ -354,18 +627,56 @@ def build_timelock_plan(
         else:
             v_dur = max(0.0, float(voice_durations.get(beat.id, 0.0)))
             pad = LAST_BEAT_TAIL_PAD_S if idx == last_voiced_idx else BEAT_BREATH_PAD_S
-            target_dur = round(max(MIN_BEAT_DURATION_S, v_dur + pad), 3)
+            base_target_dur = round(max(MIN_BEAT_DURATION_S, v_dur + pad), 3)
             if beat.impact_fx == "freeze_red_callout":
                 freeze_dur = FREEZE_CALLOUT_DURATION_S
-                motion_dur = max(MIN_MOTION_DURATION_S, target_dur - freeze_dur)
+                motion_dur = max(MIN_MOTION_DURATION_S, base_target_dur - freeze_dur)
                 target_dur = round(motion_dur + freeze_dur, 3)
                 freeze_at = round(motion_dur * float(beat.impact_offset_ratio), 3)
             else:
                 freeze_dur = 0.0
-                motion_dur = target_dur
+                motion_dur = base_target_dur
+                target_dur = base_target_dur
                 freeze_at = None
 
-            eff_s, eff_e, speed = _fit_motion_window(beat, motion_dur, src_dur)
+            if has_clean_shot_mode:
+                reserved_later = {
+                    str(sid).strip().upper()
+                    for b_later in beats[idx + 1 :]
+                    for sid in (b_later.shot_ids or ())
+                    if str(sid).strip()
+                }
+                (
+                    b_clips,
+                    b_fx,
+                    freeze_dur,
+                    freeze_at,
+                    b_callout,
+                    b_focus_shot,
+                ) = _plan_clean_shot_clips_for_beat(
+                    beat,
+                    motion_dur=motion_dur,
+                    target_dur_no_freeze=base_target_dur,
+                    clean_shots=clean_shots,
+                    shot_map=shot_map,
+                    banned_set=banned_set,
+                    used_counts=used_counts,
+                    reserved_later_ids=reserved_later,
+                    selected_segments=selected_segments,
+                )
+                if b_clips:
+                    b_shot_ids = [c.shot_id for c in b_clips]
+                    eff_s = b_clips[0].src_start
+                    eff_e = b_clips[-1].src_end if len(b_clips) == 1 else b_clips[0].src_end
+                    speed = b_clips[0].speed_factor
+                    is_single = len(b_clips) == 1
+                    target_dur = round(sum(c.timeline_dur for c in b_clips) + freeze_dur, 3)
+                else:
+                    eff_s, eff_e, speed = _fit_motion_window(beat, motion_dur, src_dur)
+            else:
+                eff_s, eff_e, speed = _fit_motion_window(beat, motion_dur, src_dur)
+                if beat.impact_fx != "none" and not b_focus_subj:
+                    is_single = True
             v_wav = wav_map.get(beat.id)
 
         t_start = round(cursor, 3)
@@ -392,11 +703,16 @@ def build_timelock_plan(
                 voice_dur_sec=round(v_dur, 3),
                 voice_wav_path=v_wav,
                 orig_audio_mode=beat.orig_audio_mode,
-                impact_fx=beat.impact_fx,
+                impact_fx=b_fx,
                 impact_offset_ratio=beat.impact_offset_ratio,
                 focus_xy=beat.focus_xy,
-                callout_text=beat.callout_text,
+                callout_text=b_callout,
                 sfx_query=beat.sfx_query,
+                shot_ids=b_shot_ids,
+                shot_clips=b_clips,
+                focus_shot_id=b_focus_shot,
+                focus_subject=b_focus_subj,
+                is_single_shot=is_single,
             )
         )
 

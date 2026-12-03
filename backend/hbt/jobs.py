@@ -2205,9 +2205,12 @@ class JobManager:
                 )
                 job.token.check()
 
+                saved_source = eff_source.model_copy(
+                    update={"banned_shot_ids": script_res.banned_shot_ids}
+                )
                 proj = VirallsProject(
                     slug=job.slug,
-                    source=eff_source,
+                    source=saved_source,
                     style=VirallsStyle(
                         narrative_tone=tone,  # type: ignore[arg-type]
                         frame_layout=frame_layout,  # type: ignore[arg-type]

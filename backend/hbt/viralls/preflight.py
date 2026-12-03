@@ -303,6 +303,15 @@ def run_viralls_preflight(
     storyboard_items: list[dict[str, object]] = []
     total_dur = 0.0
 
+    banned_set = {
+        str(x).strip().upper() for x in (project.source.banned_shot_ids or []) if str(x).strip()
+    }
+    banned_intervals = [
+        (s.start, s.end, s.shot_id)
+        for s in (project.source.shots or [])
+        if s.shot_id.upper() in banned_set
+    ]
+
     for item in items_src:
         bid = item.beat_id if plan is not None else item.id  # type: ignore[union-attr]
         eff_s = item.eff_src_start if plan is not None else item.src_start  # type: ignore[union-attr]
@@ -310,15 +319,31 @@ def run_viralls_preflight(
         dur = item.duration_sec if plan is not None else max(0.0, eff_e - eff_s)  # type: ignore[union-attr]
         total_dur += dur
 
-        if src_dur > 0.0 and (eff_s < 0.0 or eff_e > src_dur + 0.05 or eff_e <= eff_s):
-            issues.append(
-                PreflightIssue(
-                    level="error",
-                    code="INVALID_BEAT_BOUNDS",
-                    beat_id=bid,
-                    message=f"Mốc cắt [{eff_s:.2f}, {eff_e:.2f}] vượt ngoài [0, {src_dur:.2f}].",
+        clips = list(getattr(item, "shot_clips", None) or []) if plan is not None else []
+        intervals = [(c.src_start, c.src_end) for c in clips] if clips else [(eff_s, eff_e)]
+
+        for cs, ce in intervals:
+            if src_dur > 0.0 and (cs < 0.0 or ce > src_dur + 0.05 or ce <= cs):
+                issues.append(
+                    PreflightIssue(
+                        level="error",
+                        code="INVALID_BEAT_BOUNDS",
+                        beat_id=bid,
+                        message=f"Mốc cắt [{cs:.2f}, {ce:.2f}] vượt ngoài [0, {src_dur:.2f}].",
+                    )
                 )
-            )
+            for bs_s, bs_e, bs_id in banned_intervals:
+                if min(ce, bs_e) - max(cs, bs_s) > 0.02:
+                    issues.append(
+                        PreflightIssue(
+                            level="error",
+                            code="BANNED_SHOT_OVERLAP",
+                            beat_id=bid,
+                            message=(
+                                f"Khoảng cắt [{cs:.2f}, {ce:.2f}] chồng lấn vào shot cấm {bs_id}."
+                            ),
+                        )
+                    )
         if dur < 0.8:
             issues.append(
                 PreflightIssue(

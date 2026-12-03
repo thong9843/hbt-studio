@@ -52,6 +52,15 @@ def pacing_budget_for_beats(
     return (3, 2)
 
 
+class ShotInfo(BaseModel):
+    """Một shot liên tục thực tế trong `source.mp4` tách bằng FFmpeg scene-cut detection."""
+
+    shot_id: str
+    start: float = Field(ge=0.0)
+    end: float = Field(ge=0.0)
+    mid: float = Field(ge=0.0)
+
+
 class SelectedSegment(BaseModel):
     """Một phân đoạn trích từ video nguồn dài và ánh xạ sang mốc cục bộ trên `source.mp4`."""
 
@@ -94,6 +103,9 @@ class SourceMeta(BaseModel):
     section_start: float | None = Field(default=None, ge=0.0)
     section_end: float | None = Field(default=None, ge=0.0)
     selected_segments: list[SelectedSegment] = Field(default_factory=list)
+    shots: list[ShotInfo] = Field(default_factory=list)
+    banned_shot_ids: list[str] = Field(default_factory=list)
+    climax_facts: list[str] = Field(default_factory=list)
     auto_cleanup_source: bool = True
     transcript: str = ""
     source_has_speech: bool = False
@@ -151,6 +163,9 @@ class VirallsBeat(BaseModel):
     focus_xy: tuple[float, float] = (0.5, 0.5)
     callout_text: str | None = None
     sfx_query: str | None = None
+    shot_ids: list[str] = Field(default_factory=list)
+    focus_shot_id: str | None = None
+    focus_subject: str = ""
 
     @field_validator("focus_xy", mode="before")
     @classmethod
@@ -219,6 +234,8 @@ class IngestResult(BaseModel):
     heatmap: list[dict[str, Any]] = Field(default_factory=list)
     downloaded_section: tuple[float, float] | None = None
     selected_segments: list[SelectedSegment] = Field(default_factory=list)
+    climax_facts: list[str] = Field(default_factory=list)
+    shots: list[ShotInfo] = Field(default_factory=list)
     evicted_cache_files: list[str] = Field(default_factory=list)
 
 
@@ -226,6 +243,7 @@ class ContactSheetMeta(BaseModel):
     """Thông số lưới khung hình có nhãn timestamp dùng gửi cho Vision Director."""
 
     image_path: Path
+    extra_image_paths: list[Path] = Field(default_factory=list)
     width: int
     height: int
     cols: int
@@ -233,6 +251,8 @@ class ContactSheetMeta(BaseModel):
     frame_count: int
     duration_sec: float
     timestamps_sec: list[float] = Field(default_factory=list)
+    shot_ids: list[str] = Field(default_factory=list)
+    auto_banned_shot_ids: list[str] = Field(default_factory=list)
 
 
 class VirallsScriptResult(BaseModel):
@@ -244,6 +264,7 @@ class VirallsScriptResult(BaseModel):
     beats: list[VirallsBeat]
     thumbnail: ThumbnailConfig
     contact_sheet: ContactSheetMeta
+    banned_shot_ids: list[str] = Field(default_factory=list)
     model: str = VIRALLS_AI_MODEL
     used_fallback: bool = False
     fallback_reason: str = ""
