@@ -1608,6 +1608,14 @@ export const vi = {
       direct_highlight: 'Khoanh lúc lật bài',
       off: 'Tắt vòng đỏ',
     },
+    durationPresetLabel: 'Thời lượng mục tiêu',
+    durationPresets: {
+      short_45s: 'Ngắn ~45s',
+      standard_65s: 'Chuẩn ~65s',
+      story_100s: 'Kể sâu ~100s',
+    },
+    extractedSegmentsBadge: (count: number, totalMmss: string) =>
+      `Đã trích ${count} khúc từ video ${totalMmss}`,
     impactFxLabels: {
       none: 'Không',
       slow_push_in: 'Zoom chậm',

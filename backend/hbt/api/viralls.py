@@ -18,6 +18,7 @@ from hbt.shared.thumbnail_pro import VIRALLS_3X2_SIZE, generate_thumbnail_pro
 from hbt.storage import BadRequest, Conflict, NotFound, Unprocessable
 from hbt.viralls.ingest import (
     _count_transcript_words,
+    detect_shots,
     extract_source_transcript_whisper,
     scan_channel_or_search,
 )
@@ -27,6 +28,7 @@ from hbt.viralls.models import (
     NarrativeTone,
     ScriptMeta,
     SourceMeta,
+    TargetDurationPreset,
     ThumbnailConfig,
     ThumbnailPreset,
     VirallsBeat,
@@ -69,6 +71,7 @@ class VirallsCreateBody(BaseModel):
     reference_urls: list[str] = Field(default_factory=list)
     callout_reveal_mode: CalloutRevealMode = "tease_then_reveal"
     mute_source_on_vo: bool = True
+    target_duration_preset: TargetDurationPreset = "standard_65s"
 
 
 class VirallsRegenerateScriptBody(BaseModel):
@@ -77,6 +80,7 @@ class VirallsRegenerateScriptBody(BaseModel):
     reference_urls: list[str] | None = None
     callout_reveal_mode: CalloutRevealMode | None = None
     mute_source_on_vo: bool | None = None
+    target_duration_preset: TargetDurationPreset | None = None
 
 
 class VirallsUpdateBody(BaseModel):
@@ -232,6 +236,7 @@ def create_viralls_project_job(body: VirallsCreateBody, state: State) -> dict[st
         reference_urls=body.reference_urls,
         callout_reveal_mode=body.callout_reveal_mode,
         mute_source_on_vo=body.mute_source_on_vo,
+        target_duration_preset=body.target_duration_preset,
     )
     return {"job_id": job.id, "slug": job.slug}
 
@@ -288,6 +293,9 @@ def update_viralls_project(slug: str, body: VirallsUpdateBody, state: State) -> 
             source_has_speech=next_source.source_has_speech,
             mute_source_on_vo=next_style.mute_source_on_vo,
             callout_reveal_mode=next_style.callout_reveal_mode,
+            target_duration_preset=next_style.target_duration_preset,
+            shots=next_source.shots,
+            banned_shot_ids=next_source.banned_shot_ids,
         )
         next_beats = sanitized_beats
         if resolved_hero and next_thumb.hero_beat_id != resolved_hero:
@@ -334,6 +342,10 @@ def regenerate_viralls_script(
         if whisper_txt.strip():
             src_updates["transcript"] = whisper_txt
             src_updates["source_has_speech"] = _count_transcript_words(whisper_txt) >= 6
+    if not next_source.shots and src_video is not None:
+        detected = detect_shots(src_video)
+        if detected:
+            src_updates["shots"] = detected
     if src_updates:
         next_source = next_source.model_copy(update=src_updates)
 
@@ -344,6 +356,8 @@ def regenerate_viralls_script(
         style_updates["callout_reveal_mode"] = body.callout_reveal_mode
     if body.mute_source_on_vo is not None:
         style_updates["mute_source_on_vo"] = body.mute_source_on_vo
+    if body.target_duration_preset is not None:
+        style_updates["target_duration_preset"] = body.target_duration_preset
     next_style = current.style.model_copy(update=style_updates) if style_updates else current.style
 
     script_res = generate_viralls_script(
@@ -356,6 +370,7 @@ def regenerate_viralls_script(
         reference_urls=next_source.reference_urls,
         callout_reveal_mode=next_style.callout_reveal_mode,
         mute_source_on_vo=next_style.mute_source_on_vo,
+        target_duration_preset=next_style.target_duration_preset,
         reuse_existing_contact_sheet=cs_file.is_file(),
         allow_offline_fallback=True,
     )
@@ -370,9 +385,10 @@ def regenerate_viralls_script(
             "focus_xy": script_res.thumbnail.focus_xy,
         }
     )
+    final_source = next_source.model_copy(update={"banned_shot_ids": script_res.banned_shot_ids})
     updated = current.model_copy(
         update={
-            "source": next_source,
+            "source": final_source,
             "style": final_style,
             "beats": script_res.beats,
             "thumbnail": final_thumb,

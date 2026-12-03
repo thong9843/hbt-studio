@@ -534,12 +534,15 @@ def test_viralls_regenerate_script_and_references_export(tmp_path: Path) -> None
                 "reference_urls": [ref_url],
                 "callout_reveal_mode": "tease_then_reveal",
                 "mute_source_on_vo": True,
+                "target_duration_preset": "story_100s",
             },
         )
     assert r.status_code == 200
     assert seen_kwargs.get("reuse_existing_contact_sheet") is True
     assert seen_kwargs.get("allow_offline_fallback") is True
+    assert seen_kwargs.get("target_duration_preset") == "story_100s"
     data = r.json()
+    assert data["project"]["style"]["target_duration_preset"] == "story_100s"
     assert data["project"]["script_meta"]["used_fallback"] is False
     assert data["project"]["script_meta"]["model_used"] == "gemini-3.1-flash-lite"
     assert ref_url in data["project"]["source"]["reference_urls"]

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import io
 import json
 import logging
 import math
 import re
+import subprocess
 import tempfile
 import time
 from collections.abc import Sequence
@@ -15,11 +17,18 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 from PIL import Image, ImageDraw
 
 from hbt.config import REPO_ROOT, _read_env_file
+from hbt.pipeline.ffutil import ffmpeg_exe
 from hbt.postv.voice_normalize import normalize_postv_voice, strip_voice_noise
-from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, probe_media_info, run_ffmpeg_low_prio
+from hbt.shared.ffmpeg_utils import (
+    FFMPEG_RESOURCE_CLAMP,
+    WINDOWS_LOW_PRIO_FLAGS,
+    probe_media_info,
+    run_ffmpeg_low_prio,
+)
 from hbt.shared.llm.gemini import (
     GeminiClientError,
     _extract_json_text,
@@ -29,10 +38,8 @@ from hbt.shared.llm.gemini import (
     load_gemini_api_key,
 )
 from hbt.shared.pillow_utils import load_cached_font
-from hbt.viralls.ingest import fetch_reference_snippets
+from hbt.viralls.ingest import detect_shots, fetch_reference_snippets
 from hbt.viralls.models import (
-    MAX_FREEZE_CALLOUT_BEATS,
-    MAX_INTENSITY_FIVE_BEATS,
     STRONG_IMPACT_FX,
     VIRALLS_AI_MODEL,
     BeatRole,
@@ -40,11 +47,41 @@ from hbt.viralls.models import (
     ContactSheetMeta,
     ImpactFx,
     OrigAudioMode,
+    ShotInfo,
     SourceMeta,
+    TargetDurationPreset,
     ThumbnailConfig,
     VirallsBeat,
     VirallsScriptResult,
+    pacing_budget_for_beats,
 )
+
+DURATION_PRESET_CONFIG: dict[TargetDurationPreset, dict[str, Any]] = {
+    "short_45s": {
+        "min_beats": 6,
+        "max_beats": 9,
+        "target_sec": "40–55",
+        "target_words": "115–155",
+        "max_intensity_5": 2,
+        "max_freeze": 1,
+    },
+    "standard_65s": {
+        "min_beats": 14,
+        "max_beats": 17,
+        "target_sec": "63–75",
+        "target_words": "200–245",
+        "max_intensity_5": 3,
+        "max_freeze": 2,
+    },
+    "story_100s": {
+        "min_beats": 12,
+        "max_beats": 16,
+        "target_sec": "90–115",
+        "target_words": "260–340",
+        "max_intensity_5": 4,
+        "max_freeze": 2,
+    },
+}
 
 logger = logging.getLogger(__name__)
 
@@ -100,11 +137,14 @@ _TONE_GUIDES: dict[str, str] = {
 
 
 def _format_timestamp_badge(seconds: float) -> str:
-    """Định dạng nhãn mốc giây `[MM:SS.s]` để AI Vision đọc chính xác tuyệt đối."""
+    """Định dạng nhãn giây thập phân `[XX.Xs]` khớp 1:1 với `src_start`/`src_end` của JSON."""
     sec = max(0.0, float(seconds))
-    mins = int(sec // 60)
-    rem = sec - mins * 60
-    return f"[{mins:02d}:{rem:04.1f}]"
+    return f"[{sec:.1f}s]"
+
+
+def _fmt_orig_mmss(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
 def extract_timestamped_contact_sheet(
@@ -119,9 +159,9 @@ def extract_timestamped_contact_sheet(
 
     info = probe_media_info(src)
     duration_sec = info.duration_s if info.duration_s > 0.0 else 5.0
-    cap = max(1, min(24, int(max_frames)))
+    cap = max(1, min(36, int(max_frames)))
     if cap >= 16:
-        frame_count = min(cap, max(16, min(24, int(round(duration_sec)))))
+        frame_count = min(cap, max(16, int(round(duration_sec))))
     else:
         frame_count = cap
 
@@ -207,6 +247,161 @@ def extract_timestamped_contact_sheet(
     )
 
 
+def _sample_shot_mid_tile(source_path: Path, t_sec: float, tile_w: int, tile_h: int) -> Image.Image:
+    cmd = [
+        ffmpeg_exe(),
+        "-hide_banner",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-ss",
+        f"{max(0.0, float(t_sec)):.3f}",
+        "-i",
+        str(source_path),
+        "-frames:v",
+        "1",
+        "-vf",
+        f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease:flags=bilinear,"
+        f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=0x0B0D12",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-",
+    ]
+    expected = tile_w * tile_h * 3
+    try:
+        pr = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=6.0,
+            creationflags=WINDOWS_LOW_PRIO_FLAGS,
+            check=False,
+        )
+        if pr.returncode == 0 and len(pr.stdout) >= expected:
+            return Image.frombytes("RGB", (tile_w, tile_h), pr.stdout[:expected])
+    except Exception:
+        pass
+    return Image.new("RGB", (tile_w, tile_h), (18, 22, 30))
+
+
+def _is_junk_transition_tile(tile: Image.Image) -> bool:
+    """Phát hiện khung chuyển cảnh đặc đơn sắc / màn hình đen / trang trắng trơ trụi."""
+    arr = np.asarray(tile, dtype=np.float32)
+    if arr.size == 0:
+        return True
+    std_val = float(arr.std())
+    if std_val < 18.0:
+        return True
+    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+    white_ratio = float(np.mean((r > 232) & (g > 232) & (b > 232)))
+    red_ratio = float(np.mean((r > 180) & (g < 45) & (b < 45)))
+    if (white_ratio > 0.78 or red_ratio > 0.72) and std_val < 48.0:
+        return True
+    return False
+
+
+def extract_shot_contact_sheet(
+    video_path: Path,
+    shots: Sequence[ShotInfo],
+    out_path: Path,
+    *,
+    max_tiles_per_sheet: int = 36,
+) -> ContactSheetMeta:
+    """Trích mid-frame của TỪNG shot thực tế `[S01 · 0.0-2.4s]`, chia 2+ trang nếu >36 shot."""
+    src = Path(video_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Không tìm thấy video nguồn: {src}")
+
+    shot_list = list(shots) if shots else detect_shots(src)
+    info = probe_media_info(src)
+    duration_sec = (
+        info.duration_s if info.duration_s > 0.0 else (shot_list[-1].end if shot_list else 5.0)
+    )
+    if not shot_list:
+        return extract_timestamped_contact_sheet(src, out_path, max_frames=24)
+
+    src_w = info.width or 1280
+    src_h = info.height or 720
+    cols = 6 if len(shot_list) > 12 else 4
+    tile_w = 240 if cols == 6 else 320  # <= 1440px (< 1600px)
+    tile_h = max(120, min(400, int(round(tile_w * (src_h / max(1, src_w))))))
+    if tile_h % 2 == 1:
+        tile_h += 1
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        tiles = list(
+            pool.map(
+                lambda sh: _sample_shot_mid_tile(src, sh.mid, tile_w, tile_h),
+                shot_list,
+            )
+        )
+
+    per_sheet = max(6, min(36, int(max_tiles_per_sheet)))
+    font = load_cached_font(_FONT_BOLD if _FONT_BOLD.is_file() else None, 13)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    saved_paths: list[Path] = []
+    auto_banned: list[str] = []
+    first_w = cols * tile_w
+    first_h = tile_h
+    first_rows = 1
+
+    for page_idx in range(0, len(shot_list), per_sheet):
+        chunk_shots = shot_list[page_idx : page_idx + per_sheet]
+        chunk_tiles = tiles[page_idx : page_idx + per_sheet]
+        rows = max(1, math.ceil(len(chunk_shots) / cols))
+        sheet_w = cols * tile_w
+        sheet_h = rows * tile_h
+        if page_idx == 0:
+            first_w, first_h, first_rows = sheet_w, sheet_h, rows
+        canvas = Image.new("RGB", (sheet_w, sheet_h), (11, 13, 18))
+
+        for local_i, (sh, tile) in enumerate(zip(chunk_shots, chunk_tiles, strict=True)):
+            if _is_junk_transition_tile(tile):
+                auto_banned.append(sh.shot_id)
+            badge = f"[{sh.shot_id} · {sh.start:.1f}-{sh.end:.1f}s]"
+            draw = ImageDraw.Draw(tile)
+            bbox = draw.textbbox((0, 0), badge, font=font)
+            tw = max(1, bbox[2] - bbox[0])
+            th = max(1, bbox[3] - bbox[1])
+            pad_x, pad_y = 5, 3
+            draw.rounded_rectangle(
+                (5, 5, 5 + tw + pad_x * 2, 5 + th + pad_y * 2),
+                radius=4,
+                fill=(11, 13, 18),
+                outline=(250, 204, 21),
+                width=1,
+            )
+            draw.text((5 + pad_x, 5 + pad_y - 1), badge, font=font, fill=(250, 204, 21))
+            c = local_i % cols
+            r = local_i // cols
+            canvas.paste(tile, (c * tile_w, r * tile_h))
+            tile.close()
+
+        page_num = (page_idx // per_sheet) + 1
+        target_p = out if page_num == 1 else out.with_name(f"{out.stem}_p{page_num}{out.suffix}")
+        canvas.save(target_p, format="JPEG", quality=85, optimize=True)
+        canvas.close()
+        saved_paths.append(target_p)
+
+    return ContactSheetMeta(
+        image_path=saved_paths[0],
+        extra_image_paths=saved_paths[1:],
+        width=first_w,
+        height=first_h,
+        cols=cols,
+        rows=first_rows,
+        frame_count=len(shot_list),
+        duration_sec=round(duration_sec, 3),
+        timestamps_sec=[round(s.mid, 2) for s in shot_list],
+        shot_ids=[s.shot_id for s in shot_list],
+        auto_banned_shot_ids=auto_banned,
+    )
+
+
 def _normalize_beat_voice(voice: str, audio_mode: OrigAudioMode) -> str:
     if audio_mode == "pause_listen":
         return ""
@@ -232,6 +427,152 @@ def _clamp_beat_span(src_start: float, src_end: float, duration_sec: float) -> t
     return (round(s, 2), round(e, 2))
 
 
+def _overlap_ratio(a_start: float, a_end: float, b_start: float, b_end: float) -> float:
+    inter = max(0.0, min(a_end, b_end) - max(a_start, b_start))
+    denom = max(0.1, min(a_end - a_start, b_end - b_start))
+    return inter / denom
+
+
+def _deduplicate_beat_windows(beats: list[VirallsBeat], duration_sec: float) -> list[VirallsBeat]:
+    """Đảm bảo từ beat 2 trở đi không lặp quá 50% khoảng nguồn của beat trước."""
+    if len(beats) <= 2 or duration_sec < 8.0:
+        return beats
+    out = [beats[0]]
+    dur = max(1.0, float(duration_sec))
+    for b in beats[1:]:
+        span = max(0.8, round(b.src_end - b.src_start, 2))
+        has_dup = any(
+            _overlap_ratio(b.src_start, b.src_end, u.src_start, u.src_end) > 0.50 for u in out[1:]
+        )
+        if not has_dup:
+            out.append(b)
+            continue
+        best_s = b.src_start
+        best_score = 999.0
+        pos = 0.0
+        while pos + span <= dur + 0.05:
+            cand_s = round(pos, 2)
+            cand_e = round(min(dur, cand_s + span), 2)
+            max_ov = max(
+                (_overlap_ratio(cand_s, cand_e, u.src_start, u.src_end) for u in out[1:]),
+                default=0.0,
+            )
+            score = max_ov * 100.0 + abs(cand_s - b.src_start) * 0.05
+            if score < best_score:
+                best_score = score
+                best_s = cand_s
+            pos += 0.5
+        best_e = round(min(dur, best_s + span), 2)
+        out.append(b.model_copy(update={"src_start": best_s, "src_end": best_e}))
+    return out
+
+
+def _enforce_shot_audit_and_zoom_lock(
+    beats: list[VirallsBeat],
+    shots: Sequence[ShotInfo],
+    banned_shot_ids: Sequence[str],
+) -> list[VirallsBeat]:
+    """Khóa sạch `banned_shot_ids`, chống trùng shot toàn bài & Single-Shot Zoom Lock."""
+    if not shots or not beats:
+        return beats
+
+    shot_map = {s.shot_id.upper(): s for s in shots}
+    shot_idx = {s.shot_id.upper(): i for i, s in enumerate(shots)}
+    banned_set = {
+        str(sid).strip().upper()
+        for sid in banned_shot_ids
+        if str(sid).strip() and str(sid).strip().upper() in shot_map
+    }
+    clean_shots = [s for s in shots if s.shot_id.upper() not in banned_set]
+    if not clean_shots:
+        clean_shots = list(shots)
+        banned_set = set()
+
+    used_ids: set[str] = set()
+    out: list[VirallsBeat] = []
+
+    for b in beats:
+        req = [
+            str(sid).strip().upper()
+            for sid in (b.shot_ids or [])
+            if str(sid).strip().upper() in shot_map
+            and str(sid).strip().upper() not in banned_set
+            and str(sid).strip().upper() not in used_ids
+        ]
+
+        if not req:
+            overlapping = [
+                (
+                    max(0.0, min(b.src_end, s.end) - max(b.src_start, s.start)),
+                    s.shot_id.upper(),
+                )
+                for s in clean_shots
+                if s.shot_id.upper() not in used_ids
+                and s.end > b.src_start + 0.05
+                and s.start < b.src_end - 0.05
+            ]
+            overlapping.sort(key=lambda row: (-row[0], shot_idx[row[1]]))
+            if overlapping:
+                # Chỉ giữ các shot liên tục theo thứ tự thời gian nếu > 1 shot trùng khung
+                chosen_ov = [overlapping[0][1]]
+                if len(overlapping) > 1 and b.impact_fx == "none":
+                    for _, sid in overlapping[1:]:
+                        if shot_idx[sid] == shot_idx[chosen_ov[-1]] + 1:
+                            chosen_ov.append(sid)
+                req = chosen_ov
+
+        if not req:
+            mid_t = (b.src_start + b.src_end) / 2.0
+            avail = [s for s in clean_shots if s.shot_id.upper() not in used_ids]
+            pool = avail if avail else clean_shots
+            nearest = min(pool, key=lambda s: abs(s.mid - mid_t))
+            req = [nearest.shot_id.upper()]
+
+        # Bảo đảm cụm nhiều shot phải liền kề 100%, không nhảy cóc qua shot bị cấm
+        contiguous = [req[0]]
+        for sid in req[1:]:
+            if shot_idx[sid] == shot_idx[contiguous[-1]] + 1:
+                contiguous.append(sid)
+            else:
+                break
+        chosen = contiguous
+        used_ids.update(chosen)
+
+        s_new = round(shot_map[chosen[0]].start, 2)
+        e_new = round(shot_map[chosen[-1]].end, 2)
+
+        fx = b.impact_fx
+        f_subj = (b.focus_subject or "").strip()
+        f_shot = (b.focus_shot_id or "").strip().upper()
+        callout = b.callout_text
+
+        if fx != "none":
+            if len(chosen) == 1 and f_shot in ("", chosen[0]) and len(f_subj) >= 2:
+                f_shot = chosen[0]
+            else:
+                fx = "none"
+                callout = None
+                f_shot = ""
+        else:
+            callout = None
+            f_shot = f_shot if f_shot in chosen else ""
+
+        out.append(
+            b.model_copy(
+                update={
+                    "shot_ids": chosen,
+                    "src_start": s_new,
+                    "src_end": e_new,
+                    "impact_fx": fx,
+                    "callout_text": callout,
+                    "focus_shot_id": f_shot or None,
+                    "focus_subject": f_subj,
+                }
+            )
+        )
+    return out
+
+
 def sanitize_viralls_beats(
     beats: Sequence[VirallsBeat | dict[str, Any]],
     duration_sec: float,
@@ -240,8 +581,11 @@ def sanitize_viralls_beats(
     source_has_speech: bool = False,
     mute_source_on_vo: bool = False,
     callout_reveal_mode: CalloutRevealMode | None = None,
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+    shots: Sequence[ShotInfo] = (),
+    banned_shot_ids: Sequence[str] = (),
 ) -> tuple[list[VirallsBeat], str]:
-    """Hậu kiểm bắt buộc: kẹp biên giây, tắt vọng tiếng gốc, lọc enum & khóa PacingGovernor."""
+    """Hậu kiểm bắt buộc: kẹp biên giây, chống lặp/cấm shot, Single-Shot Zoom Lock & Pacing."""
     dur = max(0.1, float(duration_sec))
     cleaned: list[VirallsBeat] = []
 
@@ -291,6 +635,11 @@ def sanitize_viralls_beats(
             callout = None if impact_fx == "none" else callout
 
         sfx_query = str(data.get("sfx_query") or "").strip() or None
+        raw_shot_ids = [
+            str(x).strip().upper() for x in (data.get("shot_ids") or []) if str(x).strip()
+        ]
+        raw_focus_shot = str(data.get("focus_shot_id") or "").strip().upper() or None
+        focus_subject = " ".join(str(data.get("focus_subject") or "").split()).strip()
         cleaned.append(
             VirallsBeat(
                 id=bid,
@@ -305,15 +654,24 @@ def sanitize_viralls_beats(
                 focus_xy=data.get("focus_xy") or (0.5, 0.5),
                 callout_text=callout,
                 sfx_query=sfx_query,
+                shot_ids=raw_shot_ids,
+                focus_shot_id=raw_focus_shot,
+                focus_subject=focus_subject,
             )
         )
 
     if not cleaned:
         return [], ""
 
-    # 1. Trần PacingGovernor: tối đa 1 beat `freeze_red_callout` (ưu tiên climax/twist/impact)
+    if shots:
+        cleaned = _enforce_shot_audit_and_zoom_lock(cleaned, shots, banned_shot_ids)
+    else:
+        cleaned = _deduplicate_beat_windows(cleaned, dur)
+    max_five, max_freeze = pacing_budget_for_beats(len(cleaned), target_duration_preset)
+
+    # 1. Trần PacingGovernor: tối đa `max_freeze` beat `freeze_red_callout` (ưu tiên twist/impact)
     freeze_indices = [i for i, b in enumerate(cleaned) if b.impact_fx == "freeze_red_callout"]
-    if len(freeze_indices) > MAX_FREEZE_CALLOUT_BEATS:
+    if len(freeze_indices) > max_freeze:
 
         def _freeze_priority(i: int) -> tuple[int, int, int]:
             b = cleaned[i]
@@ -324,9 +682,9 @@ def sanitize_viralls_beats(
             )
             return (role_score, b.intensity, -i)
 
-        keep_freeze = max(freeze_indices, key=_freeze_priority)
+        keep_freeze = set(sorted(freeze_indices, key=_freeze_priority, reverse=True)[:max_freeze])
         for i in freeze_indices:
-            if i != keep_freeze:
+            if i not in keep_freeze:
                 cleaned[i] = cleaned[i].model_copy(
                     update={"impact_fx": "slow_push_in", "callout_text": None}
                 )
@@ -343,9 +701,9 @@ def sanitize_viralls_beats(
                     update={"impact_fx": "slow_push_in", "callout_text": None}
                 )
 
-    # 3. Trần PacingGovernor: tối đa 2 beat `intensity == 5` (ưu tiên hook + climax/freeze)
+    # 3. Trần PacingGovernor: tối đa `max_five` beat `intensity == 5` (ưu tiên hook + climax/freeze)
     five_indices = [i for i, b in enumerate(cleaned) if b.intensity == 5]
-    if len(five_indices) > MAX_INTENSITY_FIVE_BEATS:
+    if len(five_indices) > max_five:
 
         def _five_priority(i: int) -> tuple[int, int, int, int]:
             b = cleaned[i]
@@ -354,9 +712,7 @@ def sanitize_viralls_beats(
             is_strong = 1 if b.impact_fx in STRONG_IMPACT_FX else 0
             return (is_freeze, is_climax, is_strong, -i)
 
-        keep_five = set(
-            sorted(five_indices, key=_five_priority, reverse=True)[:MAX_INTENSITY_FIVE_BEATS]
-        )
+        keep_five = set(sorted(five_indices, key=_five_priority, reverse=True)[:max_five])
         for i in five_indices:
             if i not in keep_five:
                 cleaned[i] = cleaned[i].model_copy(update={"intensity": 4})
@@ -381,34 +737,61 @@ def sanitize_viralls_beats(
     return cleaned, resolved_hero
 
 
-def _ensure_beat_count_5_to_10(
+def _ensure_beat_count_for_preset(
     beats: list[VirallsBeat],
     duration_sec: float,
+    target_duration_preset: TargetDurationPreset = "standard_65s",
 ) -> list[VirallsBeat]:
-    """Đảm bảo danh sách beat nằm trong `[5, 10]` không làm méo mốc giây."""
+    """Đảm bảo số beat khớp gói thời lượng mục tiêu (không cắt cụt xuống 5–10 nếu gói dài)."""
     if not beats:
         return []
-    out = list(beats[:10])
-    while len(out) < 5 and len(out) > 0:
-        longest_idx = max(range(len(out)), key=lambda i: out[i].src_end - out[i].src_start)
-        target = out[longest_idx]
-        span = target.src_end - target.src_start
-        if span < 1.6 and duration_sec >= 4.0:
-            # Nếu beat hiện tại quá hẹp, mở rộng nhẹ sang phần còn lại của clip rồi chia đôi
+    cfg = DURATION_PRESET_CONFIG.get(target_duration_preset, DURATION_PRESET_CONFIG["standard_65s"])
+    min_b = min(int(cfg["min_beats"]), 5) if duration_sec < 15.0 else int(cfg["min_beats"])
+    max_b = int(cfg["max_beats"])
+    out = list(beats[:max_b])
+    while len(out) < min_b and len(out) > 0:
+        splittable = [
+            i
+            for i, b in enumerate(out)
+            if (b.src_end - b.src_start) >= 1.6
+            and len([s for s in re.split(r"(?<=[.!?…])\s+", b.voice.strip()) if s.strip()]) >= 2
+        ]
+        if not splittable:
             break
+        # Ưu tiên tách các beat setup/build/tension trước để không làm rách 2 beat climax cuối
+        longest_idx = max(
+            splittable,
+            key=lambda i: (
+                0 if out[i].beat_role in ("twist", "payoff", "outro") else 1,
+                out[i].src_end - out[i].src_start,
+            ),
+        )
+        target = out[longest_idx]
+        sents = [s.strip() for s in re.split(r"(?<=[.!?…])\s+", target.voice.strip()) if s.strip()]
+        split_at = max(1, len(sents) // 2)
         mid = round((target.src_start + target.src_end) / 2.0, 2)
-        first = target.model_copy(update={"src_end": mid})
+        t_shots = list(target.shot_ids or [])
+        first_shots = t_shots[:1] if len(t_shots) >= 2 else t_shots
+        second_shots = t_shots[1:] if len(t_shots) >= 2 else []
+        first = target.model_copy(
+            update={"src_end": mid, "voice": " ".join(sents[:split_at]), "shot_ids": first_shots}
+        )
         second = target.model_copy(
             update={
                 "id": f"b{len(out) + 1:02d}",
-                "beat_role": "build",
+                "beat_role": target.beat_role
+                if target.beat_role in ("twist", "payoff", "outro")
+                else "build",
                 "src_start": mid,
+                "voice": " ".join(sents[split_at:]),
                 "impact_fx": "none",
                 "intensity": min(3, target.intensity),
+                "shot_ids": second_shots,
+                "focus_shot_id": None,
+                "focus_subject": "",
             }
         )
         out[longest_idx : longest_idx + 1] = [first, second]
-    # Đánh lại id gọn gàng nếu thiếu
     if len(out) < 5:
         step = round(max(0.8, duration_sec / 5.0), 2)
         rebuilt: list[VirallsBeat] = []
@@ -555,13 +938,17 @@ def _call_gemini_vision_director(
     tone: str,
     transcript: str,
     *,
+    extra_sheet_paths: Sequence[Path] = (),
+    shots: Sequence[ShotInfo] = (),
     context_notes: str = "",
     reference_snippets: str = "",
     callout_reveal_mode: CalloutRevealMode = "tease_then_reveal",
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+    extra_feedback: str = "",
     api_key: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Gửi Multimodal Vision lên `gemini-3.1-flash-lite` (retry 1 lần khi chập chờn)."""
+    """Gửi Multimodal Vision lên `gemini-3.1-flash-lite` (kèm audit từng shot & Zoom Lock)."""
     key = _resolve_viralls_gemini_key(api_key)
     if not is_valid_gemini_api_key(key):
         raise GeminiClientError(
@@ -570,101 +957,151 @@ def _call_gemini_vision_director(
             reason="invalid_or_missing_api_key",
         )
 
-    image_b64 = _encode_contact_sheet_b64(contact_sheet_path)
+    sheet_paths = [contact_sheet_path, *[p for p in extra_sheet_paths if Path(p).is_file()]]
+    sheet_b64_list = [_encode_contact_sheet_b64(Path(p)) for p in sheet_paths]
     tone_guide = _TONE_GUIDES.get(tone, _TONE_GUIDES["shock_twist"])
+    preset_cfg = DURATION_PRESET_CONFIG.get(
+        target_duration_preset, DURATION_PRESET_CONFIG["standard_65s"]
+    )
+    seg_lines = [
+        f"- [{s.local_start:.1f}s..{s.local_end:.1f}s] "
+        f"(gốc {_fmt_orig_mmss(s.orig_start)}–{_fmt_orig_mmss(s.orig_end)}) "
+        f"{s.chapter_title or s.reason}".strip()
+        for s in (source_meta.selected_segments or [])
+    ]
+    seg_map_txt = "\n".join(seg_lines) if seg_lines else "(video nguồn đơn 1 khúc)"
+    shot_lines = [
+        f"- {s.shot_id}: {s.start:.2f}–{s.end:.2f}s (dài {s.end - s.start:.2f}s)" for s in shots
+    ]
+    shot_manifest = "\n".join(shot_lines) if shot_lines else "(không tách shot)"
+    climax_txt = (
+        "\n".join(f"- {f}" for f in (source_meta.climax_facts or []))
+        if source_meta.climax_facts
+        else "(chưa trích trước — hãy đọc kỹ cuối transcript)"
+    )
 
     if callout_reveal_mode == "tease_then_reveal":
         callout_guide = (
             "CHIẾN LƯỢC VÒNG KHOANH ĐỎ (`tease_then_reveal`):\n"
-            "- Ở nửa đầu/giữa video (trong 50% đầu thời lượng, ở beat `hook` hoặc `build`): "
-            "nếu trên Contact Sheet có chi tiết manh mối quan trọng (nhân vật, vật thể...), "
-            'hãy đặt TỐI ĐA 1 beat `impact_fx: "freeze_red_callout"` với `"callout_text": ""` '
-            "(VÒNG TRÒN ĐỎ TRƠN KHÔNG CHỮ) và `focus_xy` trỏ ĐÚNG tọa độ `[x, y]` của manh mối đó; "
-            "lời đọc ở beat này chỉ gợi tò mò để người xem tự soi mà CHƯA nói đáp án ngay.\n"
-            "- Ở khúc gần cuối (`twist` hoặc `payoff`, khoảng 70–90% video): "
-            'BẮT BUỘC giải mã thẳng sự thật cụ thể ("hóa ra là...") gắn trực tiếp với manh mối '
-            "đã khoanh trước đó, đối chiếu rõ tưởng tượng ban đầu vs. thực tế."
+            "- Ở nửa đầu/giữa video (beat `hook` hoặc `build`): chỉ đặt TỐI ĐA 1–2 beat "
+            '`impact_fx: "freeze_red_callout"` với `"callout_text": ""` (VÒNG TRÒN ĐỎ TRƠN) '
+            "CHỈ KHI trong ĐÚNG 1 `shot_ids` đó thấy rõ vật chứng khớp lời đọc "
+            "(vết dầu tràn, bảng lỗi phanh, thông số, logo...) và ghi rõ `focus_shot_id`, "
+            "`focus_subject`, `focus_xy` ĐÚNG tọa độ `[x, y]`.\n"
+            "- Ở 2 beat CUỐI (`twist` / `payoff`): BẮT BUỘC nêu thẳng tối thiểu 2 sự cố "
+            "và con số cụ thể từ `CLIMAX_FACTS` — CẤM kết bài chung chung!"
         )
     elif callout_reveal_mode == "direct_highlight":
         callout_guide = (
             "CHIẾN LƯỢC VÒNG KHOANH ĐỎ (`direct_highlight`):\n"
-            '- Đặt TỐI ĐA 1 beat `impact_fx: "freeze_red_callout"` với `"callout_text": ""` '
-            "(VÒNG TRÒN ĐỎ TRƠN KHÔNG CHỮ) tại khoảnh khắc lật mở sự thật (`impact`/`twist`), "
-            "kèm `focus_xy` trỏ chính xác vào điểm mấu chốt."
+            '- Đặt `impact_fx: "freeze_red_callout"` với `"callout_text": ""` '
+            "tại đúng 1 `shot_id` bằng chứng rõ nhất, "
+            "ghi rõ `focus_shot_id`, `focus_subject`, `focus_xy`."
         )
     else:
         callout_guide = (
             "CHIẾN LƯỢC KHUNG HÌNH (`off`): "
             "KHÔNG dùng `freeze_red_callout`; chỉ dùng `slow_push_in`, `punch_zoom_shake` "
-            "hoặc `slow_mo_twist`."
+            "hoặc `slow_mo_twist` khi thỏa mãn Single-Shot Zoom Lock."
         )
 
     prompt = (
         "Bạn là AI Vision Director cho kênh video ngắn tiếng Việt Hay Biết Tuốt (HBT).\n"
-        "Ảnh đính kèm là Contact Sheet trích đều từ video nguồn, mỗi khung hình có nhãn "
-        "mốc giây `[MM:SS.s]` ở góc trên-trái.\n"
+        "Ảnh đính kèm là danh sách KHUNG GIỮA CỦA TỪNG SHOT thực tế trong `source.mp4` "
+        "(mỗi ô có nhãn `[Sxx · start-end]` màu vàng góc trên-trái).\n"
         f"- Tiêu đề gốc: {source_meta.original_title or 'Không rõ'}\n"
         f"- Kênh gốc: {source_meta.channel_name or source_meta.channel_handle or 'Không rõ'}\n"
-        f"- Thời lượng video nguồn: {duration_sec:.2f} giây "
-        f"(mọi `src_start`, `src_end` BẮT BUỘC nằm trong [0.0, {duration_sec:.2f}])\n"
+        f"- Thời lượng file `source.mp4` cục bộ: {duration_sec:.2f} giây.\n"
+        f"- Gói thời lượng mục tiêu (`{target_duration_preset}`): **{preset_cfg['min_beats']}–"
+        f"{preset_cfg['max_beats']} beats**, tổng độ dài video xuất **{preset_cfg['target_sec']} "
+        f"giây** (~**{preset_cfg['target_words']} từ tiếng Việt**).\n"
         f"- Giọng điệu ({tone}): {tone_guide}\n"
-        f"- Lời thoại / Transcript nguồn:\n{transcript[:1800] if transcript else '(không có)'}\n"
-        f"- Ghi chú sự thật / Ngữ cảnh bổ sung của biên tập viên:\n"
+        f"- Danh sách toàn bộ SHOT trong `source.mp4`:\n{shot_manifest}\n"
+        f"- Bản đồ phân đoạn ghép từ gốc:\n{seg_map_txt}\n"
+        f"- SỰ CỐ CAO TRÀO THỰC TẾ (`CLIMAX_FACTS`):\n{climax_txt}\n"
+        f"- Lời thoại / Transcript nguồn:\n{transcript[:5500] if transcript else '(không có)'}\n"
+        f"- Ghi chú sự thật / Ngữ cảnh:\n"
         f"{context_notes.strip()[:1200] if context_notes.strip() else '(không có)'}\n"
-        f"- Thông tin trích từ link tham khảo:\n"
-        f"{reference_snippets.strip()[:1500] if reference_snippets.strip() else '(không có)'}\n\n"
+        f"- Thông tin link tham khảo:\n"
+        f"{reference_snippets.strip()[:1200] if reference_snippets.strip() else '(không có)'}\n\n"
         f"{callout_guide}\n\n"
-        "LUẬT CỨNG BẮT BUỘC:\n"
-        "1. Chia kịch bản thành **5 đến 10 beats** có mốc `[src_start, src_end]` thật đọc "
-        "từ nhãn `[MM:SS.s]` trên ảnh (độ dài mỗi beat >= 0.8s).\n"
-        '2. Cho phép đảo `2.0–3.0s` cao trào nhất lên làm Beat 1 (`beat_role: "hook"`).\n'
-        '3. MẶC ĐỊNH MỌI BEAT CÓ LỜI ĐỌC PHẢI ĐẶT `orig_audio_mode: "mute"` '
-        "để tuyệt đối không vọng tiếng nguồn. "
-        'Chỉ đặt `orig_audio_mode: "pause_listen"` (và `voice: ""`) nếu giữ thoại đắt giá.\n'
-        "4. CẤM TUYỆT ĐỐI văn mẫu sáo rỗng như 'ban đầu mọi thứ trông hoàn toàn bình thường', "
-        "'chi tiết quan trọng bắt đầu lộ rõ', 'cả cộng đồng phải soi đi soi lại', "
-        "'ĐIỂM MẤU CHỐT', hay tên biến kỹ thuật tiếng Anh (`myth_reveal`, `shock_twist`...) "
-        "trong `voice` hoặc `callout_text`.\n"
-        "5. Luật PacingGovernor: tối đa 2 beat `intensity == 5`, tối đa 1 beat "
-        '`impact_fx == "freeze_red_callout"`, không đặt 2 beat `impact_fx` mạnh liên tiếp; '
-        '`callout_text` của vòng khoanh đỏ để `""` (trống, chỉ vẽ vòng đỏ trơn).\n'
-        "6. Trả về đúng JSON object:\n"
+        "LUẬT CỨNG BẮT BUỘC (VI PHẠM SẼ BỊ TỪ CHỐI):\n"
+        "1. AUDIT SHOT CẤM (`banned_shot_ids`): Soi TẤT CẢ các ô `[Sxx]` trên MỌI trang ảnh!\n"
+        "   - CẤM (`banned_shot_ids`) MỌI shot quay mặt người dẫn / YouTuber kênh gốc ngồi "
+        "trong phòng thu / trước micro / trước tủ kệ mô hình xe (Ferrari, mô hình trên kệ...) "
+        "HOẶC mọi khung chuyển cảnh đơn sắc (màn hình đỏ, màn hình đen, trang chữ nền trắng) "
+        "hoặc người cầm micro phỏng vấn trong phòng kín.\n"
+        "   - CHỈ ĐỂ LẠI shot quay nhân vật câu chuyện thật ngoài xưởng/bên xe (chủ xe, CEO, thợ), "
+        "ảnh siêu xe, màn hình báo lỗi, vũng dầu rò rỉ!\n"
+        "   - Nếu phân vân mặt host/studio vs nhân vật thật -> ĐƯA VÀO `banned_shot_ids`.\n"
+        "2. PHÂN BỔ ĐỀU TOÀN BỘ PHÂN ĐOẠN & KHÔNG TRÙNG SHOT: Rải đều beat đi qua "
+        "ĐỦ MỌI phân đoạn sạch (Mở đầu + Giữa clip + Đấu khẩu CEO + Cao trào cuối), "
+        "CẤM dồn hết beat đầu vào 15s đầu! Mỗi beat chỉ chọn `shot_ids` KHÔNG nằm trong "
+        "`banned_shot_ids` và TUYỆT ĐỐI KHÔNG dùng lại cùng `shot_id` ở 2 beat khác nhau.\n"
+        "3. KHÓA ZOOM 1 SHOT (`Single-Shot Zoom Lock`):\n"
+        "   - Chỉ đặt `impact_fx != 'none'` (`slow_push_in`, `punch_zoom_shake`, "
+        "`freeze_red_callout`, `slow_mo_twist`) khi beat dùng **1 shot duy nhất** "
+        "(`len(shot_ids) == 1`) có độ dài **(dài >= 2.80s)** (`end - start >= 2.8s`, "
+        "HOẶC >= 2.2s với `freeze_red_callout`), `focus_shot_id == shot_ids[0]`, "
+        "`focus_subject` mô tả VẬT THỂ BẰNG CHỨNG CỤ THỂ nhìn thấy rõ kèm `focus_xy` chính xác, "
+        "VÀ lời đọc beat đó viết THẬT GỌN **8–12 từ** (KHÔNG gộp 2 sự cố hay nhiều số km/h "
+        "vào cùng 1 beat zoom để lời đọc ~3.2–4.2s vừa khít trong 1 shot)!\n"
+        "   - Nếu beat dùng >= 2 shot HOẶC chọn shot ngắn < 2.2s -> BẮT BUỘC `impact_fx: 'none'`.\n"
+        "4. KẾT THÚC CỤ THỂ THEO `CLIMAX_FACTS`: CẢ 2 beat cuối cùng trong danh sách "
+        "(kể cả beat áp chót `twist` lẫn beat cuối cùng `payoff`) BẮT BUỘC phải nêu rõ "
+        "trực tiếp tên sự cố & con số thật từ `CLIMAX_FACTS` (VD: mỗi beat cuối nhắc ít nhất "
+        "1–2 chi tiết cụ thể như tên mẫu xe, số km, số giờ, lỗi điện/rò dầu/giới hạn phanh "
+        "— CẤM viết beat cuối chỉ là câu hỏi chung chung không nhắc tên xe/sự cố!).\n"
+        f"5. NHỊP CẮT GỌN & ĐỦ SỐ BEAT BẮT BUỘC: Chia thành **{preset_cfg['min_beats']}–"
+        f"{preset_cfg['max_beats']} beats**, mỗi beat CHỈ viết **1 câu ngắn 11–16 từ** (~3.5–4.5s) "
+        f"để tổng lời đọc đạt **{preset_cfg['target_words']} từ tiếng Việt** "
+        f"(tổng **{preset_cfg['target_sec']}s**, CẤM gộp nhiều câu vào 1 beat).\n"
+        '6. Beat có lời đọc đặt `orig_audio_mode: "mute"`. SFX chỉ đặt trên beat `intensity >= 4` '
+        'và `impact_fx != "none"`, CHỈ dùng `"deep bass drop"`, `"whoosh"`, '
+        '"cinematic hit", "riser" (CẤM comedy/cartoon/laugh/horn).\n'
+        "7. CẤM văn mẫu sáo rỗng & CẤM enum (`myth_reveal`...).\n"
+        f"8. PacingGovernor: tối đa {preset_cfg['max_intensity_5']} beat `intensity == 5`, "
+        f'tối đa {preset_cfg["max_freeze"]} beat `freeze_red_callout`, `callout_text` để `""`.\n'
+        "9. Trả về đúng JSON object:\n"
         "{\n"
+        '  "banned_shot_ids": ["S02", "S07"],\n'
         '  "headline_text": "TIÊU ĐỀ IN HOA NGẮN GỌN <= 55 KÝ TỰ",\n'
-        '  "thumbnail_hook": "2-5 TỪ CLICKBAIT SẠCH (VD: SỰ THẬT PHÍA SAU)",\n'
+        '  "thumbnail_hook": "2-5 TỪ CLICKBAIT SẠCH",\n'
         '  "hero_beat_id": "b04",\n'
         '  "beats": [\n'
         "    {\n"
         '      "id": "b01",\n'
         '      "beat_role": "hook|setup|build|tension|impact|twist|payoff|reaction|outro",\n'
         '      "intensity": 1..5,\n'
+        '      "shot_ids": ["S01"],\n'
         '      "src_start": 0.0,\n'
-        '      "src_end": 2.5,\n'
+        '      "src_end": 2.4,\n'
         '      "voice": "Lời thuyết minh tiếng Việt cụ thể bám sát hình & sự thật",\n'
         '      "orig_audio_mode": "mute|pause_listen",\n'
         '      "impact_fx": "none|slow_push_in|punch_zoom_shake|'
         'freeze_red_callout|slow_mo_twist",\n'
+        '      "focus_shot_id": "S01",\n'
+        '      "focus_subject": "Vật chứng nhìn thấy trong shot nếu impact_fx != none",\n'
         '      "impact_offset_ratio": 0.65,\n'
         '      "focus_xy": [0.5, 0.5],\n'
         '      "callout_text": "",\n'
-        '      "sfx_query": "tên SFX tiếng Anh ngắn hoặc null"\n'
+        '      "sfx_query": null\n'
         "    }\n"
         "  ]\n"
         "}"
     )
 
+    prompt_text = (
+        prompt if not extra_feedback else f"{prompt}\n\nLƯU Ý SỬA LẠI NGAY:\n{extra_feedback}"
+    )
+    msg_parts: list[dict[str, Any]] = [{"text": prompt_text}]
+    for b64 in sheet_b64_list:
+        msg_parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
+
     payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": prompt},
-                    {"inlineData": {"mimeType": "image/jpeg", "data": image_b64}},
-                ],
-            }
-        ],
+        "contents": [{"role": "user", "parts": msg_parts}],
         "generationConfig": {
-            "temperature": 0.45,
+            "temperature": 0.35,
             "responseMimeType": "application/json",
         },
     }
@@ -743,6 +1180,7 @@ def generate_viralls_script(
     reference_urls: Sequence[str] = (),
     callout_reveal_mode: CalloutRevealMode = "tease_then_reveal",
     mute_source_on_vo: bool = True,
+    target_duration_preset: TargetDurationPreset = "standard_65s",
     reuse_existing_contact_sheet: bool = False,
     api_key: str | None = None,
     transport: httpx.BaseTransport | None = None,
@@ -757,21 +1195,32 @@ def generate_viralls_script(
         else src.with_name("contact_sheet.jpg")
     )
     cs_path = Path(contact_sheet_path) if contact_sheet_path is not None else default_cs
+    approx_dur = float(source_meta.duration_sec or 15.0)
+    shots = list(source_meta.shots or [])
+    if not shots and not reuse_existing_contact_sheet and src.is_file():
+        shots = detect_shots(src)
+
     if reuse_existing_contact_sheet and cs_path.is_file():
         with Image.open(cs_path) as existing_im:
             cs_w, cs_h = existing_im.size
+        extra_paths = sorted(cs_path.parent.glob(f"{cs_path.stem}_p*{cs_path.suffix}"))
         cs_meta = ContactSheetMeta(
             image_path=cs_path,
+            extra_image_paths=extra_paths,
             width=cs_w,
             height=cs_h,
             cols=6 if cs_w >= 1400 else 4,
             rows=4,
-            frame_count=16,
-            duration_sec=round(float(source_meta.duration_sec or 15.0), 3),
-            timestamps_sec=[],
+            frame_count=len(shots) or 16,
+            duration_sec=round(approx_dur, 3),
+            timestamps_sec=[round(s.mid, 2) for s in shots],
+            shot_ids=[s.shot_id for s in shots],
         )
+    elif shots:
+        cs_meta = extract_shot_contact_sheet(src, shots, cs_path)
     else:
-        cs_meta = extract_timestamped_contact_sheet(src, cs_path, max_frames=24)
+        max_cs_frames = 36 if approx_dur >= 65.0 else 24
+        cs_meta = extract_timestamped_contact_sheet(src, cs_path, max_frames=max_cs_frames)
 
     duration_sec = float(source_meta.duration_sec or cs_meta.duration_sec or 5.0)
     eff_transcript = (transcript or source_meta.transcript or "").strip()
@@ -781,6 +1230,15 @@ def generate_viralls_script(
 
     used_fallback = False
     fallback_reason = ""
+    preset_cfg = DURATION_PRESET_CONFIG.get(
+        target_duration_preset, DURATION_PRESET_CONFIG["standard_65s"]
+    )
+    min_req_beats = int(preset_cfg["min_beats"])
+    min_req_words = (
+        105
+        if target_duration_preset == "short_45s"
+        else (245 if target_duration_preset == "story_100s" else 195)
+    )
     try:
         raw_script = _call_gemini_vision_director(
             cs_meta.image_path,
@@ -788,12 +1246,59 @@ def generate_viralls_script(
             duration_sec,
             tone,
             eff_transcript,
+            extra_sheet_paths=cs_meta.extra_image_paths,
+            shots=shots,
             context_notes=eff_notes,
             reference_snippets=ref_snippets,
             callout_reveal_mode=callout_reveal_mode,
+            target_duration_preset=target_duration_preset,
             api_key=api_key,
             transport=transport,
         )
+        raw_b = raw_script.get("beats") or []
+        raw_words = sum(
+            len(str(b.get("voice") or "").split()) for b in raw_b if isinstance(b, dict)
+        )
+        if (
+            duration_sec >= 40.0
+            and transport is None
+            and (len(raw_b) < min_req_beats or raw_words < min_req_words)
+        ):
+            retry_note = (
+                f"- Lần trước bạn chỉ viết {len(raw_b)} beats (~{raw_words} từ), vẫn chưa đủ "
+                f"{min_req_beats} beats / {min_req_words} từ!\n"
+                f"- BẮT BUỘC bổ sung thêm ít nhất {max(2, min_req_beats - len(raw_b) + 1)} beats "
+                f"(tổng ĐÚNG {min_req_beats}–{int(preset_cfg['max_beats'])} beats, >= 205 từ) "
+                "trải đều qua TẤT CẢ các phân đoạn sạch (đặc biệt bổ sung thêm beats giữa clip "
+                "và giữ nguyên 2 beat kết cục nêu rõ tên sự cố & con số cụ thể từ CLIMAX_FACTS)."
+            )
+            logger.info(
+                "Kịch bản Viralls hơi ngắn (%d beats, %d từ) — gọi lại 1 lần để mở rộng",
+                len(raw_b),
+                raw_words,
+            )
+            expanded = _call_gemini_vision_director(
+                cs_meta.image_path,
+                source_meta,
+                duration_sec,
+                tone,
+                eff_transcript,
+                extra_sheet_paths=cs_meta.extra_image_paths,
+                shots=shots,
+                context_notes=eff_notes,
+                reference_snippets=ref_snippets,
+                callout_reveal_mode=callout_reveal_mode,
+                target_duration_preset=target_duration_preset,
+                extra_feedback=retry_note,
+                api_key=api_key,
+                transport=transport,
+            )
+            exp_b = expanded.get("beats") or []
+            exp_words = sum(
+                len(str(b.get("voice") or "").split()) for b in exp_b if isinstance(b, dict)
+            )
+            if len(exp_b) >= len(raw_b) and exp_words >= raw_words:
+                raw_script = expanded
     except Exception as exc:
         if not allow_offline_fallback:
             raise
@@ -804,6 +1309,22 @@ def generate_viralls_script(
             source_meta, duration_sec, tone, callout_reveal_mode=callout_reveal_mode
         )
 
+    banned_ids = list(
+        dict.fromkeys(
+            [
+                *[
+                    str(x).strip().upper()
+                    for x in (cs_meta.auto_banned_shot_ids or [])
+                    if str(x).strip()
+                ],
+                *[
+                    str(x).strip().upper()
+                    for x in (raw_script.get("banned_shot_ids") or [])
+                    if str(x).strip()
+                ],
+            ]
+        )
+    )
     raw_beats = raw_script.get("beats") or []
     sanitized, resolved_hero = sanitize_viralls_beats(
         raw_beats,
@@ -812,8 +1333,11 @@ def generate_viralls_script(
         source_has_speech=source_meta.source_has_speech,
         mute_source_on_vo=mute_source_on_vo,
         callout_reveal_mode=callout_reveal_mode,
+        target_duration_preset=target_duration_preset,
+        shots=shots,
+        banned_shot_ids=banned_ids,
     )
-    bounded = _ensure_beat_count_5_to_10(sanitized, duration_sec)
+    bounded = _ensure_beat_count_for_preset(sanitized, duration_sec, target_duration_preset)
     final_beats, final_hero = sanitize_viralls_beats(
         bounded,
         duration_sec,
@@ -821,6 +1345,9 @@ def generate_viralls_script(
         source_has_speech=source_meta.source_has_speech,
         mute_source_on_vo=mute_source_on_vo,
         callout_reveal_mode=callout_reveal_mode,
+        target_duration_preset=target_duration_preset,
+        shots=shots,
+        banned_shot_ids=banned_ids,
     )
 
     headline = (
@@ -859,6 +1386,7 @@ def generate_viralls_script(
         beats=final_beats,
         thumbnail=thumb_cfg,
         contact_sheet=cs_meta,
+        banned_shot_ids=banned_ids,
         model=VIRALLS_AI_MODEL,
         used_fallback=used_fallback,
         fallback_reason=fallback_reason,

@@ -1202,6 +1202,16 @@ export type VirallsImpactFx =
   'none' | 'slow_push_in' | 'punch_zoom_shake' | 'freeze_red_callout' | 'slow_mo_twist';
 export type VirallsThumbnailPreset = 'red_spotlight' | 'split_contrast' | 'editorial_hook';
 export type VirallsCalloutRevealMode = 'tease_then_reveal' | 'direct_highlight' | 'off';
+export type VirallsTargetDurationPreset = 'short_45s' | 'standard_65s' | 'story_100s';
+
+export interface VirallsSelectedSegment {
+  orig_start: number;
+  orig_end: number;
+  local_start: number;
+  local_end: number;
+  chapter_title: string;
+  reason: string;
+}
 
 export interface VirallsSourceMeta {
   url: string;
@@ -1211,8 +1221,10 @@ export interface VirallsSourceMeta {
   channel_handle: string;
   original_title: string;
   duration_sec: number;
+  original_duration_sec?: number;
   section_start?: number | null;
   section_end?: number | null;
+  selected_segments?: VirallsSelectedSegment[];
   auto_cleanup_source: boolean;
   transcript?: string;
   source_has_speech?: boolean;
@@ -1231,6 +1243,7 @@ export interface VirallsStyle {
   include_outro: boolean;
   mute_source_on_vo?: boolean;
   callout_reveal_mode?: VirallsCalloutRevealMode;
+  target_duration_preset?: VirallsTargetDurationPreset;
 }
 
 export interface VirallsScriptMeta {

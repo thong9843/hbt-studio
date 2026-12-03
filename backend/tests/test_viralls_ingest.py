@@ -12,10 +12,15 @@ import pytest
 from hbt.viralls.ingest import (
     _build_download_command,
     _normalize_radar_target,
+    _remap_transcript_to_segments,
+    _summarize_transcript_across_timeline,
+    detect_shots,
     ingest_source,
     scan_channel_or_search,
+    select_story_segments,
+    select_story_segments_with_climax,
 )
-from hbt.viralls.models import SourceMeta, VirallsStyle
+from hbt.viralls.models import SelectedSegment, SourceMeta, VirallsStyle
 from hbt.viralls.storage import (
     cleanup_source_cache,
     create_viralls_project,
@@ -292,3 +297,144 @@ def test_cleanup_source_cache_lru_preserves_project_and_renders(tmp_path: Path) 
     # Tuyệt đối không đụng vào project.json hay renders/final.mp4
     assert (ws / "viralls" / "oldest-clip" / "renders" / "final.mp4").is_file()
     assert load_viralls_project(ws, "oldest-clip").style.credit_label == "Credit: @oldest-clip"
+
+
+def test_v5_multi_segment_selection_fallback_and_transcript_remap() -> None:
+    dur = 1500.0  # video dài 25 phút
+    chapters = [
+        {"start_time": 0.0, "end_time": 120.0, "title": "Intro & Top List"},
+        {"start_time": 120.0, "end_time": 420.0, "title": "Steve Hamilton"},
+        {"start_time": 420.0, "end_time": 750.0, "title": "Ordering Jesko"},
+        {"start_time": 750.0, "end_time": 1000.0, "title": "Thanos CEO Clash"},
+        {"start_time": 1000.0, "end_time": 1220.0, "title": "Regera Delivery Fail"},
+        {"start_time": 1220.0, "end_time": 1500.0, "title": "Jesko Hydraulic Leak"},
+    ]
+    entries = [(float(m * 30), f"Lời kể phút {m}") for m in range(48)]
+    outline = _summarize_transcript_across_timeline(entries, dur, max_chars=2500)
+    assert "phút 0" in outline
+    assert "phút 45" in outline or "phút 44" in outline or "phút 46" in outline
+
+    # Offline fallback bắt buộc trải đều và giữ 2 chapter cuối (> 1000s)
+    fb_segs = select_story_segments(
+        {"title": "25m Drama", "chapters": chapters},
+        dur,
+        entries,
+        target_duration_preset="standard_65s",
+        api_key="",
+    )
+    assert 5 <= len(fb_segs) <= 7
+    assert fb_segs[0].orig_start < 120.0
+    assert any(750.0 <= s.orig_start < 1000.0 for s in fb_segs)
+    assert any(s.orig_start >= 1200.0 for s in fb_segs)
+
+    # AI mock multi-segment trả về 6 khúc
+    def ai_handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        segs = [
+            {"orig_start": 10.0, "orig_end": 26.0, "chapter_title": "Intro"},
+            {"orig_start": 140.0, "orig_end": 156.0, "chapter_title": "Steve"},
+            {"orig_start": 768.0, "orig_end": 786.0, "chapter_title": "Thanos"},
+            {"orig_start": 1020.0, "orig_end": 1038.0, "chapter_title": "Regera"},
+            {"orig_start": 1240.0, "orig_end": 1260.0, "chapter_title": "Jesko"},
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": json.dumps({"segments": segs})}]}}]
+            },
+        )
+
+    ai_segs = select_story_segments(
+        {"title": "25m Drama", "chapters": chapters},
+        dur,
+        entries,
+        target_duration_preset="standard_65s",
+        api_key="AIzaSyTestKey123456789012345678901234",
+        transport=httpx.MockTransport(ai_handler),
+    )
+    assert len(ai_segs) == 5
+    assert isinstance(ai_segs[0], SelectedSegment)
+    assert ai_segs[-1].orig_start >= 1200.0
+    remapped = _remap_transcript_to_segments([(1245.0, "Xe mới rò dầu thủy lực")], ai_segs)
+    assert "Jesko" in remapped
+    assert "rò dầu thủy lực" in remapped
+
+
+def test_v51_detect_shots_merge_split_and_climax_enforcement(tmp_path: Path) -> None:
+    from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
+
+    # 1. detect_shots: đoạn 11.0s (> 10s) tự chia sub-shot <= 10s; đổi màu ở 11.0s cắt ranh giới
+    clip = tmp_path / "shots.mp4"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x102030:size=320x180:rate=15:duration=11.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xF0A010:size=320x180:rate=15:duration=2.0",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        timeout=30.0,
+    )
+    shots = detect_shots(clip)
+    assert len(shots) >= 3
+    assert shots[0].shot_id == "S01"
+    assert all((s.end - s.start) >= 0.45 for s in shots)
+    assert all((s.end - s.start) <= 10.0 for s in shots)
+
+    # 2. Climax enforcement: ép 2 khúc cuối vào vùng climax nếu Gemini bỏ sót timestamp
+    dur = 1500.0
+    chapters = [
+        {"start_time": 0.0, "end_time": 200.0, "title": "Intro"},
+        {"start_time": 200.0, "end_time": 1150.0, "title": "Middle"},
+        {"start_time": 1150.0, "end_time": 1440.0, "title": "Disaster Delivery"},
+        {"start_time": 1440.0, "end_time": 1500.0, "title": "Sponsor Outro"},
+    ]
+    entries = [(1298.0, "Regera hỏng điện sau 6 km"), (1360.0, "Jesko rò dầu thủy lực")]
+
+    def lazy_climax_handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        payload = {
+            "climax_facts": [
+                {"timestamp_sec": 1298.0, "fact": "Regera hỏng điện sau 6 km"},
+                {"timestamp_sec": 1360.0, "fact": "Jesko rò dầu phanh giới hạn 93 mph"},
+            ],
+            "segments": [
+                {"orig_start": 10.0, "orig_end": 28.0, "chapter_title": "Intro"},
+                {"orig_start": 400.0, "orig_end": 418.0, "chapter_title": "Middle"},
+                {"orig_start": 700.0, "orig_end": 718.0, "chapter_title": "Middle"},
+                # Cố tình dừng sớm ở 1245s (bỏ sót 1298 & 1360)
+                {"orig_start": 1180.0, "orig_end": 1198.0, "chapter_title": "Party"},
+                {"orig_start": 1225.0, "orig_end": 1245.0, "chapter_title": "Arrival"},
+            ],
+        }
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+        )
+
+    segs, facts = select_story_segments_with_climax(
+        {"title": "25m Supercar", "chapters": chapters},
+        dur,
+        entries,
+        target_duration_preset="standard_65s",
+        api_key="AIzaSyTestKey123456789012345678901234",
+        transport=httpx.MockTransport(lazy_climax_handler),
+    )
+    assert len(facts) == 2
+    assert any(s.orig_start - 3.0 <= 1298.0 <= s.orig_end + 3.0 for s in segs[-2:])
+    assert any(s.orig_start - 3.0 <= 1360.0 <= s.orig_end + 3.0 for s in segs[-2:])

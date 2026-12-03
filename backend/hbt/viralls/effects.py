@@ -22,7 +22,7 @@ from hbt.shared.ffmpeg_utils import (
 from hbt.shared.pillow_utils import load_cached_font
 from hbt.shared.pipeline.watermark import resolve_watermark_logo
 from hbt.viralls.models import FrameLayout, ImpactFx, VirallsStyle
-from hbt.viralls.timelock import TimeLockPlan
+from hbt.viralls.timelock import ShotClip, TimeLockPlan
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +173,65 @@ def build_headline_bar_rgba(
         y += lh + gap
     _ = safe_t
     return bar
+
+
+def build_smart_blur_headline_rgba(
+    headline_text: str,
+    *,
+    width: int,
+    height: int,
+) -> Image.Image | None:
+    """Vẽ hộp tiêu đề ngắn 1–2 dòng gọn trong Safe-Zone ngay trên video `smart_blur` 16:9."""
+    _ = height
+    clean = (headline_text or "").strip().upper()
+    if not clean:
+        return None
+    s = width / 1080.0
+    safe_l, _, safe_r, _ = compute_safe_zone(width, max(1, height))
+    box_w = max(180, safe_r - safe_l)
+    font, lines = _fit_font_and_wrap(
+        clean,
+        FONT_EXTRABOLD,
+        max_width=max(120, box_w - int(round(76 * s))),
+        start_size=max(16, int(round(34 * s))),
+        min_size=max(13, int(round(22 * s))),
+        max_lines=2,
+    )
+    probe = Image.new("RGBA", (16, 16))
+    d0 = ImageDraw.Draw(probe)
+    line_boxes = [d0.textbbox((0, 0), ln, font=font) for ln in lines]
+    probe.close()
+    gap = max(4, int(round(8 * s)))
+    text_h = sum(max(12, b[3] - b[1]) for b in line_boxes) + gap * max(0, len(lines) - 1)
+    pad_y = max(10, int(round(16 * s)))
+    box_h = min(max(64, int(round(126 * s))), text_h + pad_y * 2)
+
+    card = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(card)
+    draw.rounded_rectangle(
+        (0, 0, box_w - 1, box_h - 1),
+        radius=max(10, int(round(16 * s))),
+        fill=(11, 13, 18, 185),
+        outline=(250, 204, 21, 95),
+        width=max(1, int(round(2 * s))),
+    )
+    stripe_w = max(4, int(round(6 * s)))
+    draw.rounded_rectangle(
+        (0, 0, stripe_w, box_h - 1),
+        radius=max(2, stripe_w // 2),
+        fill=(*BRAND_RED_HEX, 235),
+    )
+
+    y = max(4, (box_h - text_h) // 2)
+    for ln, lb in zip(lines, line_boxes, strict=True):
+        tw = lb[2] - lb[0]
+        lh = max(12, lb[3] - lb[1])
+        tx = max(stripe_w + 10, (box_w - tw) // 2)
+        ty = y - lb[1]
+        draw.text((tx + 2, ty + 2), ln, font=font, fill=(0, 0, 0, 190))
+        draw.text((tx, ty), ln, font=font, fill=(255, 255, 255, 252))
+        y += lh + gap
+    return card
 
 
 def build_credit_badge_rgba(
@@ -360,6 +419,7 @@ class VirallsOverlayBank:
         width: int,
         height: int,
         brand_dir: Path | None = None,
+        src_aspect: float | None = None,
     ) -> None:
         self.width = width
         self.height = height
@@ -378,11 +438,43 @@ class VirallsOverlayBank:
         self.credit_badge = build_credit_badge_rgba(
             style.credit_label, width=width, max_width=max_badge_w
         )
-        badge_y = (
-            safe_t + self.headline_bar.height + max(8, int(round(12 * s)))
-            if self.headline_bar is not None
-            else safe_t + max(8, int(round(10 * s)))
+        is_landscape_blur = (
+            style.frame_layout == "smart_blur" and src_aspect is not None and src_aspect > 1.25
         )
+        self.smart_blur_headline: Image.Image | None = None
+        self.smart_blur_headline_xy: tuple[int, int] = (safe_l, safe_t)
+        if is_landscape_blur:
+            _, stg_y, _, stg_h = compute_smart_blur_stage_rect(width, height, src_aspect or 1.777)
+            self.smart_blur_headline = build_smart_blur_headline_rgba(
+                style.headline_text, width=width, height=height
+            )
+            if self.smart_blur_headline is not None:
+                hl_y = max(
+                    safe_t + max(36, int(round(62 * s))),
+                    stg_y - self.smart_blur_headline.height - max(12, int(round(22 * s))),
+                )
+                self.smart_blur_headline_xy = (safe_l, hl_y)
+                badge_y = max(
+                    safe_t + max(4, int(round(6 * s))),
+                    hl_y - self.credit_badge.height - max(10, int(round(16 * s))),
+                )
+            else:
+                badge_y = max(
+                    safe_t + max(4, int(round(6 * s))),
+                    stg_y - self.credit_badge.height - max(10, int(round(18 * s))),
+                )
+            karaoke_bottom_y = min(
+                safe_b - max(12, int(round(18 * s))),
+                stg_y + stg_h + max(80, int(round(196 * s))),
+            )
+        else:
+            badge_y = (
+                safe_t + self.headline_bar.height + max(8, int(round(12 * s)))
+                if self.headline_bar is not None
+                else safe_t + max(8, int(round(10 * s)))
+            )
+            karaoke_bottom_y = safe_b - max(18, int(round(28 * s)))
+
         self.credit_xy = (safe_l + max(4, int(round(8 * s))), badge_y)
 
         self.watermark = _load_brand_watermark_patch(width=width, brand_dir=brand_dir)
@@ -405,7 +497,7 @@ class VirallsOverlayBank:
         self._last_karaoke_pill: Image.Image | None = None
         self._karaoke_max_w = max(160, (safe_r - safe_l) - int(round(16 * s)))
         self._karaoke_center_x = (safe_l + safe_r) // 2
-        self._karaoke_bottom_y = safe_b - max(18, int(round(28 * s)))
+        self._karaoke_bottom_y = karaoke_bottom_y
 
     def get_karaoke_overlay(
         self,
@@ -442,6 +534,179 @@ class VirallsOverlayBank:
         return pill, (px, py)
 
 
+def compute_smart_blur_stage_rect(
+    width: int,
+    height: int,
+    src_aspect: float,
+) -> tuple[int, int, int, int]:
+    """Tính khung hiển thị chính `(x, y, w, h)` không cắt rìa ngang (<=4% crop trên 16:9)."""
+    dst_aspect = width / max(1, height)
+    if abs(src_aspect - dst_aspect) <= 0.08:
+        return (0, 0, width, height)
+    if src_aspect >= 1.45:
+        sy = height / 1920.0
+        stage_h = max(64, int(round(624.0 * sy)))
+        if stage_h % 2 == 1:
+            stage_h += 1
+        stage_y = max(0, int(round(590.0 * sy)))
+        return (0, stage_y, width, min(height - stage_y, stage_h))
+    if src_aspect > 1.25:
+        sy = height / 1920.0
+        stg_aspect = max(1.22, src_aspect * 0.97)
+        stage_h = min(int(round(780.0 * sy)), max(64, int(round(width / stg_aspect))))
+        if stage_h % 2 == 1:
+            stage_h += 1
+        stage_y = max(0, int(round(540.0 * sy)))
+        return (0, stage_y, width, min(height - stage_y, stage_h))
+    fg_h = min(int(round(height * 0.65)), max(64, int(round(width / max(0.25, src_aspect)))))
+    return (0, max(0, (height - fg_h) // 2), width, fg_h)
+
+
+def crop_source_viewport_and_project(
+    src_img: Image.Image,
+    *,
+    stage_rect: tuple[int, int, int, int],
+    canvas_size: tuple[int, int],
+    focus_xy: tuple[float, float] = (0.5, 0.5),
+    scale: float = 1.0,
+    dx: int = 0,
+    dy: int = 0,
+    resample: Image.Resampling = Image.Resampling.BILINEAR,
+) -> tuple[Image.Image, tuple[float, float]]:
+    """Crop viewport trực tiếp trên ảnh nguồn quanh `focus_xy` và chiếu tọa độ lên canvas 9:16."""
+    sw, sh = src_img.size
+    sx, sy, stg_w, stg_h = stage_rect
+    cw, ch = canvas_size
+    stg_aspect = stg_w / max(1, stg_h)
+
+    if (sw / max(1, sh)) >= stg_aspect:
+        base_h = float(sh)
+        base_w = float(sh) * stg_aspect
+    else:
+        base_w = float(sw)
+        base_h = float(sw) / stg_aspect
+
+    eff_scale = max(1.0, float(scale))
+    crop_w = max(16.0, min(float(sw), base_w / eff_scale))
+    crop_h = max(16.0, min(float(sh), base_h / eff_scale))
+
+    fx = max(0.0, min(1.0, float(focus_xy[0])))
+    fy = max(0.0, min(1.0, float(focus_xy[1])))
+    fcx = fx * sw
+    fcy = fy * sh
+
+    dx_src = float(dx) * (crop_w / max(1.0, float(stg_w)))
+    dy_src = float(dy) * (crop_h / max(1.0, float(stg_h)))
+    x0 = max(0.0, min(float(sw) - crop_w, fcx - crop_w * 0.5 - dx_src))
+    y0 = max(0.0, min(float(sh) - crop_h, fcy - crop_h * 0.5 - dy_src))
+
+    ix0 = max(0, min(sw - 16, int(round(x0))))
+    iy0 = max(0, min(sh - 16, int(round(y0))))
+    ix1 = min(sw, max(ix0 + 16, int(round(x0 + crop_w))))
+    iy1 = min(sh, max(iy0 + 16, int(round(y0 + crop_h))))
+
+    cropped = src_img.crop((ix0, iy0, ix1, iy1))
+    stage_img = cropped.resize((max(2, stg_w), max(2, stg_h)), resample)
+    cropped.close()
+
+    rel_x = (fcx - ix0) / max(1.0, float(ix1 - ix0))
+    rel_y = (fcy - iy0) / max(1.0, float(iy1 - iy0))
+    proj_nx = max(0.02, min(0.98, (sx + rel_x * stg_w) / max(1.0, float(cw))))
+    proj_ny = max(0.02, min(0.98, (sy + rel_y * stg_h) / max(1.0, float(ch))))
+    return stage_img, (round(proj_nx, 4), round(proj_ny, 4))
+
+
+def compose_frame_with_camera(
+    src_rgb: np.ndarray,
+    *,
+    width: int,
+    height: int,
+    frame_layout: FrameLayout,
+    headline_bar: Image.Image | None = None,
+    headline_y: int = 200,
+    focus_xy: tuple[float, float] = (0.5, 0.5),
+    scale: float = 1.0,
+    dx: int = 0,
+    dy: int = 0,
+) -> tuple[Image.Image, tuple[float, float]]:
+    """Dựng 1 khung 9:16 kèm camera viewport trên ảnh nguồn + trả tọa độ `focus_xy` đã chiếu."""
+    src_img = Image.fromarray(src_rgb, mode="RGB")
+    sw, sh = src_img.size
+    src_aspect = sw / max(1, sh)
+
+    if frame_layout == "headline_frame":
+        canvas = Image.new("RGB", (width, height), BRAND_DARK_HEX)
+        top_bound = headline_y + (headline_bar.height if headline_bar is not None else 0) + 12
+        bottom_bound = int(round(height * 0.78))
+        avail_w = width
+        avail_h = max(120, bottom_bound - top_bound)
+        fg_scale = min(avail_w / max(1, sw), avail_h / max(1, sh))
+        fg_w = max(2, int(round(sw * fg_scale)))
+        fg_h = max(2, int(round(sh * fg_scale)))
+        stage_rect = ((width - fg_w) // 2, top_bound + (avail_h - fg_h) // 2, fg_w, fg_h)
+        fg, proj_focus = crop_source_viewport_and_project(
+            src_img,
+            stage_rect=stage_rect,
+            canvas_size=(width, height),
+            focus_xy=focus_xy,
+            scale=scale,
+            dx=dx,
+            dy=dy,
+        )
+        src_img.close()
+        canvas.paste(fg, (stage_rect[0], stage_rect[1]))
+        fg.close()
+        if headline_bar is not None:
+            canvas.paste(headline_bar, (0, headline_y), headline_bar)
+        return canvas, proj_focus
+
+    stage_rect = compute_smart_blur_stage_rect(width, height, src_aspect)
+    sx, sy, stg_w, stg_h = stage_rect
+    if stage_rect == (0, 0, width, height):
+        out_crop, proj_focus = crop_source_viewport_and_project(
+            src_img,
+            stage_rect=stage_rect,
+            canvas_size=(width, height),
+            focus_xy=focus_xy,
+            scale=scale,
+            dx=dx,
+            dy=dy,
+        )
+        src_img.close()
+        return out_crop, proj_focus
+
+    # Nền mờ mượt nhẹ ấm ở kích thước nhỏ (O(1) RAM) trước khi upscale lên 1080x1920
+    bg_small = src_img.resize((72, 128), Image.Resampling.BILINEAR)
+    bg_blurred = bg_small.filter(ImageFilter.GaussianBlur(radius=6))
+    bg_small.close()
+    warm_tint = Image.new("RGB", (72, 128), (18, 15, 16))
+    bg_toned = Image.blend(bg_blurred, warm_tint, 0.28)
+    bg_blurred.close()
+    warm_tint.close()
+    canvas = bg_toned.resize((width, height), Image.Resampling.BILINEAR)
+    bg_toned.close()
+
+    fg, proj_focus = crop_source_viewport_and_project(
+        src_img,
+        stage_rect=stage_rect,
+        canvas_size=(width, height),
+        focus_xy=focus_xy,
+        scale=scale,
+        dx=dx,
+        dy=dy,
+    )
+    src_img.close()
+    draw = ImageDraw.Draw(canvas)
+    border_pad = max(2, int(round(3 * (width / 1080.0))))
+    draw.rectangle(
+        (max(0, sx), max(0, sy - border_pad), width, min(height, sy + stg_h + border_pad)),
+        fill=(12, 14, 20),
+    )
+    canvas.paste(fg, (sx, sy))
+    fg.close()
+    return canvas, proj_focus
+
+
 def compose_frame_layout(
     src_rgb: np.ndarray,
     *,
@@ -450,61 +715,24 @@ def compose_frame_layout(
     frame_layout: FrameLayout,
     headline_bar: Image.Image | None = None,
     headline_y: int = 200,
+    focus_xy: tuple[float, float] = (0.5, 0.5),
+    scale: float = 1.0,
+    dx: int = 0,
+    dy: int = 0,
 ) -> Image.Image:
     """Dựng 1 khung 9:16 theo `smart_blur` hoặc `headline_frame` từ mảng RGB nguồn."""
-    src_img = Image.fromarray(src_rgb, mode="RGB")
-    sw, sh = src_img.size
-    src_aspect = sw / max(1, sh)
-    dst_aspect = width / max(1, height)
-
-    if frame_layout == "headline_frame":
-        canvas = Image.new("RGB", (width, height), BRAND_DARK_HEX)
-        top_bound = headline_y + (headline_bar.height if headline_bar is not None else 0) + 12
-        bottom_bound = int(round(height * 0.78))
-        avail_w = width
-        avail_h = max(120, bottom_bound - top_bound)
-        scale = min(avail_w / max(1, sw), avail_h / max(1, sh))
-        fg_w = max(2, int(round(sw * scale)))
-        fg_h = max(2, int(round(sh * scale)))
-        fg = src_img.resize((fg_w, fg_h), Image.Resampling.BILINEAR)
-        src_img.close()
-        canvas.paste(fg, ((width - fg_w) // 2, top_bound + (avail_h - fg_h) // 2))
-        fg.close()
-        if headline_bar is not None:
-            canvas.paste(headline_bar, (0, headline_y), headline_bar)
-        return canvas
-
-    # smart_blur: nguồn đã 9:16 (~0.5625) -> lấp đầy sạch; khác tỉ lệ -> nền mờ + clip nét
-    if abs(src_aspect - dst_aspect) <= 0.08:
-        scale = max(width / max(1, sw), height / max(1, sh))
-        rw = max(width, int(round(sw * scale)))
-        rh = max(height, int(round(sh * scale)))
-        resized = src_img.resize((rw, rh), Image.Resampling.BILINEAR)
-        src_img.close()
-        x0 = max(0, (rw - width) // 2)
-        y0 = max(0, (rh - height) // 2)
-        out_crop = resized.crop((x0, y0, x0 + width, y0 + height))
-        resized.close()
-        return out_crop
-
-    # Downscale nhỏ -> GaussianBlur -> upscale mượt (nhẹ CPU i5-10400)
-    bg_small = src_img.resize((72, 128), Image.Resampling.BILINEAR)
-    bg_blurred = bg_small.filter(ImageFilter.GaussianBlur(radius=5))
-    bg_small.close()
-    canvas = bg_blurred.resize((width, height), Image.Resampling.BILINEAR)
-    bg_blurred.close()
-
-    fg_scale = min(width / max(1, sw), int(round(height * 0.72)) / max(1, sh))
-    fg_w = max(2, int(round(sw * fg_scale)))
-    fg_h = max(2, int(round(sh * fg_scale)))
-    fg = src_img.resize((fg_w, fg_h), Image.Resampling.BILINEAR)
-    src_img.close()
-    px = (width - fg_w) // 2
-    py = (height - fg_h) // 2
-    draw = ImageDraw.Draw(canvas)
-    draw.rectangle((max(0, px - 3), max(0, py - 3), px + fg_w + 3, py + fg_h + 3), fill=(0, 0, 0))
-    canvas.paste(fg, (px, py))
-    fg.close()
+    canvas, _ = compose_frame_with_camera(
+        src_rgb,
+        width=width,
+        height=height,
+        frame_layout=frame_layout,
+        headline_bar=headline_bar,
+        headline_y=headline_y,
+        focus_xy=focus_xy,
+        scale=scale,
+        dx=dx,
+        dy=dy,
+    )
     return canvas
 
 
@@ -525,7 +753,7 @@ def compute_effect_transform(
 
     if impact_fx == "slow_push_in":
         ease = 0.5 - 0.5 * math.cos(math.pi * p)
-        return (round(1.0 + 0.12 * ease, 4), 0, 0, 0.35, 0.0)
+        return (round(1.0 + 0.26 * ease, 4), 0, 0, 0.32, 0.0)
 
     if impact_fx == "punch_zoom_shake":
         impact_t = dur * max(0.0, min(1.0, float(impact_offset_ratio)))
@@ -535,7 +763,7 @@ def compute_effect_transform(
         settle_s = 0.42
         u = min(1.0, dt / settle_s)
         ease_out = 1.0 - (1.0 - u) ** 3
-        scale = 1.24 - 0.12 * ease_out  # 1.24 -> 1.12
+        scale = 1.32 - 0.14 * ease_out  # 1.32 -> 1.18
         frame_after = int(round(dt * max(1, fps)))
         dx = dy = 0
         if 0 <= frame_after < 5:
@@ -547,7 +775,7 @@ def compute_effect_transform(
 
     if impact_fx == "freeze_red_callout":
         if not is_frozen:
-            return (round(1.0 + 0.04 * p, 4), 0, 0, 0.15, 0.0)
+            return (round(1.0 + 0.08 * p, 4), 0, 0, 0.15, 0.0)
         frame_in_freeze = int(round(max(0.0, freeze_elapsed_s) * max(1, fps)))
         flash = 0.0
         if frame_in_freeze == 0:
@@ -556,10 +784,10 @@ def compute_effect_transform(
             flash = 0.24
         elif frame_in_freeze == 2:
             flash = 0.10
-        return (1.06, 0, 0, 0.38, flash)
+        return (1.18, 0, 0, 0.38, flash)
 
     if impact_fx == "slow_mo_twist":
-        return (round(1.0 + 0.05 * p, 4), 0, 0, round(0.18 + 0.32 * p, 3), 0.0)
+        return (round(1.0 + 0.12 * p, 4), 0, 0, round(0.18 + 0.32 * p, 3), 0.0)
 
     return (1.0, 0, 0, 0.0, 0.0)
 
@@ -713,13 +941,17 @@ def _compute_decode_size(
     target_h: int,
     frame_layout: FrameLayout,
 ) -> tuple[int, int]:
-    """Tính kích thước decode chẵn từ nguồn để pipeline NumPy nhanh và nhẹ RAM."""
+    """Giữ độ phân giải cao ở nguồn ngang để viewport zoom 1.26x–1.38x sắc nét tuyệt đối."""
     sw = max(2, src_w)
     sh = max(2, src_h)
-    if frame_layout == "smart_blur" and abs((sw / sh) - (target_w / target_h)) <= 0.08:
+    src_aspect = sw / sh
+    if frame_layout == "smart_blur" and abs(src_aspect - (target_w / target_h)) <= 0.08:
         scale = max(target_w / sw, target_h / sh)
+    elif frame_layout == "smart_blur" and src_aspect > 1.25:
+        _, _, _, stg_h = compute_smart_blur_stage_rect(target_w, target_h, src_aspect)
+        scale = min(1.0, (stg_h * 1.45) / sh)
     elif frame_layout == "headline_frame":
-        scale = min(target_w / sw, (target_h * 0.72) / sh)
+        scale = min(1.0, max(target_w / sw, (target_h * 0.72) / sh))
     else:
         scale = min(target_w / sw, (target_h * 0.74) / sh)
     dw = max(2, int(round(sw * scale / 2)) * 2)
@@ -752,7 +984,13 @@ def render_viralls_video_stream(
     dec_w, dec_h = _compute_decode_size(src_w, src_h, width, height, style.frame_layout)
     frame_bytes = dec_w * dec_h * 3
 
-    bank = VirallsOverlayBank(style, width=width, height=height, brand_dir=brand_dir)
+    bank = VirallsOverlayBank(
+        style,
+        width=width,
+        height=height,
+        brand_dir=brand_dir,
+        src_aspect=src_w / max(1, src_h),
+    )
     target_total = (
         min(plan.total_duration_sec, float(max_duration_sec))
         if max_duration_sec is not None
@@ -819,65 +1057,116 @@ def render_viralls_video_stream(
             if beat_frames <= 0:
                 continue
 
+            clips = list(beat.shot_clips or [])
+            if not clips:
+                clips = [
+                    ShotClip(
+                        shot_id="",
+                        src_start=beat.eff_src_start,
+                        src_end=beat.eff_src_end,
+                        speed_factor=beat.speed_factor,
+                        timeline_dur=max(0.1, beat.duration_sec - beat.freeze_dur_s),
+                    )
+                ]
+
+            effective_fx: ImpactFx = "none" if len(clips) > 1 else beat.impact_fx
+            effective_focus = (0.5, 0.5) if effective_fx == "none" else beat.focus_xy
+
             freeze_start_idx = -1
             freeze_count = 0
-            if beat.impact_fx == "freeze_red_callout" and beat.freeze_dur_s > 0.0:
+            if effective_fx == "freeze_red_callout" and beat.freeze_dur_s > 0.0:
                 freeze_count = min(beat_frames, max(1, int(round(beat.freeze_dur_s * fps))))
                 f_local = float(beat.freeze_at_local_s or 0.0)
                 freeze_start_idx = max(
                     0, min(beat_frames - freeze_count, int(round(f_local * fps)))
                 )
 
-            eff_src_span = max(0.1, beat.eff_src_end - beat.eff_src_start)
-            dec_cmd = [
-                ffmpeg_exe(),
-                "-hide_banner",
-                "-v",
-                "error",
-                "-threads",
-                "1",
-                "-filter_threads",
-                "1",
-                "-ss",
-                f"{beat.eff_src_start:.3f}",
-                "-t",
-                f"{eff_src_span:.3f}",
-                "-i",
-                str(src),
-                "-vf",
-                (
-                    f"setpts=(PTS-STARTPTS)/{beat.speed_factor:.5f},"
-                    f"fps={fps},scale={dec_w}:{dec_h}:flags=bilinear"
-                ),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-",
-            ]
-            dec_proc = subprocess.Popen(
-                dec_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=frame_bytes * 2,
-                creationflags=WINDOWS_LOW_PRIO_FLAGS,
-            )
+            if len(clips) == 1:
+                clip_frame_counts = [beat_frames]
+            else:
+                tot_clip_t = max(0.05, sum(max(0.05, c.timeline_dur) for c in clips))
+                clip_frame_counts = []
+                acc_f = 0
+                for ci, c in enumerate(clips):
+                    if ci == len(clips) - 1:
+                        cf = max(0, beat_frames - acc_f)
+                    else:
+                        cf = max(
+                            1, int(round(beat_frames * (max(0.05, c.timeline_dur) / tot_clip_t)))
+                        )
+                        cf = min(cf, max(0, beat_frames - acc_f))
+                    clip_frame_counts.append(cf)
+                    acc_f += cf
 
-            last_rgb = np.zeros((dec_h, dec_w, 3), dtype=np.uint8)
-            has_frame = False
+            beat_f_idx = 0
             frozen_rgb: np.ndarray | None = None
-            eof = False
 
-            try:
-                assert dec_proc.stdout is not None
-                for f_idx in range(beat_frames):
-                    in_freeze = (
-                        freeze_count > 0
-                        and freeze_start_idx <= f_idx < freeze_start_idx + freeze_count
-                    )
-                    if in_freeze:
-                        if frozen_rgb is None:
-                            if not has_frame and not eof:
+            for clip, clip_frames in zip(clips, clip_frame_counts, strict=True):
+                if clip_frames <= 0:
+                    continue
+                clip_span = max(0.1, clip.src_end - clip.src_start)
+                dec_cmd = [
+                    ffmpeg_exe(),
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-threads",
+                    "1",
+                    "-filter_threads",
+                    "1",
+                    "-ss",
+                    f"{clip.src_start:.3f}",
+                    "-t",
+                    f"{clip_span:.3f}",
+                    "-i",
+                    str(src),
+                    "-vf",
+                    (
+                        f"setpts=(PTS-STARTPTS)/{clip.speed_factor:.5f},"
+                        f"fps={fps},scale={dec_w}:{dec_h}:flags=bilinear"
+                    ),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-",
+                ]
+                dec_proc = subprocess.Popen(
+                    dec_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=frame_bytes * 2,
+                    creationflags=WINDOWS_LOW_PRIO_FLAGS,
+                )
+
+                last_rgb = np.zeros((dec_h, dec_w, 3), dtype=np.uint8)
+                has_frame = False
+                eof = False
+
+                try:
+                    assert dec_proc.stdout is not None
+                    for _local_cf in range(clip_frames):
+                        f_idx = beat_f_idx
+                        in_freeze = (
+                            freeze_count > 0
+                            and freeze_start_idx <= f_idx < freeze_start_idx + freeze_count
+                        )
+                        if in_freeze:
+                            if frozen_rgb is None:
+                                if not has_frame and not eof:
+                                    chunk = dec_proc.stdout.read(frame_bytes)
+                                    if len(chunk) == frame_bytes:
+                                        last_rgb = np.frombuffer(chunk, dtype=np.uint8).reshape(
+                                            (dec_h, dec_w, 3)
+                                        )
+                                        has_frame = True
+                                    else:
+                                        eof = True
+                                frozen_rgb = last_rgb.copy()
+                            cur_rgb = frozen_rgb
+                            freeze_elapsed = (f_idx - freeze_start_idx) / float(fps)
+                        else:
+                            if not eof:
                                 chunk = dec_proc.stdout.read(frame_bytes)
                                 if len(chunk) == frame_bytes:
                                     last_rgb = np.frombuffer(chunk, dtype=np.uint8).reshape(
@@ -886,86 +1175,77 @@ def render_viralls_video_stream(
                                     has_frame = True
                                 else:
                                     eof = True
-                            frozen_rgb = last_rgb.copy()
-                        cur_rgb = frozen_rgb
-                        freeze_elapsed = (f_idx - freeze_start_idx) / float(fps)
-                    else:
-                        if not eof:
-                            chunk = dec_proc.stdout.read(frame_bytes)
-                            if len(chunk) == frame_bytes:
-                                last_rgb = np.frombuffer(chunk, dtype=np.uint8).reshape(
-                                    (dec_h, dec_w, 3)
-                                )
-                                has_frame = True
-                            else:
-                                eof = True
-                        cur_rgb = last_rgb
-                        freeze_elapsed = 0.0
+                            cur_rgb = last_rgb
+                            freeze_elapsed = 0.0
 
-                    local_t = f_idx / float(fps)
-                    global_t = (emitted_frames + f_idx) / float(fps)
+                        local_t = f_idx / float(fps)
+                        global_t = (emitted_frames + f_idx) / float(fps)
 
-                    frame_img = compose_frame_layout(
-                        cur_rgb,
-                        width=width,
-                        height=height,
-                        frame_layout=style.frame_layout,
-                        headline_bar=bank.headline_bar,
-                        headline_y=bank.headline_y,
-                    )
-                    scale_v, dx, dy, vig_s, flash_a = compute_effect_transform(
-                        beat.impact_fx,
-                        local_t=local_t,
-                        duration_sec=beat.duration_sec,
-                        impact_offset_ratio=beat.impact_offset_ratio,
-                        fps=fps,
-                        width=width,
-                        is_frozen=in_freeze,
-                        freeze_elapsed_s=freeze_elapsed,
-                    )
-                    frame_img = apply_zoom_and_shake(
-                        frame_img,
-                        scale=scale_v,
-                        focus_xy=beat.focus_xy,
-                        dx=dx,
-                        dy=dy,
-                    )
-                    frame_img = _apply_vignette_and_flash(
-                        frame_img,
-                        bank.vignette,
-                        bank.vignette_soft,
-                        vignette_strength=vig_s,
-                        flash_alpha=flash_a,
-                    )
-                    if in_freeze:
-                        prog = (f_idx - freeze_start_idx) / max(1.0, float(freeze_count - 1))
-                        drawn_freeze = draw_freeze_red_callout(
-                            frame_img,
-                            focus_xy=beat.focus_xy,
-                            callout_text=beat.callout_text,
-                            progress=prog,
-                            safe_zone=bank.safe_zone,
+                        scale_v, dx, dy, vig_s, flash_a = compute_effect_transform(
+                            effective_fx,
+                            local_t=local_t,
+                            duration_sec=beat.duration_sec,
+                            impact_offset_ratio=beat.impact_offset_ratio,
+                            fps=fps,
+                            width=width,
+                            is_frozen=in_freeze,
+                            freeze_elapsed_s=freeze_elapsed,
                         )
+                        frame_img, projected_focus = compose_frame_with_camera(
+                            cur_rgb,
+                            width=width,
+                            height=height,
+                            frame_layout=style.frame_layout,
+                            headline_bar=bank.headline_bar,
+                            headline_y=bank.headline_y,
+                            focus_xy=effective_focus,
+                            scale=scale_v,
+                            dx=dx,
+                            dy=dy,
+                        )
+                        frame_img = _apply_vignette_and_flash(
+                            frame_img,
+                            bank.vignette,
+                            bank.vignette_soft,
+                            vignette_strength=vig_s,
+                            flash_alpha=flash_a,
+                        )
+                        if in_freeze:
+                            prog = (f_idx - freeze_start_idx) / max(1.0, float(freeze_count - 1))
+                            drawn_freeze = draw_freeze_red_callout(
+                                frame_img,
+                                focus_xy=projected_focus,
+                                callout_text=beat.callout_text,
+                                progress=prog,
+                                safe_zone=bank.safe_zone,
+                            )
+                            frame_img.close()
+                            frame_img = drawn_freeze
+
+                        # Phủ nhãn Credit + Tiêu đề 3 tầng + Watermark + Karaoke trong Safe-Zone
+                        frame_img.paste(bank.credit_badge, bank.credit_xy, bank.credit_badge)
+                        if bank.smart_blur_headline is not None:
+                            frame_img.paste(
+                                bank.smart_blur_headline,
+                                bank.smart_blur_headline_xy,
+                                bank.smart_blur_headline,
+                            )
+                        if bank.watermark is not None:
+                            frame_img.paste(bank.watermark, bank.watermark_xy, bank.watermark)
+                        k_res = bank.get_karaoke_overlay(karaoke_phrases, global_t)
+                        if k_res is not None:
+                            k_pill, k_xy = k_res
+                            frame_img.paste(k_pill, k_xy, k_pill)
+
+                        enc_proc.stdin.write(frame_img.tobytes())
                         frame_img.close()
-                        frame_img = drawn_freeze
-
-                    # Phủ nhãn Credit nguồn + Watermark HBT + Karaoke trong Safe-Zone
-                    frame_img.paste(bank.credit_badge, bank.credit_xy, bank.credit_badge)
-                    if bank.watermark is not None:
-                        frame_img.paste(bank.watermark, bank.watermark_xy, bank.watermark)
-                    k_res = bank.get_karaoke_overlay(karaoke_phrases, global_t)
-                    if k_res is not None:
-                        k_pill, k_xy = k_res
-                        frame_img.paste(k_pill, k_xy, k_pill)
-
-                    enc_proc.stdin.write(frame_img.tobytes())
-                    frame_img.close()
-            finally:
-                if dec_proc.stdout is not None:
-                    dec_proc.stdout.close()
-                if dec_proc.poll() is None:
-                    dec_proc.kill()
-                dec_proc.wait()
+                        beat_f_idx += 1
+                finally:
+                    if dec_proc.stdout is not None:
+                        dec_proc.stdout.close()
+                    if dec_proc.poll() is None:
+                        dec_proc.kill()
+                    dec_proc.wait()
 
             emitted_frames += beat_frames
 

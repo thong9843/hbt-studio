@@ -7,10 +7,12 @@ from pathlib import Path
 
 from hbt.postv.voice import SynthItem, VoiceInfo, VoiceStatus
 from hbt.shared.audio_utils import write_fallback_speech_wav_atomic
-from hbt.viralls.models import VirallsBeat
+from hbt.viralls.models import SelectedSegment, ShotInfo, VirallsBeat
 from hbt.viralls.timelock import (
+    BEAT_BREATH_PAD_S,
     EXTENDED_SPEED_FLOOR,
     FREEZE_CALLOUT_DURATION_S,
+    LAST_BEAT_TAIL_PAD_S,
     SLOW_MO_MAX_SPEED,
     SLOW_MO_TARGET_SPEED,
     build_timelock_plan,
@@ -196,3 +198,64 @@ def test_synthesize_viralls_beats_uses_cache_and_resolves_voice(tmp_path: Path) 
     assert fb2 is False
     assert len(provider.calls) == 1
     assert res2["b01"][0] == res1["b01"][0]
+
+
+def test_v5_last_voiced_beat_keeps_long_tail_pad() -> None:
+    assert LAST_BEAT_TAIL_PAD_S >= 0.40
+    beats = [
+        VirallsBeat(id="b01", src_start=0.0, src_end=2.5, voice="Mở đầu câu chuyện."),
+        VirallsBeat(id="b02", src_start=2.5, src_end=5.0, voice="Kết thúc trọn vẹn từng chữ."),
+    ]
+    plan = build_timelock_plan(
+        beats,
+        source_duration_sec=10.0,
+        voice_durations={"b01": 2.0, "b02": 2.0},
+    )
+    assert abs(plan.beats[0].duration_sec - (2.0 + BEAT_BREATH_PAD_S)) < 1e-3
+    assert plan.beats[1].duration_sec >= 2.0 + LAST_BEAT_TAIL_PAD_S - 1e-3
+    assert plan.beats[1].duration_sec - plan.beats[1].voice_dur_sec >= 0.40
+
+
+def test_v51_timelock_zero_banned_overlap_and_multishot_zoom_lock() -> None:
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.0, mid=1.0),
+        ShotInfo(shot_id="S02", start=2.0, end=5.0, mid=3.5),  # BANNED host
+        ShotInfo(shot_id="S03", start=5.0, end=7.2, mid=6.1),
+        ShotInfo(shot_id="S04", start=7.2, end=10.0, mid=8.6),
+    ]
+    segs = [
+        SelectedSegment(orig_start=0.0, orig_end=10.0, local_start=0.0, local_end=10.0),
+    ]
+    # b01 chọn S01 (2.0s) nhưng voice dài 4.2s -> KHÔNG được nới sang S02 [2.0..5.0]!
+    # Phải ghép S01 + S03 (+ S04) và hạ impact_fx từ slow_push_in xuống none
+    beats = [
+        VirallsBeat(
+            id="b01",
+            beat_role="build",
+            intensity=4,
+            shot_ids=["S01"],
+            src_start=0.0,
+            src_end=2.0,
+            voice="Lời thoại rất dài cần nhiều hình ảnh hơn một shot ngắn.",
+            impact_fx="slow_push_in",
+            focus_shot_id="S01",
+            focus_subject="đồng hồ xe",
+        ),
+    ]
+    plan = build_timelock_plan(
+        beats,
+        source_duration_sec=10.0,
+        voice_durations={"b01": 4.2},
+        shots=shots,
+        banned_shot_ids=["S02"],
+        selected_segments=segs,
+    )
+    b1 = plan.beats[0]
+    assert b1.is_single_shot is False
+    assert b1.impact_fx == "none"
+    assert len(b1.shot_clips) >= 2
+    assert all(c.shot_id != "S02" for c in b1.shot_clips)
+    # 0.00s chồng lấn vào S02 [2.0, 5.0]
+    for c in b1.shot_clips:
+        ov = max(0.0, min(c.src_end, 5.0) - max(c.src_start, 2.0))
+        assert ov == 0.0

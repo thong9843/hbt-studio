@@ -18,6 +18,8 @@ from pydantic import BaseModel, Field
 
 from hbt.config import BRAND_DIR, load_settings
 from hbt.core.audio import (
+    AUDIO_EXTS,
+    _rank_tracks_by_freshness,
     build_topic_bgm_playlist,
     measure_loudness_lufs,
     prepare_core_sfx_clip,
@@ -25,6 +27,7 @@ from hbt.core.audio import (
     resolve_sfx_file,
 )
 from hbt.pipeline.audio import build_outro_audio
+from hbt.pipeline.ffutil import media_duration
 from hbt.pipeline.render import whisper_alignment
 from hbt.pipeline.text import display as clean_display_token
 from hbt.pipeline.text import parse_voice
@@ -73,6 +76,98 @@ _MOOD_TO_TOPIC: dict[str, str] = {
     "science": "science",
 }
 
+DRAMA_MOODS: frozenset[str] = frozenset(
+    {
+        "kich_tinh",
+        "drama",
+        "bi_an",
+        "mystery",
+        "shock_twist",
+        "myth_reveal",
+        "dramatic_narration",
+    }
+)
+BGM_DRAMA_ALLOW_KEYWORDS: tuple[str, ...] = (
+    "drama",
+    "dark",
+    "tension",
+    "suspense",
+    "cinematic",
+    "mystery",
+    "kịch tính",
+    "căng thẳng",
+    "slow-burn",
+    "confession",
+    "thriller",
+    "ominous",
+)
+BGM_DRAMA_BLOCK_KEYWORDS: tuple[str, ...] = (
+    "quirky",
+    "comic",
+    "wacky",
+    "funny",
+    "comedy",
+    "happy",
+    "upbeat",
+    "positive",
+    "chill",
+    "lofi",
+    "lo-fi",
+    "funky",
+    "vlog",
+    "cheerful",
+    "whimsical",
+    "hài hước",
+    "vui nhộn",
+    "dí dỏm",
+    "nhí nhảnh",
+    "tích cực",
+    "tươi sáng",
+    "thư giãn",
+    "nhẹ nhàng",
+)
+SFX_DRAMA_BLOCK_KEYWORDS: tuple[str, ...] = (
+    "cartoon",
+    "boing",
+    "comedy",
+    "funny",
+    "laugh",
+    "sitcom",
+    "horn",
+    "honk",
+    "slide",
+    "whistle",
+    "clown",
+    "bonk",
+    "trombone",
+    "trumpet",
+    "ba-dum",
+    "badum",
+    "joke",
+    "humorous",
+    "comic",
+    "scratch",
+    "pop",
+    "flower",
+    "crane",
+)
+SFX_DRAMA_CLEAN_KEYWORDS: tuple[str, ...] = (
+    "deep",
+    "bass",
+    "drop",
+    "boom",
+    "whoosh",
+    "swoosh",
+    "riser",
+    "cinematic",
+    "hit",
+    "sting",
+    "tension",
+    "reveal",
+    "dramatic",
+    "sub",
+)
+
 
 class VirallsRenderResult(BaseModel):
     """Kết quả xuất video Viralls (Preview 10s hoặc Final 60fps)."""
@@ -95,7 +190,209 @@ class VirallsRenderResult(BaseModel):
     youtube_3x2_path: Path | None = None
     publish_txt_path: Path | None = None
     publish_kit_path: Path | None = None
+    selected_bgm_files: list[str] = Field(default_factory=list)
+    selected_sfx_files: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+def _is_drama_context(music_mood: str, narrative_tone: str = "") -> bool:
+    mood = (music_mood or "").strip().lower()
+    tone = (narrative_tone or "").strip().lower()
+    if mood in ("hai_huoc", "fun", "comedy", "upbeat", "vui_nhon"):
+        return False
+    return mood in DRAMA_MOODS or tone in DRAMA_MOODS
+
+
+def _load_audio_index_map(index_path: Path) -> dict[str, str]:
+    meta_map: dict[str, str] = {}
+    if not index_path.is_file():
+        return meta_map
+    try:
+        entries = json.loads(index_path.read_text(encoding="utf-8"))
+        if isinstance(entries, list):
+            for item in entries:
+                if not isinstance(item, dict) or not item.get("file"):
+                    continue
+                fname = str(item["file"]).strip().lower()
+                tokens = [
+                    str(item.get("title") or ""),
+                    *(str(m) for m in (item.get("moods") or [])),
+                    *(str(t) for t in (item.get("tags") or [])),
+                ]
+                meta_map[fname] = " ".join(tokens).lower()
+    except Exception:
+        pass
+    return meta_map
+
+
+def _select_drama_bgm_playlist(
+    library_dir: Path,
+    total_dur: float,
+    *,
+    freshness_memory: FreshnessMemory | None,
+    record_usage: bool,
+) -> list[Path]:
+    """Chỉ chọn BGM thuộc nhóm drama/dark/tension/suspense, cấm tuyệt đối quirky/comic/chill."""
+    music_dir = library_dir / "music"
+    if not music_dir.is_dir():
+        alt_dir = library_dir.parent / "assets" / "music"
+        if alt_dir.is_dir():
+            music_dir = alt_dir
+        else:
+            return []
+
+    index_map = _load_audio_index_map(music_dir / "index.json")
+    all_files = sorted(
+        f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() in AUDIO_EXTS
+    )
+    vetted: list[Path] = []
+    for f in all_files:
+        hay = " ".join([f.stem.lower(), index_map.get(f.name.lower(), "")])
+        if any(blk in hay for blk in BGM_DRAMA_BLOCK_KEYWORDS):
+            continue
+        if any(allow in hay for allow in BGM_DRAMA_ALLOW_KEYWORDS):
+            vetted.append(f)
+
+    if not vetted:
+        return []
+
+    if freshness_memory is not None:
+        cur_seq = freshness_memory.current_video_seq()
+        vetted = _rank_tracks_by_freshness(vetted, freshness_memory, cur_seq)
+
+    playlist: list[Path] = []
+    accumulated = 0.0
+    needed = max(total_dur + 4.0, 10.0)
+    idx = 0
+    while accumulated < needed and idx < 40:
+        track = vetted[idx % len(vetted)]
+        try:
+            dur = float(media_duration(track) or 30.0)
+        except Exception:
+            dur = 30.0
+        dur = max(5.0, dur)
+        playlist.append(track)
+        accumulated += dur if len(playlist) == 1 else max(1.0, dur - 2.0)
+        idx += 1
+
+    if freshness_memory is not None and record_usage and playlist:
+        seq = freshness_memory.advance_video_seq()
+        primary = playlist[0]
+        freshness_memory.record_usage(
+            "bgm",
+            primary.name,
+            source="local",
+            source_id=primary.stem,
+            video_seq=seq,
+        )
+    return playlist
+
+
+def _synthesize_dark_ambient_bgm_wav(total_dur: float, out_wav: Path) -> Path:
+    """Tổng hợp lớp nền tối `-28 dB` sạch bằng FFmpeg khi thư viện không có BGM drama đạt chuẩn."""
+    dur = max(1.0, float(total_dur))
+    fade_out_st = max(0.2, dur - 0.8)
+    tmp = out_wav.with_name(f"{out_wav.stem}.ambient.tmp.wav")
+    try:
+        run_ffmpeg_low_prio(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-f",
+                "lavfi",
+                "-i",
+                f"anoisesrc=color=brown:amplitude=0.08:sample_rate={MASTER_SR}:duration={dur:.3f}",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency=55:sample_rate={MASTER_SR}:duration={dur:.3f}",
+                "-filter_complex",
+                (
+                    "[0:a]lowpass=f=160,volume=0.8[n];"
+                    "[1:a]volume=0.18[s];"
+                    "[n][s]amix=inputs=2:normalize=0,"
+                    f"volume=-28dB,afade=t=in:st=0:d=0.4,afade=t=out:st={fade_out_st:.3f}:d=0.7,"
+                    "aformat=sample_fmts=s16:channel_layouts=stereo"
+                ),
+                "-ar",
+                str(MASTER_SR),
+                "-ac",
+                str(MASTER_CH),
+                "-c:a",
+                "pcm_s16le",
+                str(tmp),
+            ],
+            timeout=30.0,
+        )
+        os.replace(tmp, out_wav)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return out_wav
+
+
+def _is_clean_drama_sfx(path: Path, sfx_meta: dict[str, str]) -> bool:
+    hay = " ".join([path.stem.lower(), sfx_meta.get(path.name.lower(), "")])
+    if any(blk in hay for blk in SFX_DRAMA_BLOCK_KEYWORDS):
+        return False
+    return any(kw in hay for kw in SFX_DRAMA_CLEAN_KEYWORDS)
+
+
+def _resolve_viralls_sfx_file(
+    library_dir: Path,
+    query: str,
+    *,
+    impact_fx: str,
+    drama_mode: bool,
+    director: AssetDirector | None,
+    allow_online_assets: bool,
+    index: int,
+) -> Path | None:
+    sfx_dir = library_dir / "sfx"
+    if not sfx_dir.is_dir():
+        alt = library_dir.parent / "assets" / "sfx"
+        if alt.is_dir():
+            sfx_dir = alt
+    sfx_meta = _load_audio_index_map(sfx_dir / "index.json") if sfx_dir.is_dir() else {}
+
+    cand: Path | None = None
+    if director is not None:
+        try:
+            resolved = director.resolver.resolve_sfx(query, auto_fetch_online=allow_online_assets)
+            if resolved is not None and Path(resolved.path).is_file():
+                cand = Path(resolved.path)
+        except Exception:
+            cand = None
+    if cand is None:
+        cand = resolve_sfx_file(library_dir, query, index=index)
+
+    if not drama_mode:
+        return cand
+    if cand is not None and cand.is_file() and _is_clean_drama_sfx(cand, sfx_meta):
+        return cand
+
+    if not sfx_dir.is_dir():
+        return None
+    clean_pool = [
+        f
+        for f in sorted(sfx_dir.iterdir())
+        if f.is_file() and f.suffix.lower() in AUDIO_EXTS and _is_clean_drama_sfx(f, sfx_meta)
+    ]
+    if not clean_pool:
+        return None
+
+    if impact_fx == "punch_zoom_shake":
+        pref_kws = ("bass", "drop", "boom", "hit", "sting")
+    elif impact_fx == "freeze_red_callout":
+        pref_kws = ("sting", "reveal", "dramatic", "riser", "bass")
+    else:
+        pref_kws = ("swoosh", "whoosh", "riser", "tension")
+
+    preferred = [
+        f
+        for f in clean_pool
+        if any(k in (f.stem.lower() + " " + sfx_meta.get(f.name.lower(), "")) for k in pref_kws)
+    ]
+    pool = preferred if preferred else clean_pool
+    return pool[index % len(pool)]
 
 
 def _read_wav_stereo_float32(wav_path: Path) -> np.ndarray:
@@ -280,17 +577,22 @@ def build_viralls_master_audio(
     build_dir: Path,
     *,
     music_mood: str = "kich_tinh",
+    narrative_tone: str = "",
     library_dir: Path | None = None,
     workspace_dir: Path | None = None,
     allow_online_assets: bool = False,
     record_bgm_usage: bool = False,
     mute_source_on_vo: bool = True,
+    audit_out: dict[str, list[str]] | None = None,
 ) -> tuple[Path, Path, float | None]:
     """Dựng `viralls_voice_full.wav` + trộn OrigAudio/SFX/BGM (-14 LUFS) -> `master_audio`."""
     bdir = Path(build_dir)
     bdir.mkdir(parents=True, exist_ok=True)
     total_dur = max(0.5, float(plan.total_duration_sec))
     n_total = int(round(total_dur * MASTER_SR))
+    drama_mode = _is_drama_context(music_mood, narrative_tone)
+    selected_bgm_files: list[str] = []
+    selected_sfx_files: list[str] = []
 
     voice_buf = np.zeros((n_total, 2), dtype=np.float32)
     for beat in plan.beats:
@@ -316,23 +618,44 @@ def build_viralls_master_audio(
             gain = 1.0 if is_pause else 0.0251  # -32 dB nền môi trường
             tmp_orig = bdir / f"orig_{beat.beat_id}.wav"
             try:
-                clip = _extract_source_beat_audio_48k(
-                    source_path,
-                    src_start=beat.eff_src_start,
-                    src_end=beat.eff_src_end,
-                    speed_factor=beat.speed_factor,
-                    gain=gain,
-                    tmp_wav=tmp_orig,
-                    low_speech_cut=not is_pause,
-                )
-                s0 = int(round(beat.timeline_start * MASTER_SR))
-                max_n = int(round(beat.duration_sec * MASTER_SR))
-                _place_audio(orig_buf, clip, s0, max_samples=max_n)
+                clips = list(beat.shot_clips or [])
+                if clips:
+                    t_cur = beat.timeline_start
+                    for clip_obj in clips:
+                        sub_clip = _extract_source_beat_audio_48k(
+                            source_path,
+                            src_start=clip_obj.src_start,
+                            src_end=clip_obj.src_end,
+                            speed_factor=clip_obj.speed_factor,
+                            gain=gain,
+                            tmp_wav=tmp_orig,
+                            low_speech_cut=not is_pause,
+                        )
+                        _place_audio(
+                            orig_buf,
+                            sub_clip,
+                            int(round(t_cur * MASTER_SR)),
+                            max_samples=int(round(clip_obj.timeline_dur * MASTER_SR)),
+                        )
+                        t_cur += clip_obj.timeline_dur
+                else:
+                    clip = _extract_source_beat_audio_48k(
+                        source_path,
+                        src_start=beat.eff_src_start,
+                        src_end=beat.eff_src_end,
+                        speed_factor=beat.speed_factor,
+                        gain=gain,
+                        tmp_wav=tmp_orig,
+                        low_speech_cut=not is_pause,
+                    )
+                    s0 = int(round(beat.timeline_start * MASTER_SR))
+                    max_n = int(round(beat.duration_sec * MASTER_SR))
+                    _place_audio(orig_buf, clip, s0, max_samples=max_n)
             except Exception as exc:
                 logger.warning("Không trích được âm gốc ở beat %s: %s", beat.beat_id, exc)
                 tmp_orig.unlink(missing_ok=True)
 
-    # SFX qua AssetDirector (ưu tiên local/Tuna, fail-safe khi offline)
+    # SFX qua AssetDirector + lọc cứng sạch mood drama (cấm hài/cartoon/còi)
     sfx_buf = np.zeros((n_total, 2), dtype=np.float32)
     lib = Path(library_dir) if library_dir is not None else load_settings().library_dir
     ws = Path(workspace_dir) if workspace_dir is not None else load_settings().workspace_dir
@@ -343,21 +666,22 @@ def build_viralls_master_audio(
         director = None
 
     for idx, beat in enumerate(plan.beats):
+        if drama_mode and not (beat.intensity >= 4 and beat.impact_fx != "none"):
+            continue
         q = (beat.sfx_query or "").strip()
         if not q and beat.impact_fx in STRONG_IMPACT_FX:
             q = "impact" if beat.impact_fx == "punch_zoom_shake" else "whoosh"
         if not q:
             continue
-        sfx_src: Path | None = None
-        if director is not None:
-            try:
-                resolved = director.resolver.resolve_sfx(q, auto_fetch_online=allow_online_assets)
-                if resolved is not None and Path(resolved.path).is_file():
-                    sfx_src = Path(resolved.path)
-            except Exception:
-                sfx_src = None
-        if sfx_src is None:
-            sfx_src = resolve_sfx_file(lib, q, index=idx)
+        sfx_src = _resolve_viralls_sfx_file(
+            lib,
+            q,
+            impact_fx=beat.impact_fx,
+            drama_mode=drama_mode,
+            director=director,
+            allow_online_assets=allow_online_assets,
+            index=idx,
+        )
         if sfx_src is None or not sfx_src.is_file():
             continue
         sfx_wav = bdir / f"sfx_{beat.beat_id}.wav"
@@ -366,26 +690,45 @@ def build_viralls_master_audio(
             sfx_arr = _read_wav_stereo_float32(sfx_wav) * 0.36
             trigger_t = beat.timeline_start + beat.duration_sec * float(beat.impact_offset_ratio)
             _place_audio(sfx_buf, sfx_arr, int(round(trigger_t * MASTER_SR)))
+            selected_sfx_files.append(sfx_src.name)
         except Exception as exc:
             logger.warning("Bỏ qua SFX %s: %s", sfx_src.name, exc)
         finally:
             sfx_wav.unlink(missing_ok=True)
 
-    # BGM qua FreshnessMemory + Silence Drop 0.28s
+    # BGM qua bộ lọc drama nghiêm ngặt (+ FFmpeg dark ambient fallback -28 dB nếu thiếu)
     bgm_buf = np.zeros((n_total, 2), dtype=np.float32)
     topic = _MOOD_TO_TOPIC.get((music_mood or "").strip().lower(), "history")
     bgm_wav = bdir / "viralls_bgm.wav"
     try:
         mem = FreshnessMemory(ws / "asset_usage.json")
-        playlist = build_topic_bgm_playlist(
-            lib,
-            total_dur,
-            topic=topic,
-            freshness_memory=mem,
-            workspace_dir=ws,
-            record_usage=record_bgm_usage,
-        )
-        built_bgm = render_smart_bgm_wav(playlist, total_dur, bgm_wav) if playlist else None
+        has_music_root = (lib / "music").is_dir() or (lib.parent / "assets" / "music").is_dir()
+        if drama_mode:
+            playlist = _select_drama_bgm_playlist(
+                lib,
+                total_dur,
+                freshness_memory=mem,
+                record_usage=record_bgm_usage,
+            )
+            if playlist:
+                selected_bgm_files.extend(dict.fromkeys(p.name for p in playlist))
+                built_bgm = render_smart_bgm_wav(playlist, total_dur, bgm_wav)
+            elif has_music_root:
+                built_bgm = _synthesize_dark_ambient_bgm_wav(total_dur, bgm_wav)
+                selected_bgm_files.append("__ffmpeg_dark_ambient__")
+            else:
+                built_bgm = None
+        else:
+            playlist = build_topic_bgm_playlist(
+                lib,
+                total_dur,
+                topic=topic,
+                freshness_memory=mem,
+                workspace_dir=ws,
+                record_usage=record_bgm_usage,
+            )
+            selected_bgm_files.extend(dict.fromkeys(p.name for p in playlist))
+            built_bgm = render_smart_bgm_wav(playlist, total_dur, bgm_wav) if playlist else None
         if built_bgm is not None and built_bgm.is_file():
             raw_bgm = _read_wav_stereo_float32(built_bgm)
             if len(raw_bgm) >= n_total:
@@ -396,6 +739,10 @@ def build_viralls_master_audio(
                 bgm_buf = _apply_bgm_envelope(padded, plan)
     except Exception as exc:
         logger.warning("Không dựng được BGM Viralls (%s), tiếp tục không BGM", exc)
+
+    if audit_out is not None:
+        audit_out["bgm"] = selected_bgm_files
+        audit_out["sfx"] = selected_sfx_files
 
     raw_mix = voice_buf + orig_buf + sfx_buf + bgm_buf
     peak = float(np.max(np.abs(raw_mix))) if len(raw_mix) else 0.0
@@ -559,8 +906,8 @@ def align_viralls_karaoke(
             disp = clean_display_token(tok["disp"]).strip()
             if not disp:
                 continue
-            c_st = max(beat.timeline_start, min(beat.timeline_end - 0.06, float(st)))
-            c_et = max(c_st + 0.04, min(beat.timeline_end - 0.02, float(et)))
+            c_st = max(beat.timeline_start, min(beat.timeline_end - 0.08, float(st)))
+            c_et = max(c_st + 0.04, min(beat.timeline_end - 0.04, float(et)))
             words_out.append(
                 KaraokeWord(
                     text=disp,
@@ -765,6 +1112,9 @@ def render_viralls(
         voice_speed=project.style.voice_speed,
         voice_id=project.style.voice_id,
         used_fallback_tts=used_fallback_tts,
+        shots=project.source.shots,
+        banned_shot_ids=project.source.banned_shot_ids,
+        selected_segments=project.source.selected_segments,
     )
 
     # 2. Preflight Gate & Storyboard 1 trang
@@ -781,16 +1131,19 @@ def render_viralls(
     _check_cancel()
     _notify(36.0, "Whisper", "Đang trộn âm -14 LUFS & căn chỉnh phụ đề Whisper...")
     is_preview = mode == "preview"
+    audio_audit: dict[str, list[str]] = {}
     voice_full_wav, master_wav, lufs_val = build_viralls_master_audio(
         plan,
         src_path,
         build_dir,
         music_mood=project.style.music_mood,
+        narrative_tone=project.style.narrative_tone,
         library_dir=lib,
         workspace_dir=ws,
         allow_online_assets=allow_online_assets,
         record_bgm_usage=not is_preview,
         mute_source_on_vo=project.style.mute_source_on_vo,
+        audit_out=audio_audit,
     )
     phrases, align_src, align_reason = align_viralls_karaoke(
         plan,
@@ -968,5 +1321,7 @@ def render_viralls(
         youtube_3x2_path=youtube_3x2_path,
         publish_txt_path=publish_txt_path,
         publish_kit_path=publish_kit_path,
+        selected_bgm_files=list(audio_audit.get("bgm") or []),
+        selected_sfx_files=list(audio_audit.get("sfx") or []),
         warnings=extra_warnings,
     )

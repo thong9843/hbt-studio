@@ -67,6 +67,7 @@ import type {
   VirallsProjectDetail,
   VirallsProjectListItem,
   VirallsProject,
+  VirallsTargetDurationPreset,
   VirallsThumbnailPreset,
 } from './types';
 
@@ -636,6 +637,7 @@ export const api = {
     reference_urls?: string[];
     callout_reveal_mode?: VirallsCalloutRevealMode;
     mute_source_on_vo?: boolean;
+    target_duration_preset?: VirallsTargetDurationPreset;
   }) => apiRequest<{ job_id: string; slug: string }>('POST', '/viralls/projects', { json: body }),
   getVirallsProject: (slug: string) =>
     apiGet<VirallsProjectDetail>(`/viralls/projects/${enc(slug)}`),
@@ -653,6 +655,7 @@ export const api = {
       reference_urls?: string[];
       callout_reveal_mode?: VirallsCalloutRevealMode;
       mute_source_on_vo?: boolean;
+      target_duration_preset?: VirallsTargetDurationPreset;
     },
   ) =>
     apiRequest<VirallsProjectDetail>('POST', `/viralls/projects/${enc(slug)}/regenerate-script`, {

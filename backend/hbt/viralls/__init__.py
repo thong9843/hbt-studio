@@ -1,6 +1,11 @@
 """Động cơ thứ 5: Viralls (`/viralls`) — Ingest, Channel Radar, Vision Director & Render 60fps."""
 
-from hbt.viralls.ingest import ingest_source, scan_channel_or_search
+from hbt.viralls.ingest import (
+    detect_shots,
+    ingest_source,
+    scan_channel_or_search,
+    select_story_segments,
+)
 from hbt.viralls.models import (
     DEFAULT_SOURCE_CACHE_MAX_BYTES,
     MAX_FREEZE_CALLOUT_BEATS,
@@ -11,7 +16,10 @@ from hbt.viralls.models import (
     ContactSheetMeta,
     IngestResult,
     ScriptMeta,
+    SelectedSegment,
+    ShotInfo,
     SourceMeta,
+    TargetDurationPreset,
     ThumbnailConfig,
     ViralCandidate,
     VirallsBeat,
@@ -45,6 +53,7 @@ from hbt.viralls.timelock import (
     synthesize_viralls_beats,
 )
 from hbt.viralls.vision_director import (
+    extract_shot_contact_sheet,
     extract_timestamped_contact_sheet,
     generate_viralls_script,
     sanitize_viralls_beats,
@@ -62,7 +71,10 @@ __all__ = [
     "PreflightReport",
     "STRONG_IMPACT_FX",
     "ScriptMeta",
+    "SelectedSegment",
+    "ShotInfo",
     "SourceMeta",
+    "TargetDurationPreset",
     "ThumbnailConfig",
     "TimeLockPlan",
     "VIRALLS_AI_MODEL",
@@ -77,7 +89,9 @@ __all__ = [
     "compute_laplacian_sharpness",
     "create_viralls_project",
     "delete_viralls_project",
+    "detect_shots",
     "extract_sharpest_hero_frame",
+    "extract_shot_contact_sheet",
     "extract_timestamped_contact_sheet",
     "generate_viralls_publish_kit",
     "generate_viralls_script",
@@ -90,6 +104,7 @@ __all__ = [
     "sanitize_viralls_beats",
     "save_viralls_project",
     "scan_channel_or_search",
+    "select_story_segments",
     "slugify_viralls",
     "synthesize_viralls_beats",
     "viralls_project_dir",

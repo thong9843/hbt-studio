@@ -353,3 +353,150 @@ def test_build_viralls_master_audio_mutes_source_on_vo_and_warns_fallback(tmp_pa
     assert any(
         issue.code == "FALLBACK_SCRIPT_USED" and issue.level == "warn" for issue in rep.issues
     )
+
+
+def test_v51_strict_drama_bgm_and_sfx_filter(tmp_path: Path) -> None:
+    import json
+
+    lib = tmp_path / "library"
+    music_dir = lib / "music"
+    sfx_dir = lib / "sfx"
+    music_dir.mkdir(parents=True)
+    sfx_dir.mkdir(parents=True)
+
+    # Tạo 1 file BGM quirky (bị chặn) và 0 file drama -> phải fallback FFmpeg dark ambient
+    quirky_wav = music_dir / "quirky-comic.wav"
+    clean_sfx = sfx_dir / "deep-bass-drop.wav"
+    comedy_sfx = sfx_dir / "cartoon-bonk-laugh.wav"
+    for p, freq in ((quirky_wav, 660), (clean_sfx, 80), (comedy_sfx, 880)):
+        run_ffmpeg_low_prio(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency={freq}:sample_rate=44100:duration=1.2",
+                "-c:a",
+                "pcm_s16le",
+                str(p),
+            ],
+            timeout=20.0,
+        )
+    (music_dir / "index.json").write_text(
+        json.dumps(
+            [{"file": "quirky-comic.wav", "title": "Quirky Comic", "moods": ["quirky", "comic"]}]
+        ),
+        encoding="utf-8",
+    )
+    (sfx_dir / "index.json").write_text(
+        json.dumps(
+            [
+                {
+                    "file": "cartoon-bonk-laugh.wav",
+                    "title": "Drama Boom Comedy",
+                    "moods": ["comedy", "cartoon"],
+                },
+                {
+                    "file": "deep-bass-drop.wav",
+                    "title": "Deep Bass Drop",
+                    "moods": ["bass", "drop", "dramatic"],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    src_mp4 = tmp_path / "source.mp4"
+    _make_synthetic_av_clip(src_mp4, duration_s=3.0)
+    vo = tmp_path / "vo.wav"
+    write_fallback_speech_wav_atomic(
+        vo, "Kiểm tra âm thanh drama.", sample_rate=24000, audible=True
+    )
+
+    plan = TimeLockPlan(
+        source_duration_sec=3.0,
+        total_duration_sec=2.4,
+        beats=[
+            LockedBeat(
+                beat_id="b01",
+                beat_index=0,
+                beat_role="build",
+                intensity=2,
+                timeline_start=0.0,
+                timeline_end=1.2,
+                duration_sec=1.2,
+                orig_src_start=0.0,
+                orig_src_end=1.2,
+                eff_src_start=0.0,
+                eff_src_end=1.2,
+                voice="Đoạn nhẹ không kích SFX.",
+                voice_wav_path=vo,
+                voice_dur_sec=0.8,
+                impact_fx="none",
+                sfx_query="cartoon bonk",
+            ),
+            LockedBeat(
+                beat_id="b02",
+                beat_index=1,
+                beat_role="impact",
+                intensity=5,
+                timeline_start=1.2,
+                timeline_end=2.4,
+                duration_sec=1.2,
+                orig_src_start=1.2,
+                orig_src_end=2.4,
+                eff_src_start=1.2,
+                eff_src_end=2.4,
+                voice="Điểm nhấn mạnh.",
+                voice_wav_path=vo,
+                voice_dur_sec=0.8,
+                impact_fx="punch_zoom_shake",
+                sfx_query="comedy laugh",
+            ),
+        ],
+    )
+
+    audit: dict[str, list[str]] = {}
+    bdir1 = tmp_path / "bdir_ambient"
+    build_viralls_master_audio(
+        plan,
+        src_mp4,
+        bdir1,
+        music_mood="kich_tinh",
+        narrative_tone="shock_twist",
+        library_dir=lib,
+        workspace_dir=tmp_path / "ws1",
+        audit_out=audit,
+    )
+    assert audit["bgm"] == ["__ffmpeg_dark_ambient__"]
+    assert "quirky-comic.wav" not in audit["bgm"]
+    assert audit["sfx"] == ["deep-bass-drop.wav"]
+    assert (bdir1 / "viralls_bgm.wav").is_file()
+
+    # Thêm 1 file drama vào library/music -> phải chọn đúng file drama, tuyệt đối không lấy quirky
+    drama_wav = music_dir / "dark-tension-drama.wav"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=110:sample_rate=44100:duration=3.5",
+            "-c:a",
+            "pcm_s16le",
+            str(drama_wav),
+        ],
+        timeout=20.0,
+    )
+    audit2: dict[str, list[str]] = {}
+    build_viralls_master_audio(
+        plan,
+        src_mp4,
+        tmp_path / "bdir_drama",
+        music_mood="kich_tinh",
+        narrative_tone="shock_twist",
+        library_dir=lib,
+        workspace_dir=tmp_path / "ws2",
+        audit_out=audit2,
+    )
+    assert audit2["bgm"] == ["dark-tension-drama.wav"]
