@@ -1616,6 +1616,9 @@ export const vi = {
     },
     extractedSegmentsBadge: (count: number, totalMmss: string) =>
       `Đã trích ${count} khúc từ video ${totalMmss}`,
+    bannedShotsBadge: (count: number) => `Đang ẩn ${count} shot host`,
+    unblockShotsBtn: 'Bỏ chặn shot',
+    unblockShotsOk: 'Đã bỏ chặn toàn bộ shot bị gắn cờ',
     impactFxLabels: {
       none: 'Không',
       slow_push_in: 'Zoom chậm',

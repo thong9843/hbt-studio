@@ -7,7 +7,16 @@ from pathlib import Path
 
 from hbt.postv.voice import SynthItem, VoiceInfo, VoiceStatus
 from hbt.shared.audio_utils import write_fallback_speech_wav_atomic
-from hbt.viralls.models import SelectedSegment, ShotInfo, VirallsBeat
+from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
+from hbt.viralls.models import (
+    SelectedSegment,
+    ShotInfo,
+    SourceMeta,
+    VirallsBeat,
+    VirallsProject,
+    VirallsStyle,
+)
+from hbt.viralls.preflight import run_viralls_preflight
 from hbt.viralls.timelock import (
     BEAT_BREATH_PAD_S,
     EXTENDED_SPEED_FLOOR,
@@ -15,6 +24,9 @@ from hbt.viralls.timelock import (
     LAST_BEAT_TAIL_PAD_S,
     SLOW_MO_MAX_SPEED,
     SLOW_MO_TARGET_SPEED,
+    LockedBeat,
+    ShotClip,
+    TimeLockPlan,
     build_timelock_plan,
     synthesize_viralls_beats,
 )
@@ -259,3 +271,73 @@ def test_v51_timelock_zero_banned_overlap_and_multishot_zoom_lock() -> None:
     for c in b1.shot_clips:
         ov = max(0.0, min(c.src_end, 5.0) - max(c.src_start, 2.0))
         assert ov == 0.0
+
+
+def test_v52_preflight_passes_when_shot_clips_jump_over_banned_shot(tmp_path: Path) -> None:
+    clip = tmp_path / "build" / "source.mp4"
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x568:rate=15:duration=12.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        timeout=30.0,
+    )
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=5.0, mid=2.5),
+        ShotInfo(shot_id="S02", start=5.0, end=8.0, mid=6.5),  # BANNED
+        ShotInfo(shot_id="S03", start=8.0, end=12.0, mid=10.0),
+    ]
+    proj = VirallsProject(
+        slug="jump-over-banned",
+        source=SourceMeta(duration_sec=12.0, shots=shots, banned_shot_ids=["S02"]),
+        style=VirallsStyle(credit_label="Credit: @demo"),
+        beats=[
+            VirallsBeat(
+                id="b01",
+                beat_role="build",
+                intensity=3,
+                shot_ids=["S01", "S03"],
+                src_start=0.0,
+                src_end=12.0,
+                voice="Nhảy qua shot cấm bằng 2 ShotClip sạch.",
+            )
+        ],
+    )
+    # Dải bao eff [0..12] đi qua S02 [5..8], nhưng shot_clips chỉ dùng S01 & S03
+    plan = TimeLockPlan(
+        source_duration_sec=12.0,
+        total_duration_sec=5.0,
+        beats=[
+            LockedBeat(
+                beat_id="b01",
+                beat_index=0,
+                timeline_start=0.0,
+                timeline_end=5.0,
+                duration_sec=5.0,
+                orig_src_start=0.0,
+                orig_src_end=12.0,
+                eff_src_start=0.0,
+                eff_src_end=12.0,
+                shot_ids=["S01", "S03"],
+                shot_clips=[
+                    ShotClip(shot_id="S01", src_start=0.0, src_end=5.0, timeline_dur=2.5),
+                    ShotClip(shot_id="S03", src_start=8.0, src_end=12.0, timeline_dur=2.5),
+                ],
+                is_single_shot=False,
+            )
+        ],
+    )
+    rep = run_viralls_preflight(proj, clip, plan, out_dir=tmp_path)
+    assert rep.ok is True
+    assert not any(i.code == "BANNED_SHOT_OVERLAP" for i in rep.issues)

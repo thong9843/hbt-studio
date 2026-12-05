@@ -453,4 +453,63 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     await user.click(storyBtns[storyBtns.length - 1]);
     expect(storyBtns[storyBtns.length - 1]).toHaveAttribute('aria-pressed', 'true');
   });
+
+  it('shows banned shot badge + 1-click unblock button and scrollable preflight issues box (V5.2)', async () => {
+    const user = userEvent.setup();
+    const overBanned = structuredClone(demoDetail);
+    const nineBanned = ['S05', 'S06', 'S07', 'S08', 'S09', 'S10', 'S11', 'S12', 'S13'];
+    (overBanned.project.source as Record<string, unknown>).banned_shot_ids = nineBanned;
+
+    const cleared = structuredClone(demoDetail);
+    (cleared.project.source as Record<string, unknown>).banned_shot_ids = [];
+
+    let capturedPutBody: Record<string, unknown> | null = null;
+    stubFetch(
+      baseRoutes({
+        'GET /api/viralls/projects/demo-viralls': overBanned,
+        'POST /api/viralls/projects/demo-viralls/preflight': {
+          ok: true,
+          issues: [
+            {
+              level: 'warn',
+              code: 'BANNED_SHOT_OVERLAP',
+              beat_id: 'b01',
+              message: 'b01 chạm shot S05, S06',
+            },
+          ],
+          storyboard_url: '/api/viralls/projects/demo-viralls/file/preflight_contact_sheet.jpg',
+          elapsed_ms: 42,
+          beat_count: 2,
+          total_duration_sec: 12.0,
+        },
+        'PUT /api/viralls/projects/demo-viralls': (_url: string, init?: RequestInit) => {
+          capturedPutBody = JSON.parse(String(init?.body ?? '{}'));
+          return jsonResp(cleared);
+        },
+      }),
+    );
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/viralls" element={<VirallsPage />} />
+      </Routes>,
+      '/viralls?slug=demo-viralls',
+    );
+
+    const bannedBar = await screen.findByTestId('viralls-banned-shots-bar');
+    expect(bannedBar).toHaveTextContent('Đang ẩn 9 shot host');
+
+    await user.click(screen.getByRole('button', { name: 'Kiểm tra Preflight' }));
+    const issuesList = await screen.findByTestId('viralls-preflight-issues');
+    expect(issuesList).toHaveClass('max-h-48', 'overflow-y-auto');
+    expect(issuesList).toHaveTextContent('b01 chạm shot S05, S06');
+
+    await user.click(within(bannedBar).getByRole('button', { name: 'Bỏ chặn shot' }));
+    expect(capturedPutBody).not.toBeNull();
+    expect(
+      ((capturedPutBody as Record<string, unknown> | null)?.source as Record<string, unknown>)
+        ?.banned_shot_ids,
+    ).toEqual([]);
+    expect(screen.queryByTestId('viralls-banned-shots-bar')).not.toBeInTheDocument();
+  });
 });

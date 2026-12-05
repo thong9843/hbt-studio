@@ -292,12 +292,12 @@ def _is_junk_transition_tile(tile: Image.Image) -> bool:
     if arr.size == 0:
         return True
     std_val = float(arr.std())
-    if std_val < 18.0:
+    if std_val < 8.0:
         return True
     r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
     white_ratio = float(np.mean((r > 232) & (g > 232) & (b > 232)))
     red_ratio = float(np.mean((r > 180) & (g < 45) & (b < 45)))
-    if (white_ratio > 0.78 or red_ratio > 0.72) and std_val < 48.0:
+    if (white_ratio > 0.88 or red_ratio > 0.85) and std_val < 22.0:
         return True
     return False
 
@@ -465,6 +465,61 @@ def _deduplicate_beat_windows(beats: list[VirallsBeat], duration_sec: float) -> 
         best_e = round(min(dur, best_s + span), 2)
         out.append(b.model_copy(update={"src_start": best_s, "src_end": best_e}))
     return out
+
+
+BAN_CAP_MAX_SHOT_RATIO = 0.55
+BAN_CAP_MIN_CLEAN_DURATION_RATIO = 0.40
+
+
+def apply_banned_shot_cap(
+    shots: Sequence[ShotInfo],
+    ai_banned_shot_ids: Sequence[str],
+    *,
+    auto_banned_shot_ids: Sequence[str] = (),
+    duration_sec: float = 0.0,
+) -> list[str]:
+    """Giữ ổn định vùng sạch: xả bớt shot cấm do AI gắn quá tay nếu thiếu cảnh sạch."""
+    valid_ids = {s.shot_id.upper() for s in shots}
+    norm_auto = list(
+        dict.fromkeys(
+            str(x).strip().upper()
+            for x in auto_banned_shot_ids
+            if str(x).strip() and (not valid_ids or str(x).strip().upper() in valid_ids)
+        )
+    )
+    norm_ai = list(
+        dict.fromkeys(
+            str(x).strip().upper()
+            for x in ai_banned_shot_ids
+            if str(x).strip() and (not valid_ids or str(x).strip().upper() in valid_ids)
+        )
+    )
+    combined = list(dict.fromkeys([*norm_auto, *norm_ai]))
+    if not combined or not shots:
+        return combined
+
+    total_shots = len(shots)
+    banned_set = set(combined)
+    shot_ratio = len(banned_set) / total_shots
+    total_dur = (
+        float(duration_sec) if duration_sec > 0.0 else sum(max(0.0, s.end - s.start) for s in shots)
+    )
+    clean_dur = sum(max(0.0, s.end - s.start) for s in shots if s.shot_id.upper() not in banned_set)
+    clean_ratio = (clean_dur / total_dur) if total_dur > 0.0 else 1.0
+
+    if shot_ratio > BAN_CAP_MAX_SHOT_RATIO or clean_ratio < BAN_CAP_MIN_CLEAN_DURATION_RATIO:
+        kept = norm_auto if len(norm_auto) < total_shots else []
+        logger.warning(
+            "Ban Cap kích hoạt: %.0f%% shot (%d/%d) bị gắn cấm, chỉ còn %.0f%% thời lượng sạch "
+            "— xả bớt shot AI gắn quá tay, giữ lại %d shot rác đơn sắc.",
+            shot_ratio * 100.0,
+            len(banned_set),
+            total_shots,
+            clean_ratio * 100.0,
+            len(kept),
+        )
+        return kept
+    return combined
 
 
 def _enforce_shot_audit_and_zoom_lock(
@@ -664,7 +719,8 @@ def sanitize_viralls_beats(
         return [], ""
 
     if shots:
-        cleaned = _enforce_shot_audit_and_zoom_lock(cleaned, shots, banned_shot_ids)
+        effective_banned = apply_banned_shot_cap(shots, banned_shot_ids, duration_sec=dur)
+        cleaned = _enforce_shot_audit_and_zoom_lock(cleaned, shots, effective_banned)
     else:
         cleaned = _deduplicate_beat_windows(cleaned, dur)
     max_five, max_freeze = pacing_budget_for_beats(len(cleaned), target_duration_preset)
@@ -1027,13 +1083,14 @@ def _call_gemini_vision_director(
         f"{callout_guide}\n\n"
         "LUẬT CỨNG BẮT BUỘC (VI PHẠM SẼ BỊ TỪ CHỐI):\n"
         "1. AUDIT SHOT CẤM (`banned_shot_ids`): Soi TẤT CẢ các ô `[Sxx]` trên MỌI trang ảnh!\n"
-        "   - CẤM (`banned_shot_ids`) MỌI shot quay mặt người dẫn / YouTuber kênh gốc ngồi "
-        "trong phòng thu / trước micro / trước tủ kệ mô hình xe (Ferrari, mô hình trên kệ...) "
-        "HOẶC mọi khung chuyển cảnh đơn sắc (màn hình đỏ, màn hình đen, trang chữ nền trắng) "
-        "hoặc người cầm micro phỏng vấn trong phòng kín.\n"
-        "   - CHỈ ĐỂ LẠI shot quay nhân vật câu chuyện thật ngoài xưởng/bên xe (chủ xe, CEO, thợ), "
-        "ảnh siêu xe, màn hình báo lỗi, vũng dầu rò rỉ!\n"
-        "   - Nếu phân vân mặt host/studio vs nhân vật thật -> ĐƯA VÀO `banned_shot_ids`.\n"
+        "   - CHỈ gắn cờ cấm (`banned_shot_ids`) cho: (a) host / YouTuber phòng thu ngồi "
+        "bình luận chen ngang trước micro hoặc kệ đồ trên video tổng hợp dài, HOẶC "
+        "(b) khung chuyển cảnh đen/trắng/đơn sắc rác không có nội dung.\n"
+        "   - CẤM TUYỆT ĐỐI gắn cờ cấm cho nhân vật chính đang diễn ra câu chuyện trong clip "
+        "(người tham gia thử thách, nhân vật phỏng vấn, người đang ăn uống/nói chuyện/"
+        "tương tác trên clip ngắn TikTok/Shorts/Reels).\n"
+        "   - Nếu clip ngắn chỉ có nhân vật câu chuyện và không có host phòng thu -> đặt "
+        '`"banned_shot_ids": []` (tuyệt đối không cấm quá 50% tổng số shot).\n'
         "2. PHÂN BỔ ĐỀU TOÀN BỘ PHÂN ĐOẠN & KHÔNG TRÙNG SHOT: Rải đều beat đi qua "
         "ĐỦ MỌI phân đoạn sạch (Mở đầu + Giữa clip + Đấu khẩu CEO + Cao trào cuối), "
         "CẤM dồn hết beat đầu vào 15s đầu! Mỗi beat chỉ chọn `shot_ids` KHÔNG nằm trong "
@@ -1309,21 +1366,11 @@ def generate_viralls_script(
             source_meta, duration_sec, tone, callout_reveal_mode=callout_reveal_mode
         )
 
-    banned_ids = list(
-        dict.fromkeys(
-            [
-                *[
-                    str(x).strip().upper()
-                    for x in (cs_meta.auto_banned_shot_ids or [])
-                    if str(x).strip()
-                ],
-                *[
-                    str(x).strip().upper()
-                    for x in (raw_script.get("banned_shot_ids") or [])
-                    if str(x).strip()
-                ],
-            ]
-        )
+    banned_ids = apply_banned_shot_cap(
+        shots,
+        raw_script.get("banned_shot_ids") or (),
+        auto_banned_shot_ids=cs_meta.auto_banned_shot_ids or (),
+        duration_sec=duration_sec,
     )
     raw_beats = raw_script.get("beats") or []
     sanitized, resolved_hero = sanitize_viralls_beats(

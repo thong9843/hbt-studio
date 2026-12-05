@@ -8,7 +8,14 @@ from pathlib import Path
 from hbt.postv.voice import SynthItem, VoiceInfo, VoiceStatus
 from hbt.shared.audio_utils import write_fallback_speech_wav_atomic
 from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, probe_media_info, run_ffmpeg_low_prio
-from hbt.viralls.models import ScriptMeta, SourceMeta, VirallsBeat, VirallsProject, VirallsStyle
+from hbt.viralls.models import (
+    ScriptMeta,
+    ShotInfo,
+    SourceMeta,
+    VirallsBeat,
+    VirallsProject,
+    VirallsStyle,
+)
 from hbt.viralls.preflight import run_viralls_preflight
 from hbt.viralls.render import build_viralls_master_audio, render_viralls
 from hbt.viralls.storage import save_viralls_project
@@ -500,3 +507,78 @@ def test_v51_strict_drama_bgm_and_sfx_filter(tmp_path: Path) -> None:
         audit_out=audit2,
     )
     assert audit2["bgm"] == ["dark-tension-drama.wav"]
+
+
+def test_v52_legacy_overbanned_project_warns_compactly_and_renders(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    lib = tmp_path / "library"
+    lib.mkdir(parents=True, exist_ok=True)
+    pdir = ws / "viralls" / "legacy-overbanned"
+    src_mp4 = pdir / "build" / "source.mp4"
+    _make_synthetic_av_clip(src_mp4, duration_s=4.0)
+
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=1.0, mid=0.5),
+        ShotInfo(shot_id="S02", start=1.0, end=2.0, mid=1.5),
+        ShotInfo(shot_id="S03", start=2.0, end=3.0, mid=2.5),
+        ShotInfo(shot_id="S04", start=3.0, end=4.0, mid=3.5),
+    ]
+    # Tái hiện dự án cũ đã lưu toàn bộ shot vào banned_shot_ids -> timelock fallback chạm shot cấm
+    proj = VirallsProject(
+        slug="legacy-overbanned",
+        source=SourceMeta(
+            url="https://youtube.com/watch?v=cchd4jswies",
+            duration_sec=4.0,
+            channel_handle="@CHAM_VIBE",
+            shots=shots,
+            banned_shot_ids=["S01", "S02", "S03", "S04"],
+        ),
+        style=VirallsStyle(
+            headline_text="DỰ ÁN CŨ BỊ BAN HẾT SHOT",
+            credit_label="Credit: @CHAM_VIBE",
+            include_outro=False,
+        ),
+        beats=[
+            VirallsBeat(
+                id="b01",
+                beat_role="hook",
+                intensity=4,
+                shot_ids=["S01", "S02"],
+                src_start=0.0,
+                src_end=2.0,
+                voice="Mở đầu đoạn một.",
+                impact_fx="none",
+            ),
+            VirallsBeat(
+                id="b02",
+                beat_role="payoff",
+                intensity=3,
+                shot_ids=["S03", "S04"],
+                src_start=2.0,
+                src_end=4.0,
+                voice="Kết thúc đoạn hai.",
+                impact_fx="none",
+            ),
+        ],
+    )
+    save_viralls_project(ws, proj)
+
+    rep = run_viralls_preflight(proj, src_mp4, out_dir=pdir)
+    assert rep.ok is True
+    banned_issues = [i for i in rep.issues if i.code == "BANNED_SHOT_OVERLAP"]
+    assert len(banned_issues) == 2  # Tối đa 1 dòng cảnh báo cho mỗi beat
+    assert all(i.level == "warn" for i in banned_issues)
+    assert banned_issues[0].message == "b01 chạm shot S01, S02"
+    assert banned_issues[1].message == "b02 chạm shot S03, S04"
+
+    res = render_viralls(
+        proj,
+        pdir,
+        mode="preview",
+        voice_provider=_MockVoiceProvider(),
+        library_dir=lib,
+        workspace_dir=ws,
+        require_whisper=False,
+    )
+    assert res.output_path.is_file()
+    assert any("chạm shot" in w for w in res.warnings)

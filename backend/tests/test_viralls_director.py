@@ -6,14 +6,18 @@ import json
 from pathlib import Path
 
 import httpx
+import numpy as np
 from PIL import Image
 
 from hbt.shared.asset_director.models import PacingPolicy
 from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
 from hbt.viralls.ingest import fetch_reference_snippets
-from hbt.viralls.models import ShotInfo, SourceMeta
+from hbt.viralls.models import ShotInfo, SourceMeta, VirallsProject, VirallsStyle
+from hbt.viralls.preflight import run_viralls_preflight
 from hbt.viralls.vision_director import (
+    _is_junk_transition_tile,
     _offline_fallback_script,
+    apply_banned_shot_cap,
     extract_shot_contact_sheet,
     extract_timestamped_contact_sheet,
     generate_viralls_script,
@@ -564,3 +568,143 @@ def test_v51_shot_contact_sheet_banned_exclusion_and_single_shot_zoom_lock(
     assert cleaned[0].impact_fx == "slow_push_in" and cleaned[0].focus_shot_id == "S01"
     assert cleaned[1].impact_fx == "none"
     assert cleaned[3].impact_fx == "none"
+
+
+def test_v52_ban_cap_junk_threshold_and_banned_beat_remap(tmp_path: Path) -> None:
+    # 1. Ngưỡng _is_junk_transition_tile: đen đặc -> True, cảnh tối thực tế (std ~12) -> False
+    pure_black = Image.new("RGB", (64, 64), (4, 4, 4))
+    solid_white = Image.new("RGB", (64, 64), (248, 248, 248))
+    rng = np.random.default_rng(7)
+    dark_real_arr = np.clip(rng.normal(28.0, 12.0, (64, 64, 3)), 0, 255).astype(np.uint8)
+    dark_real = Image.fromarray(dark_real_arr, mode="RGB")
+    assert _is_junk_transition_tile(pure_black) is True
+    assert _is_junk_transition_tile(solid_white) is True
+    assert _is_junk_transition_tile(dark_real) is False
+
+    # 2. Ban Cap: 13 shots (24.45s) bị AI ban 9/13 shot S05..S13 (>55%) -> xả AI ban, giữ auto-junk
+    shots_13 = [
+        ShotInfo(
+            shot_id=f"S{i + 1:02d}",
+            start=round(i * 1.88, 2),
+            end=round(24.45 if i == 12 else (i + 1) * 1.88, 2),
+            mid=round((i + 0.5) * 1.88, 2),
+        )
+        for i in range(13)
+    ]
+    capped_13 = apply_banned_shot_cap(
+        shots_13,
+        [f"S{i:02d}" for i in range(5, 14)],
+        auto_banned_shot_ids=["S01"],
+        duration_sec=24.45,
+    )
+    assert capped_13 == ["S01"]
+
+    # Ban Cap theo thời lượng sạch < 40% (2/5 shot = 40%, nhưng chiếm 68% thời lượng)
+    shots_5 = [
+        ShotInfo(shot_id="S01", start=0.0, end=7.0, mid=3.5),
+        ShotInfo(shot_id="S02", start=7.0, end=14.0, mid=10.5),
+        ShotInfo(shot_id="S03", start=14.0, end=16.0, mid=15.0),
+        ShotInfo(shot_id="S04", start=16.0, end=18.0, mid=17.0),
+        ShotInfo(shot_id="S05", start=18.0, end=20.0, mid=19.0),
+    ]
+    assert apply_banned_shot_cap(shots_5, ["S01", "S02"], duration_sec=20.0) == []
+
+    # 3. generate_viralls_script bị AI trả về S05..S13 (9/13) -> xả ban & Preflight pass 0 lỗi
+    clip = tmp_path / "build" / "source.mp4"
+    _make_synthetic_clip(clip, duration_s=24.5)
+    cs_path = tmp_path / "contact_sheet.jpg"
+    Image.new("RGB", (640, 360), (45, 55, 65)).save(cs_path)
+
+    def overban_handler(_request: httpx.Request) -> httpx.Response:
+        beats_payload = [
+            {
+                "id": f"b{i + 1:02d}",
+                "beat_role": "hook" if i == 0 else ("payoff" if i == 5 else "build"),
+                "intensity": 4 if i in (0, 5) else 3,
+                "shot_ids": [f"S{i + 5:02d}"],
+                "src_start": shots_13[i + 4].start,
+                "src_end": shots_13[i + 4].end,
+                "voice": f"Lời dẫn câu chuyện đoạn {i + 1}.",
+                "orig_audio_mode": "mute",
+                "impact_fx": "none",
+            }
+            for i in range(6)
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "banned_shot_ids": [f"S{i:02d}" for i in range(5, 14)],
+                                            "headline_text": "CHUYỆN THỬ THÁCH ĐỜI THƯỜNG",
+                                            "thumbnail_hook": "CÚ LẬT BẤT NGỜ",
+                                            "hero_beat_id": "b01",
+                                            "beats": beats_payload,
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    src_meta = SourceMeta(
+        url="https://youtube.com/watch?v=cchd4jswies",
+        duration_sec=24.45,
+        shots=shots_13,
+        source_has_speech=True,
+    )
+    res = generate_viralls_script(
+        clip,
+        src_meta,
+        reuse_existing_contact_sheet=True,
+        contact_sheet_path=cs_path,
+        target_duration_preset="short_45s",
+        api_key="AIzaSyTestKey123456789012345678901234",
+        transport=httpx.MockTransport(overban_handler),
+        allow_offline_fallback=False,
+    )
+    assert res.banned_shot_ids == []
+    proj = VirallsProject(
+        slug="overban-short",
+        source=src_meta.model_copy(update={"banned_shot_ids": res.banned_shot_ids}),
+        style=VirallsStyle(credit_label="Credit: @CHAM_VIBE"),
+        beats=res.beats,
+    )
+    rep = run_viralls_preflight(proj, clip, out_dir=tmp_path)
+    assert rep.ok is True
+    assert not any(i.code == "BANNED_SHOT_OVERLAP" for i in rep.issues)
+
+    # 4. sanitize_viralls_beats tự remap beat có [src_start, src_end] nằm trọn trong shot cấm hợp lệ
+    remapped, _ = sanitize_viralls_beats(
+        [
+            {
+                "id": "b01",
+                "beat_role": "hook",
+                "intensity": 3,
+                "src_start": 0.2,
+                "src_end": 6.8,
+                "voice": "Đoạn nằm trọn trong shot cấm S01.",
+            },
+            {
+                "id": "b02",
+                "beat_role": "payoff",
+                "intensity": 3,
+                "src_start": 16.0,
+                "src_end": 18.0,
+                "voice": "Đoạn kết sạch.",
+            },
+        ],
+        duration_sec=20.0,
+        shots=shots_5,
+        banned_shot_ids=["S01"],
+    )
+    assert "S01" not in remapped[0].shot_ids
+    assert remapped[0].src_start >= 7.0

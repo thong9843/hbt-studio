@@ -318,6 +318,23 @@ export function VirallsPage() {
     onError: (err) => toast.error(err),
   });
 
+  const unblockShotsMut = useMutation({
+    mutationFn: () => {
+      if (!draft) throw new Error('Chưa chọn dự án');
+      return api.saveVirallsProject(draft.slug, {
+        source: { ...draft.source, banned_shot_ids: [] },
+      });
+    },
+    onSuccess: (res) => {
+      queryClient.setQueryData(['viralls-project', res.project.slug], res);
+      setDraft((prev) => (prev ? { ...prev, source: res.project.source } : res.project));
+      setPreflightReport(null);
+      void queryClient.invalidateQueries({ queryKey: ['viralls-projects'] });
+      toast.info(T.unblockShotsOk);
+    },
+    onError: (err) => toast.error(err),
+  });
+
   const preflightMut = useMutation({
     mutationFn: async () => {
       if (!draft) throw new Error('Chưa chọn dự án');
@@ -750,6 +767,25 @@ export function VirallsPage() {
                           ),
                         )}
                       </Badge>
+                    )}
+                    {(draft.source.banned_shot_ids?.length ?? 0) > 0 && (
+                      <span
+                        data-testid="viralls-banned-shots-bar"
+                        className="inline-flex items-center gap-1.5"
+                      >
+                        <Badge tone="neutral">
+                          {T.bannedShotsBadge(draft.source.banned_shot_ids!.length)}
+                        </Badge>
+                        <Button
+                          tone="soft"
+                          size="sm"
+                          busy={unblockShotsMut.isPending}
+                          disabled={unblockShotsMut.isPending}
+                          onClick={() => unblockShotsMut.mutate()}
+                        >
+                          {T.unblockShotsBtn}
+                        </Button>
+                      </span>
                     )}
                   </div>
 
@@ -1230,7 +1266,10 @@ export function VirallsPage() {
                         </span>
                       </div>
                       {preflightReport.issues.length > 0 && (
-                        <ul className="space-y-1.5">
+                        <ul
+                          data-testid="viralls-preflight-issues"
+                          className="max-h-48 space-y-1.5 overflow-y-auto pr-1"
+                        >
                           {preflightReport.issues.map((iss, idx) => (
                             <li
                               key={`${iss.code}-${idx}`}

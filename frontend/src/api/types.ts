@@ -1225,6 +1225,9 @@ export interface VirallsSourceMeta {
   section_start?: number | null;
   section_end?: number | null;
   selected_segments?: VirallsSelectedSegment[];
+  shots?: Array<{ shot_id: string; start: number; end: number; mid: number }>;
+  banned_shot_ids?: string[];
+  climax_facts?: string[];
   auto_cleanup_source: boolean;
   transcript?: string;
   source_has_speech?: boolean;

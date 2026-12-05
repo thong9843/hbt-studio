@@ -319,9 +319,15 @@ def run_viralls_preflight(
         dur = item.duration_sec if plan is not None else max(0.0, eff_e - eff_s)  # type: ignore[union-attr]
         total_dur += dur
 
-        clips = list(getattr(item, "shot_clips", None) or []) if plan is not None else []
+        clips = (
+            list(getattr(item, "shot_clips", None) or getattr(item, "clips", None) or [])
+            if plan is not None
+            else []
+        )
         intervals = [(c.src_start, c.src_end) for c in clips] if clips else [(eff_s, eff_e)]
 
+        hit_banned: list[str] = []
+        hit_seen: set[str] = set()
         for cs, ce in intervals:
             if src_dur > 0.0 and (cs < 0.0 or ce > src_dur + 0.05 or ce <= cs):
                 issues.append(
@@ -333,17 +339,18 @@ def run_viralls_preflight(
                     )
                 )
             for bs_s, bs_e, bs_id in banned_intervals:
-                if min(ce, bs_e) - max(cs, bs_s) > 0.02:
-                    issues.append(
-                        PreflightIssue(
-                            level="error",
-                            code="BANNED_SHOT_OVERLAP",
-                            beat_id=bid,
-                            message=(
-                                f"Khoảng cắt [{cs:.2f}, {ce:.2f}] chồng lấn vào shot cấm {bs_id}."
-                            ),
-                        )
-                    )
+                if min(ce, bs_e) - max(cs, bs_s) > 0.02 and bs_id not in hit_seen:
+                    hit_seen.add(bs_id)
+                    hit_banned.append(bs_id)
+        if hit_banned:
+            issues.append(
+                PreflightIssue(
+                    level="warn",
+                    code="BANNED_SHOT_OVERLAP",
+                    beat_id=bid,
+                    message=f"{bid} chạm shot {', '.join(hit_banned)}",
+                )
+            )
         if dur < 0.8:
             issues.append(
                 PreflightIssue(
