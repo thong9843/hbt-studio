@@ -40,6 +40,20 @@ RED_CALLOUT_HEX = (239, 68, 68)  # #EF4444
 GOLD_ACCENT_HEX = (250, 204, 21)  # #FACC15
 BRAND_DARK_HEX = (11, 13, 18)  # #0B0D12
 BRAND_RED_HEX = (217, 35, 46)  # #D9232E
+CROSS_DISSOLVE_S = 0.18
+
+
+def blend_cross_dissolve_rgb(frame_a: np.ndarray, frame_b: np.ndarray, alpha: float) -> np.ndarray:
+    """Trộn chuyển cảnh cross-dissolve bằng fixed-point NumPy (O(1) RAM)."""
+    a_clamped = max(0.0, min(1.0, float(alpha)))
+    w1 = int(round(a_clamped * 256.0))
+    w0 = 256 - w1
+    if w1 <= 0:
+        return frame_a
+    if w1 >= 256:
+        return frame_b
+    blended = (frame_a.astype(np.uint16) * w0 + frame_b.astype(np.uint16) * w1) >> 8
+    return blended.astype(np.uint8)
 
 
 @dataclass(frozen=True)
@@ -762,7 +776,7 @@ def compute_effect_transform(
         dt = local_t - impact_t
         settle_s = 0.42
         u = min(1.0, dt / settle_s)
-        ease_out = 1.0 - (1.0 - u) ** 3
+        ease_out = 0.5 - 0.5 * math.cos(math.pi * u)
         scale = 1.32 - 0.14 * ease_out  # 1.32 -> 1.18
         frame_after = int(round(dt * max(1, fps)))
         dx = dy = 0
@@ -775,7 +789,8 @@ def compute_effect_transform(
 
     if impact_fx == "freeze_red_callout":
         if not is_frozen:
-            return (round(1.0 + 0.08 * p, 4), 0, 0, 0.15, 0.0)
+            ease = 0.5 - 0.5 * math.cos(math.pi * p)
+            return (round(1.0 + 0.08 * ease, 4), 0, 0, 0.15, 0.0)
         frame_in_freeze = int(round(max(0.0, freeze_elapsed_s) * max(1, fps)))
         flash = 0.0
         if frame_in_freeze == 0:
@@ -787,7 +802,8 @@ def compute_effect_transform(
         return (1.18, 0, 0, 0.38, flash)
 
     if impact_fx == "slow_mo_twist":
-        return (round(1.0 + 0.12 * p, 4), 0, 0, round(0.18 + 0.32 * p, 3), 0.0)
+        ease = 0.5 - 0.5 * math.cos(math.pi * p)
+        return (round(1.0 + 0.12 * ease, 4), 0, 0, round(0.18 + 0.32 * ease, 3), 0.0)
 
     return (1.0, 0, 0, 0.0, 0.0)
 
@@ -1047,6 +1063,9 @@ def render_viralls_video_stream(
     )
 
     emitted_frames = 0
+    prev_stage_rgb: np.ndarray | None = None
+    last_shot_key: str | None = None
+    dissolve_max_frames = max(2, int(round(CROSS_DISSOLVE_S * fps)))
     try:
         assert enc_proc.stdin is not None
         for beat in plan.beats:
@@ -1101,9 +1120,16 @@ def render_viralls_video_stream(
             beat_f_idx = 0
             frozen_rgb: np.ndarray | None = None
 
-            for clip, clip_frames in zip(clips, clip_frame_counts, strict=True):
+            for clip_idx, (clip, clip_frames) in enumerate(
+                zip(clips, clip_frame_counts, strict=True)
+            ):
                 if clip_frames <= 0:
                     continue
+                shot_key = clip.shot_id or f"{beat.beat_id}_{clip_idx}"
+                do_dissolve = prev_stage_rgb is not None and shot_key != last_shot_key
+                dissolve_len = min(clip_frames // 2, dissolve_max_frames) if do_dissolve else 0
+                last_clip_stage_rgb: np.ndarray | None = None
+
                 clip_span = max(0.1, clip.src_end - clip.src_start)
                 dec_cmd = [
                     ffmpeg_exe(),
@@ -1145,7 +1171,7 @@ def render_viralls_video_stream(
 
                 try:
                     assert dec_proc.stdout is not None
-                    for _local_cf in range(clip_frames):
+                    for local_cf in range(clip_frames):
                         f_idx = beat_f_idx
                         in_freeze = (
                             freeze_count > 0
@@ -1222,7 +1248,20 @@ def render_viralls_video_stream(
                             frame_img.close()
                             frame_img = drawn_freeze
 
-                        # Phủ nhãn Credit + Tiêu đề 3 tầng + Watermark + Karaoke trong Safe-Zone
+                        stage_arr = np.asarray(frame_img, dtype=np.uint8)
+                        last_clip_stage_rgb = stage_arr
+                        if (
+                            dissolve_len > 0
+                            and local_cf < dissolve_len
+                            and prev_stage_rgb is not None
+                        ):
+                            u = (local_cf + 1) / float(dissolve_len + 1)
+                            alpha = 0.5 - 0.5 * math.cos(math.pi * u)
+                            mixed_arr = blend_cross_dissolve_rgb(prev_stage_rgb, stage_arr, alpha)
+                            frame_img.close()
+                            frame_img = Image.fromarray(mixed_arr, mode="RGB")
+
+                        # Phủ Credit + Tiêu đề 3 tầng + Watermark + Karaoke trong Safe-Zone (0 mờ)
                         frame_img.paste(bank.credit_badge, bank.credit_xy, bank.credit_badge)
                         if bank.smart_blur_headline is not None:
                             frame_img.paste(
@@ -1246,6 +1285,10 @@ def render_viralls_video_stream(
                     if dec_proc.poll() is None:
                         dec_proc.kill()
                     dec_proc.wait()
+
+                if last_clip_stage_rgb is not None:
+                    prev_stage_rgb = last_clip_stage_rgb.copy()
+                last_shot_key = shot_key
 
             emitted_frames += beat_frames
 

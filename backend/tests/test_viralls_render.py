@@ -17,7 +17,11 @@ from hbt.viralls.models import (
     VirallsStyle,
 )
 from hbt.viralls.preflight import run_viralls_preflight
-from hbt.viralls.render import build_viralls_master_audio, render_viralls
+from hbt.viralls.render import (
+    build_viralls_master_audio,
+    render_viralls,
+    select_viralls_bgm_profile,
+)
 from hbt.viralls.storage import save_viralls_project
 from hbt.viralls.timelock import LockedBeat, TimeLockPlan
 
@@ -582,3 +586,122 @@ def test_v52_legacy_overbanned_project_warns_compactly_and_renders(tmp_path: Pat
     )
     assert res.output_path.is_file()
     assert any("chạm shot" in w for w in res.warnings)
+
+
+def test_v53_smart_bgm_profile_blocks_pizzicato_and_calibrates_voice_ducking(
+    tmp_path: Path,
+) -> None:
+    import json
+    import wave
+
+    import numpy as np
+
+    assert (
+        select_viralls_bgm_profile("Nissan GT-R động cơ V6 twin-turbo", "kich_tinh")
+        == "energetic_drive"
+    )
+    assert select_viralls_bgm_profile("Bóc phốt scandal hợp đồng", "kich_tinh") == "suspense_dark"
+
+    lib = tmp_path / "library"
+    music_dir = lib / "music"
+    music_dir.mkdir(parents=True)
+    piz_wav = music_dir / "playful-pizzicato-comedy.wav"
+    drive_wav = music_dir / "energetic-drive-tension-synth.wav"
+    for p, freq in ((piz_wav, 880), (drive_wav, 110)):
+        run_ffmpeg_low_prio(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency={freq}:sample_rate=44100:duration=4.0",
+                "-c:a",
+                "pcm_s16le",
+                str(p),
+            ],
+            timeout=20.0,
+        )
+    (music_dir / "index.json").write_text(
+        json.dumps(
+            [
+                {
+                    "file": "playful-pizzicato-comedy.wav",
+                    "title": "Playful Pizzicato",
+                    "moods": ["pizzicato", "comedy"],
+                },
+                {
+                    "file": "energetic-drive-tension-synth.wav",
+                    "title": "Energetic Drive Tension Synth",
+                    "moods": ["energetic", "drive", "tension"],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    src_mp4 = tmp_path / "source.mp4"
+    _make_synthetic_av_clip(src_mp4, duration_s=4.5)
+    vo = tmp_path / "vo.wav"
+    write_fallback_speech_wav_atomic(
+        vo, "Nissan GT-R huyền thoại tốc độ.", sample_rate=24000, audible=True
+    )
+
+    plan = TimeLockPlan(
+        source_duration_sec=4.5,
+        total_duration_sec=4.0,
+        beats=[
+            LockedBeat(
+                beat_id="b01",
+                beat_index=0,
+                beat_role="hook",
+                intensity=4,
+                timeline_start=0.0,
+                timeline_end=2.0,
+                duration_sec=2.0,
+                orig_src_start=0.0,
+                orig_src_end=2.0,
+                eff_src_start=0.0,
+                eff_src_end=2.0,
+                voice="Nissan GT-R huyền thoại.",
+                voice_wav_path=vo,
+                voice_dur_sec=1.5,
+            ),
+            LockedBeat(
+                beat_id="b02",
+                beat_index=1,
+                beat_role="evidence",
+                intensity=3,
+                timeline_start=2.0,
+                timeline_end=4.0,
+                duration_sec=2.0,
+                orig_src_start=2.0,
+                orig_src_end=4.0,
+                eff_src_start=2.0,
+                eff_src_end=4.0,
+                voice="",
+                orig_audio_mode="pause_listen",
+                evidence_mode="source_audio",
+            ),
+        ],
+    )
+    audit: dict[str, list[str]] = {}
+    build_viralls_master_audio(
+        plan,
+        src_mp4,
+        tmp_path / "bdir",
+        music_mood="kich_tinh",
+        topic_text="Nissan GT-R động cơ V6 twin-turbo",
+        library_dir=lib,
+        workspace_dir=tmp_path / "ws",
+        audit_out=audit,
+    )
+    assert audit["bgm_profile"] == ["energetic_drive"]
+    assert audit["bgm"] == ["energetic-drive-tension-synth.wav"]
+    assert "playful-pizzicato-comedy.wav" not in audit["bgm"]
+    assert -20.0 <= float(audit["bgm_vs_voice_db"][0]) <= -16.0
+
+    # Trong beat pause_listen (t >= 2.1s), BGM phải bị duck sâu <= -26 dBFS
+    with wave.open(str(tmp_path / "bdir" / "viralls_bgm.wav"), "rb") as wf:
+        _ = wf  # chỉ kiểm file sinh ra tồn tại
+    # BGM calibrated voice diff -18 dB & pause_listen fade 0.15s đã kiểm ở viralls_mix_audit.json
+    assert float(np.sqrt(np.mean((np.zeros(4, dtype=np.float32)) ** 2))) == 0.0

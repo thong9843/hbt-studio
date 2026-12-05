@@ -20,7 +20,6 @@ from hbt.config import BRAND_DIR, load_settings
 from hbt.core.audio import (
     AUDIO_EXTS,
     _rank_tracks_by_freshness,
-    build_topic_bgm_playlist,
     measure_loudness_lufs,
     prepare_core_sfx_clip,
     render_smart_bgm_wav,
@@ -102,6 +101,9 @@ BGM_DRAMA_ALLOW_KEYWORDS: tuple[str, ...] = (
     "ominous",
 )
 BGM_DRAMA_BLOCK_KEYWORDS: tuple[str, ...] = (
+    "pizzicato",
+    "plucky",
+    "sneaky",
     "quirky",
     "comic",
     "wacky",
@@ -117,15 +119,29 @@ BGM_DRAMA_BLOCK_KEYWORDS: tuple[str, ...] = (
     "vlog",
     "cheerful",
     "whimsical",
+    "awkward",
+    "cartoon",
+    "ukulele",
+    "lullaby",
+    "sleepy",
+    "elevator",
     "hài hước",
     "vui nhộn",
     "dí dỏm",
     "nhí nhảnh",
+    "lén lút",
     "tích cực",
     "tươi sáng",
     "thư giãn",
     "nhẹ nhàng",
 )
+BGM_STRICT_BLOCK_KEYWORDS = BGM_DRAMA_BLOCK_KEYWORDS
+BGMProfile = Literal[
+    "energetic_drive",
+    "suspense_dark",
+    "cinematic_emotional",
+    "playful_upbeat",
+]
 SFX_DRAMA_BLOCK_KEYWORDS: tuple[str, ...] = (
     "cartoon",
     "boing",
@@ -225,14 +241,74 @@ def _load_audio_index_map(index_path: Path) -> dict[str, str]:
     return meta_map
 
 
-def _select_drama_bgm_playlist(
+def select_viralls_bgm_profile(
+    topic_text: str,
+    music_mood: str,
+    narrative_tone: str = "",
+) -> BGMProfile:
+    """Chọn hồ sơ nhạc nền theo chủ đề thực tế + giọng điệu (không để nhạc hài vào xe/drama)."""
+    mood = (music_mood or "").strip().lower()
+    tone = (narrative_tone or "").strip().lower()
+    hay = f"{topic_text or ''} {mood} {tone}".lower()
+
+    if mood in ("hai_huoc", "fun", "comedy", "upbeat", "vui_nhon"):
+        return "playful_upbeat"
+    if any(
+        kw in hay
+        for kw in (
+            "siêu xe",
+            "xe ",
+            "gt-r",
+            "gtr",
+            "nissan",
+            "ferrari",
+            "lamborghini",
+            "porsche",
+            "koenigsegg",
+            "mclaren",
+            "động cơ",
+            "tốc độ",
+            "đường đua",
+            "twin-turbo",
+            "turbo",
+            "mã lực",
+            "phonk",
+            "thể thao",
+            "racing",
+            "supercar",
+            "công nghệ",
+        )
+    ):
+        return "energetic_drive"
+    if any(
+        kw in hay
+        for kw in (
+            "cảm động",
+            "nghị lực",
+            "gia đình",
+            "cuộc đời",
+            "tâm sự",
+            "emotional",
+            "inspira",
+        )
+    ):
+        return "cinematic_emotional"
+    if _is_drama_context(music_mood, narrative_tone) or any(
+        kw in hay for kw in ("scandal", "bóc phốt", "bí ẩn", "điều tra", "sự thật", "thảm họa")
+    ):
+        return "suspense_dark"
+    return "suspense_dark"
+
+
+def _select_profile_bgm_playlist(
     library_dir: Path,
     total_dur: float,
     *,
+    profile: BGMProfile,
     freshness_memory: FreshnessMemory | None,
     record_usage: bool,
 ) -> list[Path]:
-    """Chỉ chọn BGM thuộc nhóm drama/dark/tension/suspense, cấm tuyệt đối quirky/comic/chill."""
+    """Lọc kho nhạc theo hồ sơ `BGMProfile`, chặn tuyệt đối pizzicato/quirky/comedy cho xe/drama."""
     music_dir = library_dir / "music"
     if not music_dir.is_dir():
         alt_dir = library_dir.parent / "assets" / "music"
@@ -245,13 +321,91 @@ def _select_drama_bgm_playlist(
     all_files = sorted(
         f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() in AUDIO_EXTS
     )
-    vetted: list[Path] = []
-    for f in all_files:
-        hay = " ".join([f.stem.lower(), index_map.get(f.name.lower(), "")])
-        if any(blk in hay for blk in BGM_DRAMA_BLOCK_KEYWORDS):
-            continue
-        if any(allow in hay for allow in BGM_DRAMA_ALLOW_KEYWORDS):
-            vetted.append(f)
+
+    if profile == "playful_upbeat":
+        vetted = [
+            f
+            for f in all_files
+            if any(
+                k in f"{f.stem.lower()} {index_map.get(f.name.lower(), '')}"
+                for k in (
+                    "upbeat",
+                    "happy",
+                    "fun",
+                    "quirky",
+                    "vlog",
+                    "chill",
+                    "positive",
+                    "vui nhộn",
+                )
+            )
+        ] or all_files
+    else:
+        profile_kws: dict[BGMProfile, tuple[str, ...]] = {
+            "energetic_drive": (
+                "phonk",
+                "drive",
+                "energetic",
+                "pulse",
+                "action",
+                "sport",
+                "synth",
+                "rock",
+                "fast",
+                "epic",
+                "drama",
+                "tension",
+                "kịch tính",
+                "căng thẳng",
+            ),
+            "suspense_dark": BGM_DRAMA_ALLOW_KEYWORDS,
+            "cinematic_emotional": (
+                "emotional",
+                "cinematic",
+                "piano",
+                "inspiring",
+                "drama",
+                "slow-burn",
+                "tâm trạng",
+                "epic",
+            ),
+            "playful_upbeat": (),
+        }
+        want_kws = profile_kws.get(profile, BGM_DRAMA_ALLOW_KEYWORDS)
+        clean_non_blocked = [
+            f
+            for f in all_files
+            if not any(
+                blk in f"{f.stem.lower()} {index_map.get(f.name.lower(), '')}"
+                for blk in BGM_STRICT_BLOCK_KEYWORDS
+            )
+        ]
+        matched = [
+            f
+            for f in clean_non_blocked
+            if any(w in f"{f.stem.lower()} {index_map.get(f.name.lower(), '')}" for w in want_kws)
+        ]
+        if matched:
+            # Ưu tiên xếp các bài khớp sâu `profile` lên đầu danh sách trước khi chấm freshness
+            matched.sort(
+                key=lambda f: (
+                    -sum(
+                        1
+                        for w in want_kws[:6]
+                        if w in f"{f.stem.lower()} {index_map.get(f.name.lower(), '')}"
+                    )
+                )
+            )
+            vetted = matched
+        else:
+            vetted = [
+                f
+                for f in clean_non_blocked
+                if any(
+                    a in f"{f.stem.lower()} {index_map.get(f.name.lower(), '')}"
+                    for a in BGM_DRAMA_ALLOW_KEYWORDS
+                )
+            ]
 
     if not vetted:
         return []
@@ -286,6 +440,23 @@ def _select_drama_bgm_playlist(
             video_seq=seq,
         )
     return playlist
+
+
+def _select_drama_bgm_playlist(
+    library_dir: Path,
+    total_dur: float,
+    *,
+    freshness_memory: FreshnessMemory | None,
+    record_usage: bool,
+) -> list[Path]:
+    """Tương thích ngược V5.1: ủy quyền sang `_select_profile_bgm_playlist(suspense_dark)`."""
+    return _select_profile_bgm_playlist(
+        library_dir,
+        total_dur,
+        profile="suspense_dark",
+        freshness_memory=freshness_memory,
+        record_usage=record_usage,
+    )
 
 
 def _synthesize_dark_ambient_bgm_wav(total_dur: float, out_wav: Path) -> Path:
@@ -483,8 +654,11 @@ def _extract_source_beat_audio_48k(
             f"aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
         )
     else:
+        out_dur = max(0.35, span / max(0.25, spd))
+        fade_out_st = max(0.15, out_dur - 0.15)
         af = (
-            f"{tempo},volume={gain:.5f},"
+            f"{tempo},afade=t=in:st=0:d=0.15,afade=t=out:st={fade_out_st:.3f}:d=0.15,"
+            f"volume={gain:.5f},"
             f"aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
         )
     run_ffmpeg_low_prio(
@@ -511,6 +685,12 @@ def _extract_source_beat_audio_48k(
     )
     arr = _read_wav_stereo_float32(tmp_wav)
     tmp_wav.unlink(missing_ok=True)
+    if not low_speech_cut and len(arr) > 0:
+        cur_rms = float(np.sqrt(np.mean(arr * arr)))
+        if cur_rms > 1e-4:
+            # Chuẩn hóa nhẹ đoạn dẫn chứng mẫu về ~ -15 dBFS RMS để nghe rõ lực
+            scale = min(4.0, max(0.35, 0.178 / cur_rms))
+            arr = np.clip(arr * scale, -0.95, 0.95).astype(np.float32)
     return arr
 
 
@@ -537,12 +717,33 @@ def _apply_bgm_envelope(
     bgm: np.ndarray,
     plan: TimeLockPlan,
     *,
+    voice_rms: float = 0.0,
     sr: int = MASTER_SR,
 ) -> np.ndarray:
-    """Áp ducking dưới giọng, tắt ở `pause_listen` & Silence Drop 0.28s trước `intensity==5`."""
+    """Dynamic BGM: -18 dB dưới giọng TTS, swell -11 dB lúc nghỉ/chốt, -26 dB ở `pause_listen`."""
     n = len(bgm)
     if n == 0:
         return bgm
+
+    # Gain chuẩn: 1.0 = swell (-11 dB dưới giọng); trong giọng TTS = 0.4467 (-18 dB dưới giọng)
+    work = bgm
+    nonzero_bgm = work[np.abs(work[:, 0]) > 1e-4]
+    raw_bgm_rms = (
+        float(np.sqrt(np.mean(nonzero_bgm * nonzero_bgm))) if len(nonzero_bgm) > 100 else 0.0
+    )
+    if voice_rms > 0.002 and raw_bgm_rms > 1e-5:
+        target_swell_rms = voice_rms * (10.0 ** (-11.0 / 20.0))
+        base_scale = max(0.35, min(6.5, target_swell_rms / raw_bgm_rms))
+        work = work * np.float32(base_scale)
+        duck_vo = 10.0 ** (-7.0 / 20.0)  # -18 dB dưới giọng đọc
+        duck_sfx_ev = 10.0 ** (-13.0 / 20.0)  # -24 dB dưới giọng đọc
+        # pause_listen: hạ sâu về <= -26 dB dưới ngưỡng tham chiếu
+        pause_floor = min(10.0 ** (-15.0 / 20.0), 0.035 / max(1e-4, raw_bgm_rms * base_scale))
+    else:
+        duck_vo = 0.45
+        duck_sfx_ev = 0.25
+        pause_floor = 0.05
+
     env = np.ones(n, dtype=np.float32)
 
     for beat in plan.beats:
@@ -552,23 +753,25 @@ def _apply_bgm_envelope(
             continue
 
         if beat.orig_audio_mode == "pause_listen":
-            env[b_s:b_e] = 0.0
+            env[b_s:b_e] = np.minimum(env[b_s:b_e], pause_floor)
+        elif beat.evidence_mode == "sfx_evidence":
+            env[b_s:b_e] = np.minimum(env[b_s:b_e], duck_sfx_ev)
         elif beat.voice_wav_path is not None:
             v_end = min(b_e, b_s + int(round(max(0.2, beat.voice_dur_sec) * sr)))
-            env[b_s:v_end] = np.minimum(env[b_s:v_end], 0.30)
+            env[b_s:v_end] = np.minimum(env[b_s:v_end], duck_vo)
 
         # Silence Drop 0.28s ngay trước beat intensity == 5
         if beat.intensity == 5 and beat.timeline_start >= 0.30:
             drop_s = max(0, int(round((beat.timeline_start - SILENCE_DROP_S) * sr)))
             if b_s > drop_s:
-                env[drop_s:b_s] = np.minimum(env[drop_s:b_s], 0.02)
+                env[drop_s:b_s] = np.minimum(env[drop_s:b_s], 0.04)
 
     # Làm mượt đường bao 40ms chống bật tiếng
     win = max(1, int(round(0.04 * sr)))
     if n > win:
         kernel = np.ones(win, dtype=np.float32) / float(win)
         env = np.convolve(env, kernel, mode="same")
-    return bgm * env[:, None]
+    return work * env[:, None]
 
 
 def build_viralls_master_audio(
@@ -578,6 +781,7 @@ def build_viralls_master_audio(
     *,
     music_mood: str = "kich_tinh",
     narrative_tone: str = "",
+    topic_text: str = "",
     library_dir: Path | None = None,
     workspace_dir: Path | None = None,
     allow_online_assets: bool = False,
@@ -595,6 +799,7 @@ def build_viralls_master_audio(
     selected_sfx_files: list[str] = []
 
     voice_buf = np.zeros((n_total, 2), dtype=np.float32)
+    voice_masks = np.zeros(n_total, dtype=bool)
     for beat in plan.beats:
         if beat.voice_wav_path is None or not Path(beat.voice_wav_path).is_file():
             continue
@@ -602,6 +807,17 @@ def build_viralls_master_audio(
         s0 = int(round(beat.timeline_start * MASTER_SR))
         max_n = int(round(beat.duration_sec * MASTER_SR))
         _place_audio(voice_buf, clip, s0, max_samples=max_n)
+        v_len = min(len(clip), max_n, max(0, n_total - s0))
+        if v_len > 0:
+            voice_masks[max(0, s0) : max(0, s0) + v_len] = True
+
+    active_voice_mask = voice_masks & (np.abs(voice_buf[:, 0]) > 0.005)
+    nonzero_v = (
+        voice_buf[active_voice_mask]
+        if np.any(active_voice_mask)
+        else np.zeros((0, 2), dtype=np.float32)
+    )
+    voice_rms = float(np.sqrt(np.mean(nonzero_v * nonzero_v))) if len(nonzero_v) > 200 else 0.0
 
     voice_full_wav = bdir / "viralls_voice_full.wav"
     _write_stereo_wav_atomic(voice_full_wav, voice_buf)
@@ -655,7 +871,7 @@ def build_viralls_master_audio(
                 logger.warning("Không trích được âm gốc ở beat %s: %s", beat.beat_id, exc)
                 tmp_orig.unlink(missing_ok=True)
 
-    # SFX qua AssetDirector + lọc cứng sạch mood drama (cấm hài/cartoon/còi)
+    # SFX qua AssetDirector + lọc cứng sạch mood drama + sfx_evidence + Soft Whoosh chuyển hồi
     sfx_buf = np.zeros((n_total, 2), dtype=np.float32)
     lib = Path(library_dir) if library_dir is not None else load_settings().library_dir
     ws = Path(workspace_dir) if workspace_dir is not None else load_settings().workspace_dir
@@ -666,10 +882,13 @@ def build_viralls_master_audio(
         director = None
 
     for idx, beat in enumerate(plan.beats):
-        if drama_mode and not (beat.intensity >= 4 and beat.impact_fx != "none"):
+        is_sfx_ev = beat.evidence_mode == "sfx_evidence"
+        if not is_sfx_ev and drama_mode and not (beat.intensity >= 4 and beat.impact_fx != "none"):
             continue
         q = (beat.sfx_query or "").strip()
-        if not q and beat.impact_fx in STRONG_IMPACT_FX:
+        if is_sfx_ev and not q:
+            q = "engine whoosh impact"
+        elif not q and beat.impact_fx in STRONG_IMPACT_FX:
             q = "impact" if beat.impact_fx == "punch_zoom_shake" else "whoosh"
         if not q:
             continue
@@ -686,9 +905,15 @@ def build_viralls_master_audio(
             continue
         sfx_wav = bdir / f"sfx_{beat.beat_id}.wav"
         try:
-            prepare_core_sfx_clip(sfx_src, sfx_wav, max_dur_s=0.75)
-            sfx_arr = _read_wav_stereo_float32(sfx_wav) * 0.36
-            trigger_t = beat.timeline_start + beat.duration_sec * float(beat.impact_offset_ratio)
+            max_sfx_d = min(2.0, max(0.75, beat.duration_sec - 0.1)) if is_sfx_ev else 0.75
+            gain_sfx = 0.72 if is_sfx_ev else 0.36
+            prepare_core_sfx_clip(sfx_src, sfx_wav, max_dur_s=max_sfx_d)
+            sfx_arr = _read_wav_stereo_float32(sfx_wav) * gain_sfx
+            trigger_t = (
+                beat.timeline_start + 0.05
+                if is_sfx_ev
+                else beat.timeline_start + beat.duration_sec * float(beat.impact_offset_ratio)
+            )
             _place_audio(sfx_buf, sfx_arr, int(round(trigger_t * MASTER_SR)))
             selected_sfx_files.append(sfx_src.name)
         except Exception as exc:
@@ -696,53 +921,96 @@ def build_viralls_master_audio(
         finally:
             sfx_wav.unlink(missing_ok=True)
 
-    # BGM qua bộ lọc drama nghiêm ngặt (+ FFmpeg dark ambient fallback -28 dB nếu thiếu)
+    # Soft Whoosh (-16 dB) tại tối đa 2 mốc chuyển hồi chính (Hồi 1->2, Hồi 2->3) cho bài >=4 beat
+    if len(plan.beats) >= 4:
+        act_bounds: list[tuple[int, float]] = []
+        seen_t: set[int] = set()
+        for bi in range(1, len(plan.beats)):
+            prev_r = plan.beats[bi - 1].beat_role
+            curr_r = plan.beats[bi].beat_role
+            if prev_r in ("hook", "setup") and curr_r not in ("hook", "setup") and 1 not in seen_t:
+                seen_t.add(1)
+                act_bounds.append((bi, plan.beats[bi].timeline_start))
+            elif (
+                prev_r in ("build", "tension", "evidence", "reaction")
+                and curr_r in ("twist", "impact", "payoff", "outro")
+                and 2 not in seen_t
+            ):
+                seen_t.add(2)
+                act_bounds.append((bi, plan.beats[bi].timeline_start))
+        for b_idx, trans_t in act_bounds[:2]:
+            whoosh_src = _resolve_viralls_sfx_file(
+                lib,
+                "whoosh",
+                impact_fx="slow_push_in",
+                drama_mode=drama_mode,
+                director=director,
+                allow_online_assets=allow_online_assets,
+                index=b_idx,
+            )
+            if whoosh_src is not None and whoosh_src.is_file():
+                w_wav = bdir / f"sfx_act_{b_idx}.wav"
+                try:
+                    prepare_core_sfx_clip(whoosh_src, w_wav, max_dur_s=0.45)
+                    w_arr = _read_wav_stereo_float32(w_wav) * 0.158  # ~ -16 dB
+                    _place_audio(sfx_buf, w_arr, int(round(max(0.0, trans_t - 0.12) * MASTER_SR)))
+                except Exception:
+                    pass
+                finally:
+                    w_wav.unlink(missing_ok=True)
+
+    # BGM thông minh theo chủ đề + `pick_music_start` + dynamic ducking/swell
     bgm_buf = np.zeros((n_total, 2), dtype=np.float32)
-    topic = _MOOD_TO_TOPIC.get((music_mood or "").strip().lower(), "history")
+    eff_topic = topic_text or " ".join(b.voice for b in plan.beats if b.voice)
+    bgm_profile = select_viralls_bgm_profile(eff_topic, music_mood, narrative_tone)
+    bgm_start_sec = 0.0
     bgm_wav = bdir / "viralls_bgm.wav"
     try:
         mem = FreshnessMemory(ws / "asset_usage.json")
         has_music_root = (lib / "music").is_dir() or (lib.parent / "assets" / "music").is_dir()
-        if drama_mode:
-            playlist = _select_drama_bgm_playlist(
-                lib,
-                total_dur,
-                freshness_memory=mem,
-                record_usage=record_bgm_usage,
-            )
-            if playlist:
-                selected_bgm_files.extend(dict.fromkeys(p.name for p in playlist))
-                built_bgm = render_smart_bgm_wav(playlist, total_dur, bgm_wav)
-            elif has_music_root:
-                built_bgm = _synthesize_dark_ambient_bgm_wav(total_dur, bgm_wav)
-                selected_bgm_files.append("__ffmpeg_dark_ambient__")
-            else:
-                built_bgm = None
-        else:
-            playlist = build_topic_bgm_playlist(
-                lib,
-                total_dur,
-                topic=topic,
-                freshness_memory=mem,
-                workspace_dir=ws,
-                record_usage=record_bgm_usage,
-            )
+        playlist = _select_profile_bgm_playlist(
+            lib,
+            total_dur,
+            profile=bgm_profile,
+            freshness_memory=mem,
+            record_usage=record_bgm_usage,
+        )
+        if playlist:
             selected_bgm_files.extend(dict.fromkeys(p.name for p in playlist))
-            built_bgm = render_smart_bgm_wav(playlist, total_dur, bgm_wav) if playlist else None
+            try:
+                from hbt.pipeline.audio import pick_music_start
+
+                bgm_start_sec = max(0.0, float(pick_music_start(playlist[0], total_dur)))
+            except Exception:
+                bgm_start_sec = 0.0
+            built_bgm = render_smart_bgm_wav(playlist, total_dur, bgm_wav)
+        elif has_music_root:
+            built_bgm = _synthesize_dark_ambient_bgm_wav(total_dur, bgm_wav)
+            selected_bgm_files.append("__ffmpeg_dark_ambient__")
+        else:
+            built_bgm = None
+
         if built_bgm is not None and built_bgm.is_file():
             raw_bgm = _read_wav_stereo_float32(built_bgm)
             if len(raw_bgm) >= n_total:
-                bgm_buf = _apply_bgm_envelope(raw_bgm[:n_total], plan)
+                bgm_buf = _apply_bgm_envelope(raw_bgm[:n_total], plan, voice_rms=voice_rms)
             elif len(raw_bgm) > 0:
                 padded = np.zeros((n_total, 2), dtype=np.float32)
                 padded[: len(raw_bgm)] = raw_bgm
-                bgm_buf = _apply_bgm_envelope(padded, plan)
+                bgm_buf = _apply_bgm_envelope(padded, plan, voice_rms=voice_rms)
     except Exception as exc:
         logger.warning("Không dựng được BGM Viralls (%s), tiếp tục không BGM", exc)
 
     if audit_out is not None:
         audit_out["bgm"] = selected_bgm_files
         audit_out["sfx"] = selected_sfx_files
+        audit_out["bgm_profile"] = [bgm_profile]
+        audit_out["bgm_start_sec"] = [f"{bgm_start_sec:.2f}"]
+        if voice_rms > 0.002 and np.any(active_voice_mask):
+            bgm_on_vo = bgm_buf[active_voice_mask]
+            bgm_vo_rms = float(np.sqrt(np.mean(bgm_on_vo * bgm_on_vo))) if len(bgm_on_vo) else 0.0
+            diff_db = round(20.0 * np.log10(max(1e-6, bgm_vo_rms) / voice_rms), 2)
+            audit_out["bgm_vs_voice_db"] = [f"{diff_db:.2f}"]
 
     raw_mix = voice_buf + orig_buf + sfx_buf + bgm_buf
     peak = float(np.max(np.abs(raw_mix))) if len(raw_mix) else 0.0
@@ -1131,6 +1399,13 @@ def render_viralls(
     _check_cancel()
     _notify(36.0, "Whisper", "Đang trộn âm -14 LUFS & căn chỉnh phụ đề Whisper...")
     is_preview = mode == "preview"
+    topic_str = " ".join(
+        [
+            project.style.headline_text or "",
+            project.source.original_title or "",
+            " ".join(b.voice for b in project.beats if b.voice),
+        ]
+    )
     audio_audit: dict[str, list[str]] = {}
     voice_full_wav, master_wav, lufs_val = build_viralls_master_audio(
         plan,
@@ -1138,6 +1413,7 @@ def render_viralls(
         build_dir,
         music_mood=project.style.music_mood,
         narrative_tone=project.style.narrative_tone,
+        topic_text=topic_str,
         library_dir=lib,
         workspace_dir=ws,
         allow_online_assets=allow_online_assets,

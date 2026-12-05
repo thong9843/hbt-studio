@@ -8,6 +8,7 @@ from pathlib import Path
 from hbt.postv.voice import SynthItem, VoiceInfo, VoiceStatus
 from hbt.shared.audio_utils import write_fallback_speech_wav_atomic
 from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
+from hbt.viralls.audio_evidence import analyze_shot_audio_highlights
 from hbt.viralls.models import (
     SelectedSegment,
     ShotInfo,
@@ -341,3 +342,72 @@ def test_v52_preflight_passes_when_shot_clips_jump_over_banned_shot(tmp_path: Pa
     rep = run_viralls_preflight(proj, clip, plan, out_dir=tmp_path)
     assert rep.ok is True
     assert not any(i.code == "BANNED_SHOT_OVERLAP" for i in rep.issues)
+
+
+def test_v53_audio_evidence_tags_blocks_host_speech_and_smooth_opening(tmp_path: Path) -> None:
+    # Dựng source 6s: 0-2.5s im/tiếng host, 2.5-5.0s tiếng động cơ lớn (-6dB), 5.0-6.0s im
+    src = tmp_path / "evidence_src.mp4"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x568:rate=15:duration=6.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=280:sample_rate=16000:duration=6.0",
+            "-af",
+            "volume=enable='between(t,2.5,5.0)':volume=4.0,volume=enable='lt(t,2.5)':volume=1.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src),
+        ],
+        timeout=30.0,
+    )
+    raw_shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.5, mid=1.25),
+        ShotInfo(shot_id="S02", start=2.5, end=5.0, mid=3.75),
+        ShotInfo(shot_id="S03", start=5.0, end=6.0, mid=5.5),  # shot vụn < 1.4s
+    ]
+    tagged = analyze_shot_audio_highlights(
+        src,
+        raw_shots,
+        speech_intervals=[(0.0, 2.3)],  # S01 có host speech 92%, S02 có speech_ratio = 0%
+    )
+    assert tagged[0].audio_tag == "host_speech"
+    assert tagged[1].audio_tag == "clean_action"
+    assert tagged[1].peak_dbfs is not None and tagged[1].peak_dbfs > -18.0
+
+    # Nếu beat đòi pause_listen trực tiếp lên S01 (host_speech) -> timelock phải khóa / né sang S02
+    beats = [
+        VirallsBeat(
+            id="b01",
+            beat_role="evidence",
+            intensity=4,
+            shot_ids=["S01"],
+            src_start=0.0,
+            src_end=2.5,
+            orig_audio_mode="pause_listen",
+            evidence_mode="source_audio",
+            voice="",
+        )
+    ]
+    plan = build_timelock_plan(beats, source_duration_sec=6.0, voice_durations={}, shots=tagged)
+    assert plan.beats[0].shot_ids == ["S02"]
+    assert plan.beats[0].orig_audio_mode == "pause_listen"
+
+    # Nếu toàn bộ shot là host_speech -> bắt buộc tắt pause_listen sang mute + sfx_evidence
+    all_host = [s.model_copy(update={"audio_tag": "host_speech"}) for s in tagged]
+    plan_host = build_timelock_plan(
+        beats, source_duration_sec=6.0, voice_durations={}, shots=all_host
+    )
+    assert plan_host.beats[0].orig_audio_mode == "mute"
+    assert plan_host.beats[0].evidence_mode == "sfx_evidence"

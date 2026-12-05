@@ -21,12 +21,15 @@ BeatRole = Literal[
     "setup",
     "build",
     "tension",
+    "evidence",
     "impact",
     "twist",
     "payoff",
     "reaction",
     "outro",
 ]
+ShotAudioTag = Literal["clean_action", "clean_quote", "host_speech", "quiet_or_music"]
+EvidenceMode = Literal["none", "source_audio", "sfx_evidence"]
 OrigAudioMode = Literal["mute", "low", "pause_listen"]
 ImpactFx = Literal[
     "none",
@@ -36,7 +39,13 @@ ImpactFx = Literal[
     "slow_mo_twist",
 ]
 CalloutRevealMode = Literal["tease_then_reveal", "direct_highlight", "off"]
-TargetDurationPreset = Literal["short_45s", "standard_65s", "story_100s"]
+TargetDurationPreset = Literal[
+    "short_30s",
+    "short_45s",
+    "standard_65s",
+    "story_100s",
+    "deep_180s",
+]
 ThumbnailPreset = Literal["red_spotlight", "split_contrast", "editorial_hook"]
 
 
@@ -45,8 +54,12 @@ def pacing_budget_for_beats(
     preset: TargetDurationPreset = "standard_65s",
 ) -> tuple[int, int]:
     """Trả về `(max_intensity_5, max_freeze_red_callout)` tương ứng độ dài dự án."""
+    if preset == "short_30s":
+        return (1, 1)
     if beat_count <= 8 or preset == "short_45s":
         return (MAX_INTENSITY_FIVE_BEATS, MAX_FREEZE_CALLOUT_BEATS)
+    if preset == "deep_180s":
+        return (5, 3)
     if preset == "story_100s":
         return (4, 2)
     return (3, 2)
@@ -59,6 +72,10 @@ class ShotInfo(BaseModel):
     start: float = Field(ge=0.0)
     end: float = Field(ge=0.0)
     mid: float = Field(ge=0.0)
+    audio_tag: ShotAudioTag | None = None
+    peak_dbfs: float | None = None
+    rms_dbfs: float | None = None
+    speech_ratio: float | None = None
 
 
 class SelectedSegment(BaseModel):
@@ -166,6 +183,8 @@ class VirallsBeat(BaseModel):
     shot_ids: list[str] = Field(default_factory=list)
     focus_shot_id: str | None = None
     focus_subject: str = ""
+    visual_match: str = ""
+    evidence_mode: EvidenceMode = "none"
 
     @field_validator("focus_xy", mode="before")
     @classmethod

@@ -18,6 +18,7 @@ from hbt.viralls.vision_director import (
     _is_junk_transition_tile,
     _offline_fallback_script,
     apply_banned_shot_cap,
+    compute_three_act_stats,
     extract_shot_contact_sheet,
     extract_timestamped_contact_sheet,
     generate_viralls_script,
@@ -708,3 +709,157 @@ def test_v52_ban_cap_junk_threshold_and_banned_beat_remap(tmp_path: Path) -> Non
     )
     assert "S01" not in remapped[0].shot_ids
     assert remapped[0].src_start >= 7.0
+
+
+def test_v53_five_presets_three_act_balance_and_longform_ban_cap(tmp_path: Path) -> None:
+    # 1. short_30s: khóa <= 6 beats và tổng ước lượng <= 38s
+    long_short_raw = [
+        {
+            "id": f"b{i + 1:02d}",
+            "beat_role": (
+                "hook" if i == 0 else ("payoff" if i >= 6 else ("twist" if i == 5 else "build"))
+            ),
+            "intensity": 5 if i == 0 else 3,
+            "src_start": float(i * 2),
+            "src_end": float(i * 2 + 2),
+            "voice": " ".join([f"từ{k}" for k in range(25)]),
+        }
+        for i in range(8)
+    ]
+    cleaned_30s, _ = sanitize_viralls_beats(
+        long_short_raw, duration_sec=30.0, target_duration_preset="short_30s"
+    )
+    stats_30s = compute_three_act_stats(cleaned_30s, "short_30s")
+    assert len(cleaned_30s) <= 6
+    assert stats_30s["total_sec"] <= 38.0
+    assert stats_30s["act3_beats"] >= 2
+
+    # 2. deep_180s: chấp nhận tới 18 beats, trần <= 185s, Hồi 3 >= 3 beat
+    deep_raw = [
+        {
+            "id": f"b{i + 1:02d}",
+            "beat_role": (
+                "hook" if i == 0 else ("setup" if i == 1 else ("payoff" if i >= 15 else "build"))
+            ),
+            "intensity": 3,
+            "src_start": float(i * 4),
+            "src_end": float(i * 4 + 3.5),
+            "voice": "Đây là câu phân tích chi tiết kỹ thuật động cơ siêu xe Nhật Bản.",
+        }
+        for i in range(18)
+    ]
+    cleaned_180s, _ = sanitize_viralls_beats(
+        deep_raw, duration_sec=120.0, target_duration_preset="deep_180s"
+    )
+    stats_180s = compute_three_act_stats(cleaned_180s, "deep_180s")
+    assert 16 <= len(cleaned_180s) <= 22
+    assert stats_180s["total_sec"] <= 185.0
+    assert stats_180s["act3_beats"] >= 3
+
+    # 3. Video dài > 90s: KHÔNG xả trắng banned_shot_ids dù > 55% shot bị ban
+    long_shots = [
+        ShotInfo(
+            shot_id=f"S{i + 1:02d}",
+            start=float(i * 12),
+            end=float((i + 1) * 12),
+            mid=float(i * 12 + 6),
+        )
+        for i in range(10)
+    ]
+    kept_long_bans = apply_banned_shot_cap(
+        long_shots,
+        [f"S{i:02d}" for i in range(1, 8)],  # 7/10 = 70%
+        duration_sec=120.0,
+        original_duration_sec=1200.0,
+    )
+    assert len(kept_long_bans) == 7
+
+    # 4. Preflight cảnh báo ACT3_UNDERWEIGHT khi Hồi 3 bị nén < 24%
+    clip = tmp_path / "underweight.mp4"
+    _make_synthetic_clip(clip, duration_s=10.0)
+    underweight_raw = [
+        {
+            "id": "b01",
+            "beat_role": "hook",
+            "intensity": 4,
+            "src_start": 0.0,
+            "src_end": 2.0,
+            "voice": "Câu mở đầu thu hút người xem ngay lập tức về bí mật.",
+        },
+        {
+            "id": "b02",
+            "beat_role": "build",
+            "intensity": 3,
+            "src_start": 2.0,
+            "src_end": 4.0,
+            "voice": "Phần thân thứ nhất giải thích chi tiết bối cảnh lịch sử phát triển rất dài.",
+        },
+        {
+            "id": "b03",
+            "beat_role": "build",
+            "intensity": 3,
+            "src_start": 4.0,
+            "src_end": 6.0,
+            "voice": (
+                "Phần thân thứ hai tiếp tục phân tích động cơ và quy trình thử nghiệm khắc nghiệt."
+            ),
+        },
+        {
+            "id": "b04",
+            "beat_role": "build",
+            "intensity": 3,
+            "src_start": 6.0,
+            "src_end": 8.0,
+            "voice": "Phần thân thứ ba nói thêm về phản ứng thị trường quốc tế và doanh số.",
+        },
+        {
+            "id": "b05",
+            "beat_role": "payoff",
+            "intensity": 4,
+            "src_start": 8.0,
+            "src_end": 9.5,
+            "voice": "Kết cụt ngủn.",
+        },
+    ]
+    beats_uw = [VirallsProject.model_validate({"slug": "x", "beats": underweight_raw}).beats][0]
+    rep_uw = run_viralls_preflight(
+        VirallsProject(
+            slug="uw",
+            source=SourceMeta(duration_sec=10.0),
+            style=VirallsStyle(credit_label="Credit: @demo", target_duration_preset="standard_65s"),
+            beats=beats_uw,
+        ),
+        clip,
+        out_dir=tmp_path,
+    )
+    assert any(i.code == "ACT3_UNDERWEIGHT" and i.level == "warn" for i in rep_uw.issues)
+
+    # 5. focus_xy=(0.0, 0.0) trên beat tĩnh được chuẩn hóa về (0.5, 0.5) & kẹp biên [0.05, 0.95]
+    fxy_cleaned, _ = sanitize_viralls_beats(
+        [
+            {
+                "id": "b01",
+                "beat_role": "hook",
+                "intensity": 3,
+                "src_start": 0.0,
+                "src_end": 2.0,
+                "voice": "Cảnh mở đầu tĩnh.",
+                "impact_fx": "none",
+                "focus_xy": [0.0, 0.0],
+            },
+            {
+                "id": "b02",
+                "beat_role": "payoff",
+                "intensity": 4,
+                "src_start": 2.0,
+                "src_end": 4.0,
+                "voice": "Cảnh kết zoom biên.",
+                "impact_fx": "slow_push_in",
+                "focus_subject": "xe",
+                "focus_xy": [0.01, 0.99],
+            },
+        ],
+        duration_sec=5.0,
+    )
+    assert fxy_cleaned[0].focus_xy == (0.5, 0.5)
+    assert fxy_cleaned[1].focus_xy == (0.05, 0.95)

@@ -296,6 +296,7 @@ def update_viralls_project(slug: str, body: VirallsUpdateBody, state: State) -> 
             target_duration_preset=next_style.target_duration_preset,
             shots=next_source.shots,
             banned_shot_ids=next_source.banned_shot_ids,
+            original_duration_sec=next_source.original_duration_sec,
         )
         next_beats = sanitized_beats
         if resolved_hero and next_thumb.hero_beat_id != resolved_hero:

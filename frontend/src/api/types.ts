@@ -1202,7 +1202,8 @@ export type VirallsImpactFx =
   'none' | 'slow_push_in' | 'punch_zoom_shake' | 'freeze_red_callout' | 'slow_mo_twist';
 export type VirallsThumbnailPreset = 'red_spotlight' | 'split_contrast' | 'editorial_hook';
 export type VirallsCalloutRevealMode = 'tease_then_reveal' | 'direct_highlight' | 'off';
-export type VirallsTargetDurationPreset = 'short_45s' | 'standard_65s' | 'story_100s';
+export type VirallsTargetDurationPreset =
+  'short_30s' | 'short_45s' | 'standard_65s' | 'story_100s' | 'deep_180s';
 
 export interface VirallsSelectedSegment {
   orig_start: number;

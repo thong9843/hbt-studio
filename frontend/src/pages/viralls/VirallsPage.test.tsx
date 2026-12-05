@@ -511,5 +511,19 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
         ?.banned_shot_ids,
     ).toEqual([]);
     expect(screen.queryByTestId('viralls-banned-shots-bar')).not.toBeInTheDocument();
+
+    // Kiểm tra đủ 5 preset thời lượng V5.3 (bao gồm Short ~30s và Chuyên sâu ~3 phút)
+    for (const label of [
+      'Short ~30s',
+      'Ngắn ~45s',
+      'Chuẩn ~65s',
+      'Kể sâu ~100s',
+      'Chuyên sâu ~3 phút',
+    ]) {
+      expect(screen.getAllByRole('button', { name: label }).length).toBeGreaterThanOrEqual(2);
+    }
+    const shortBtns = screen.getAllByRole('button', { name: 'Short ~30s' });
+    await user.click(shortBtns[0]);
+    expect(shortBtns[0]).toHaveAttribute('aria-pressed', 'true');
   });
 });

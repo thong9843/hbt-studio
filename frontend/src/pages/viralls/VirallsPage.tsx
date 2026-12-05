@@ -50,9 +50,11 @@ const CALLOUT_MODE_OPTIONS: { id: VirallsCalloutRevealMode; label: string }[] = 
 ];
 
 const DURATION_PRESET_OPTIONS: { id: VirallsTargetDurationPreset; label: string }[] = [
+  { id: 'short_30s', label: vi.viralls.durationPresets.short_30s },
   { id: 'short_45s', label: vi.viralls.durationPresets.short_45s },
   { id: 'standard_65s', label: vi.viralls.durationPresets.standard_65s },
   { id: 'story_100s', label: vi.viralls.durationPresets.story_100s },
+  { id: 'deep_180s', label: vi.viralls.durationPresets.deep_180s },
 ];
 
 function formatMmss(sec: number): string {

@@ -15,7 +15,6 @@ from pydantic import BaseModel, Field
 
 from hbt.config import load_settings
 from hbt.postv.voice import DEFAULT_NARRATOR, SynthItem, VieNeuProvider, VoiceProvider
-from hbt.postv.voice_normalize import normalize_postv_voice, strip_voice_noise
 from hbt.shared.audio_utils import write_fallback_speech_wav_atomic
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_RESOURCE_CLAMP,
@@ -25,12 +24,14 @@ from hbt.shared.ffmpeg_utils import (
 from hbt.stickv.audio import clean_tts_wav
 from hbt.viralls.models import (
     BeatRole,
+    EvidenceMode,
     ImpactFx,
     OrigAudioMode,
     SelectedSegment,
     ShotInfo,
     VirallsBeat,
 )
+from hbt.viralls.tts_pronunciation import normalize_viralls_tts_text
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,8 @@ class LockedBeat(BaseModel):
     shot_clips: list[ShotClip] = Field(default_factory=list)
     focus_shot_id: str | None = None
     focus_subject: str = ""
+    visual_match: str = ""
+    evidence_mode: EvidenceMode = "none"
     is_single_shot: bool = True
 
 
@@ -213,15 +216,15 @@ def synthesize_viralls_beats(
     pending_items: list[tuple[VirallsBeat, str, Path, Path, str]] = []
 
     for beat in beats:
-        if beat.orig_audio_mode == "pause_listen":
+        if beat.orig_audio_mode == "pause_listen" or beat.evidence_mode == "sfx_evidence":
             continue
-        spoken = normalize_postv_voice(strip_voice_noise(beat.voice or "")).strip()
+        spoken = normalize_viralls_tts_text(beat.voice or "").strip()
         if not spoken:
             continue
         wav_path = target_dir / f"voice_{beat.id}.wav"
         hash_path = target_dir / f"voice_{beat.id}.sha256"
         sig = hashlib.sha256(
-            f"{spoken}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}|v5pad190".encode()
+            f"{spoken}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}|v53pron190".encode()
         ).hexdigest()
 
         if (
@@ -356,6 +359,7 @@ def _plan_clean_shot_clips_for_beat(
     used_counts: dict[str, int],
     reserved_later_ids: set[str],
     selected_segments: Sequence[SelectedSegment],
+    in_first_15s: bool = False,
 ) -> tuple[list[ShotClip], ImpactFx, float, float | None, str | None, str | None]:
     """Khớp 1 beat vào 1 hoặc nhiều shot sạch (0.00s chạm shot bị cấm) + Single-Shot Zoom Lock."""
     anchor_t = (float(beat.src_start) + float(beat.src_end)) / 2.0
@@ -363,6 +367,10 @@ def _plan_clean_shot_clips_for_beat(
 
     def _pick_next(exclude_ids: set[str], after_t: float | None = None) -> ShotInfo | None:
         pool = [s for s in clean_shots if s.shot_id.upper() not in exclude_ids]
+        if in_first_15s:
+            long_pool = [s for s in pool if (s.end - s.start) >= 1.8]
+            if long_pool:
+                pool = long_pool
         if not pool:
             return None
         local_pool = [s for s in pool if abs(s.mid - anchor_t) <= 32.0]
@@ -566,11 +574,12 @@ def build_timelock_plan(
             if adj_next and (en - st) > 0.50:
                 en = round(max(st + 0.35, en - 0.15), 3)
         trimmed_clean_shots.append(
-            ShotInfo(shot_id=s.shot_id, start=st, end=en, mid=round((st + en) / 2.0, 3))
+            s.model_copy(update={"start": st, "end": en, "mid": round((st + en) / 2.0, 3)})
         )
 
-    shot_map = {s.shot_id.upper(): s for s in trimmed_clean_shots}
-    clean_shots = trimmed_clean_shots
+    smooth_trimmed = [s for s in trimmed_clean_shots if (s.end - s.start) >= 1.4]
+    clean_shots = smooth_trimmed if len(smooth_trimmed) >= 3 else trimmed_clean_shots
+    shot_map = {s.shot_id.upper(): s for s in clean_shots}
     has_clean_shot_mode = bool(shots and clean_shots)
     used_counts: dict[str, int] = {}
 
@@ -583,28 +592,60 @@ def build_timelock_plan(
         b_callout = beat.callout_text
         b_focus_shot = beat.focus_shot_id
         b_focus_subj = (beat.focus_subject or "").strip()
+        b_orig_audio_mode: OrigAudioMode = beat.orig_audio_mode
+        b_evidence_mode: EvidenceMode = beat.evidence_mode
         is_single = True
 
-        if beat.orig_audio_mode == "pause_listen" or not (beat.voice or "").strip():
+        if (
+            b_orig_audio_mode == "pause_listen"
+            or b_evidence_mode == "sfx_evidence"
+            or not (beat.voice or "").strip()
+        ):
             if has_clean_shot_mode:
+                want_pause = b_orig_audio_mode == "pause_listen"
+                ev_pool = (
+                    [s for s in trimmed_clean_shots if s.audio_tag != "host_speech"]
+                    if want_pause
+                    else list(clean_shots)
+                )
                 req = next(
-                    (
-                        shot_map[sid.upper()]
-                        for sid in b_shot_ids
-                        if sid.upper() in shot_map and sid.upper() not in banned_set
-                    ),
+                    (s for sid in b_shot_ids for s in ev_pool if s.shot_id.upper() == sid.upper()),
                     None,
                 )
+                if req is None and ev_pool:
+                    action_pool = [
+                        s for s in ev_pool if s.audio_tag in ("clean_action", "clean_quote")
+                    ]
+                    pick_pool = action_pool if action_pool else ev_pool
+                    req = min(
+                        pick_pool,
+                        key=lambda s: abs(s.mid - (orig_s + orig_e) / 2.0),
+                    )
                 if req is None:
+                    # Tất cả shot đều là host_speech -> khóa pause_listen để không lọt tiếng host
+                    if want_pause:
+                        b_orig_audio_mode = "mute"
+                        if beat.beat_role == "evidence" or b_evidence_mode == "source_audio":
+                            b_evidence_mode = "sfx_evidence"
                     req = min(
                         clean_shots,
                         key=lambda s: abs(s.mid - (orig_s + orig_e) / 2.0),
                     )
                 used_counts[req.shot_id.upper()] = used_counts.get(req.shot_id.upper(), 0) + 1
-                eff_s, eff_e, speed = round(req.start, 3), round(req.end, 3), 1.0
+                eff_s, eff_e = round(req.start, 3), round(req.end, 3)
                 b_shot_ids = [req.shot_id]
-                target_dur = round(max(MIN_PAUSE_LISTEN_S, eff_e - eff_s), 3)
-                speed = round(max(0.5, (eff_e - eff_s) / target_dur), 4)
+                raw_span = max(0.05, eff_e - eff_s)
+                if b_evidence_mode == "sfx_evidence":
+                    target_dur = round(max(1.4, min(2.0, raw_span)), 3)
+                elif b_orig_audio_mode == "pause_listen" and (
+                    b_evidence_mode == "source_audio" or beat.beat_role == "evidence"
+                ):
+                    target_dur = round(max(1.2, min(3.2, raw_span)), 3)
+                    if raw_span > target_dur:
+                        eff_e = round(eff_s + target_dur, 3)
+                else:
+                    target_dur = round(max(MIN_PAUSE_LISTEN_S, raw_span), 3)
+                speed = round(max(0.5, min(1.35, (eff_e - eff_s) / target_dur)), 4)
                 b_clips = [
                     ShotClip(
                         shot_id=req.shot_id,
@@ -618,8 +659,12 @@ def build_timelock_plan(
                 b_callout = None
                 b_focus_shot = None
             else:
-                target_dur = round(max(MIN_PAUSE_LISTEN_S, orig_e - orig_s), 3)
-                eff_s, eff_e, speed = round(orig_s, 3), round(orig_e, 3), 1.0
+                if b_evidence_mode == "sfx_evidence":
+                    target_dur = round(max(1.4, min(2.0, orig_e - orig_s)), 3)
+                    eff_s, eff_e, speed = round(orig_s, 3), round(orig_e, 3), 1.0
+                else:
+                    target_dur = round(max(MIN_PAUSE_LISTEN_S, orig_e - orig_s), 3)
+                    eff_s, eff_e, speed = round(orig_s, 3), round(orig_e, 3), 1.0
             freeze_dur = 0.0
             freeze_at: float | None = None
             v_dur = 0.0
@@ -663,6 +708,7 @@ def build_timelock_plan(
                     used_counts=used_counts,
                     reserved_later_ids=reserved_later,
                     selected_segments=selected_segments,
+                    in_first_15s=(cursor < 15.0),
                 )
                 if b_clips:
                     b_shot_ids = [c.shot_id for c in b_clips]
@@ -699,10 +745,14 @@ def build_timelock_plan(
                 speed_factor=speed,
                 freeze_at_local_s=freeze_at,
                 freeze_dur_s=freeze_dur,
-                voice=beat.voice if beat.orig_audio_mode != "pause_listen" else "",
+                voice=(
+                    beat.voice
+                    if (b_orig_audio_mode != "pause_listen" and b_evidence_mode != "sfx_evidence")
+                    else ""
+                ),
                 voice_dur_sec=round(v_dur, 3),
                 voice_wav_path=v_wav,
-                orig_audio_mode=beat.orig_audio_mode,
+                orig_audio_mode=b_orig_audio_mode,
                 impact_fx=b_fx,
                 impact_offset_ratio=beat.impact_offset_ratio,
                 focus_xy=beat.focus_xy,
@@ -712,6 +762,8 @@ def build_timelock_plan(
                 shot_clips=b_clips,
                 focus_shot_id=b_focus_shot,
                 focus_subject=b_focus_subj,
+                visual_match=beat.visual_match,
+                evidence_mode=b_evidence_mode,
                 is_single_shot=is_single,
             )
         )

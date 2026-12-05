@@ -38,6 +38,7 @@ from hbt.shared.llm.gemini import (
     load_gemini_api_key,
 )
 from hbt.shared.pillow_utils import load_cached_font
+from hbt.viralls.audio_evidence import analyze_shot_audio_highlights
 from hbt.viralls.ingest import detect_shots, fetch_reference_snippets
 from hbt.viralls.models import (
     STRONG_IMPACT_FX,
@@ -45,6 +46,7 @@ from hbt.viralls.models import (
     BeatRole,
     CalloutRevealMode,
     ContactSheetMeta,
+    EvidenceMode,
     ImpactFx,
     OrigAudioMode,
     ShotInfo,
@@ -57,11 +59,23 @@ from hbt.viralls.models import (
 )
 
 DURATION_PRESET_CONFIG: dict[TargetDurationPreset, dict[str, Any]] = {
+    "short_30s": {
+        "min_beats": 4,
+        "max_beats": 6,
+        "target_sec": "26–35",
+        "max_dur_sec": 38.0,
+        "target_words": "65–95",
+        "min_act3_beats": 2,
+        "max_intensity_5": 1,
+        "max_freeze": 1,
+    },
     "short_45s": {
         "min_beats": 6,
         "max_beats": 9,
         "target_sec": "40–55",
+        "max_dur_sec": 56.0,
         "target_words": "115–155",
+        "min_act3_beats": 2,
         "max_intensity_5": 2,
         "max_freeze": 1,
     },
@@ -69,7 +83,9 @@ DURATION_PRESET_CONFIG: dict[TargetDurationPreset, dict[str, Any]] = {
         "min_beats": 14,
         "max_beats": 17,
         "target_sec": "63–75",
+        "max_dur_sec": 78.0,
         "target_words": "200–245",
+        "min_act3_beats": 3,
         "max_intensity_5": 3,
         "max_freeze": 2,
     },
@@ -77,9 +93,21 @@ DURATION_PRESET_CONFIG: dict[TargetDurationPreset, dict[str, Any]] = {
         "min_beats": 12,
         "max_beats": 16,
         "target_sec": "90–115",
+        "max_dur_sec": 120.0,
         "target_words": "260–340",
+        "min_act3_beats": 3,
         "max_intensity_5": 4,
         "max_freeze": 2,
+    },
+    "deep_180s": {
+        "min_beats": 16,
+        "max_beats": 22,
+        "target_sec": "140–175",
+        "max_dur_sec": 185.0,
+        "target_words": "420–530",
+        "min_act3_beats": 3,
+        "max_intensity_5": 5,
+        "max_freeze": 3,
     },
 }
 
@@ -87,8 +115,23 @@ logger = logging.getLogger(__name__)
 
 _FONT_BOLD = Path(__file__).resolve().parents[1] / "fonts" / "BeVietnamPro-Bold.ttf"
 _VALID_BEAT_ROLES: frozenset[str] = frozenset(
-    {"hook", "setup", "build", "tension", "impact", "twist", "payoff", "reaction", "outro"}
+    {
+        "hook",
+        "setup",
+        "build",
+        "tension",
+        "evidence",
+        "impact",
+        "twist",
+        "payoff",
+        "reaction",
+        "outro",
+    }
 )
+ACT1_ROLES: frozenset[str] = frozenset({"hook", "setup"})
+ACT2_ROLES: frozenset[str] = frozenset({"build", "tension", "evidence", "reaction"})
+ACT3_ROLES: frozenset[str] = frozenset({"twist", "impact", "payoff", "outro"})
+_VALID_EVIDENCE_MODES: frozenset[str] = frozenset({"none", "source_audio", "sfx_evidence"})
 _VALID_AUDIO_MODES: frozenset[str] = frozenset({"mute", "low", "pause_listen"})
 _VALID_IMPACT_FX: frozenset[str] = frozenset(
     {"none", "slow_push_in", "punch_zoom_shake", "freeze_red_callout", "slow_mo_twist"}
@@ -471,14 +514,208 @@ BAN_CAP_MAX_SHOT_RATIO = 0.55
 BAN_CAP_MIN_CLEAN_DURATION_RATIO = 0.40
 
 
+def estimate_beat_duration_sec(beat: Any) -> float:
+    """Ước lượng thời lượng beat từ độ dài lời thoại (hoặc `duration_sec` đã khóa nếu có)."""
+    locked_dur = getattr(beat, "duration_sec", None)
+    if isinstance(locked_dur, (int, float)) and float(locked_dur) > 0.0:
+        return float(locked_dur)
+    orig_mode = str(getattr(beat, "orig_audio_mode", "mute") or "mute")
+    ev_mode = str(getattr(beat, "evidence_mode", "none") or "none")
+    voice = str(getattr(beat, "voice", "") or "").strip()
+    if orig_mode == "pause_listen" or not voice:
+        s = float(getattr(beat, "src_start", 0.0) or 0.0)
+        e = float(getattr(beat, "src_end", 0.0) or 0.0)
+        raw_span = max(0.8, e - s)
+        return min(3.2, max(1.4, raw_span)) if ev_mode != "none" else min(3.5, raw_span)
+    words = len(voice.split())
+    return max(1.3, round(words / 3.45 + 0.18, 2))
+
+
+def compute_three_act_stats(
+    beats: Sequence[Any],
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+) -> dict[str, Any]:
+    """Đo tỷ lệ 3 hồi (Mở 12–20% · Thân 42–52% · Kết 28–38%) & kiểm tra trần preset."""
+    cfg = DURATION_PRESET_CONFIG.get(target_duration_preset, DURATION_PRESET_CONFIG["standard_65s"])
+    min_act3_beats = int(cfg.get("min_act3_beats", 3))
+    max_dur_sec = float(cfg.get("max_dur_sec", 90.0))
+
+    act1_s = act2_s = act3_s = 0.0
+    act1_n = act2_n = act3_n = 0
+    for b in beats:
+        d = estimate_beat_duration_sec(b)
+        role = str(getattr(b, "beat_role", "build") or "build").strip().lower()
+        if role in ACT1_ROLES:
+            act1_s += d
+            act1_n += 1
+        elif role in ACT3_ROLES:
+            act3_s += d
+            act3_n += 1
+        else:
+            act2_s += d
+            act2_n += 1
+
+    total = max(0.01, act1_s + act2_s + act3_s)
+    act1_pct = round((act1_s / total) * 100.0, 1)
+    act2_pct = round((act2_s / total) * 100.0, 1)
+    act3_pct = round((act3_s / total) * 100.0, 1)
+    underweight = len(beats) >= 4 and (act3_pct < 24.0 or act3_n < min_act3_beats)
+    return {
+        "total_sec": round(total, 2),
+        "act1_sec": round(act1_s, 2),
+        "act2_sec": round(act2_s, 2),
+        "act3_sec": round(act3_s, 2),
+        "act1_pct": act1_pct,
+        "act2_pct": act2_pct,
+        "act3_pct": act3_pct,
+        "act1_beats": act1_n,
+        "act2_beats": act2_n,
+        "act3_beats": act3_n,
+        "min_act3_beats": min_act3_beats,
+        "max_dur_sec": max_dur_sec,
+        "act3_underweight": underweight,
+        "duration_exceeded": total > max_dur_sec,
+    }
+
+
+def enforce_three_act_balance(
+    beats: list[VirallsBeat],
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+) -> list[VirallsBeat]:
+    """Khóa trần thời lượng `short_30s`/`deep_180s` & đảm bảo số beat Hồi 3 đạt chuẩn."""
+    if not beats:
+        return []
+    cfg = DURATION_PRESET_CONFIG.get(target_duration_preset, DURATION_PRESET_CONFIG["standard_65s"])
+    max_beats = int(cfg["max_beats"])
+    max_dur = float(cfg.get("max_dur_sec", 90.0))
+    min_act3 = int(cfg.get("min_act3_beats", 3))
+    out = list(beats[:max_beats])
+
+    if target_duration_preset == "short_30s":
+        trimmed: list[VirallsBeat] = []
+        for b in out:
+            words = (b.voice or "").split()
+            if len(words) > 18:
+                short_v = " ".join(words[:18]).rstrip(",;:-")
+                if short_v and short_v[-1] not in ".!?":
+                    short_v += "."
+                trimmed.append(b.model_copy(update={"voice": short_v}))
+            else:
+                trimmed.append(b)
+        out = trimmed
+        while (
+            len(out) > 4 and compute_three_act_stats(out, "short_30s")["total_sec"] > max_dur - 1.5
+        ):
+            drop_candidates = [i for i in range(1, len(out) - 1) if out[i].beat_role in ACT2_ROLES]
+            if not drop_candidates:
+                break
+            out.pop(drop_candidates[-1])
+
+    if target_duration_preset == "deep_180s":
+        while (
+            len(out) > 14 and compute_three_act_stats(out, "deep_180s")["total_sec"] > max_dur - 3.0
+        ):
+            drop_candidates = [i for i in range(1, len(out) - 2) if out[i].beat_role in ACT2_ROLES]
+            if not drop_candidates:
+                break
+            out.pop(drop_candidates[-1])
+
+    if len(out) >= min_act3 + 1:
+        act3_count = sum(1 for b in out if b.beat_role in ACT3_ROLES)
+        if act3_count < min_act3:
+            tail_floor = max(1, len(out) - min_act3)
+            promotable = [
+                i
+                for i in range(len(out) - 1, tail_floor - 1, -1)
+                if out[i].beat_role not in ACT3_ROLES
+                and out[i].beat_role not in ("hook", "evidence")
+            ]
+            roles_cycle: tuple[BeatRole, ...] = ("payoff", "twist", "impact")
+            for k, idx in enumerate(promotable):
+                if act3_count >= min_act3:
+                    break
+                target_role = roles_cycle[min(k, len(roles_cycle) - 1)]
+                out[idx] = out[idx].model_copy(update={"beat_role": target_role})
+                act3_count += 1
+    return out
+
+
+def _propagate_static_studio_bans(
+    source_path: Path,
+    shots: Sequence[ShotInfo],
+    banned_shot_ids: Sequence[str],
+    *,
+    pair_thresh: float = 0.96,
+    centroid_thresh: float = 0.96,
+) -> list[str]:
+    """Tự bắt nốt các shot host ngồi cùng góc máy phòng thu bị AI bỏ sót giữa các trang sheet."""
+    base = list(dict.fromkeys(str(x).strip().upper() for x in banned_shot_ids if str(x).strip()))
+    src = Path(source_path)
+    if not src.is_file() or len(shots) < 4 or len(base) < 2:
+        return base
+
+    shot_map = {s.shot_id.upper(): s for s in shots}
+    valid_seed = [sid for sid in base if sid in shot_map]
+    if len(valid_seed) < 2:
+        return base
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            tiles = list(pool.map(lambda s: _sample_shot_mid_tile(src, s.mid, 64, 36), shots))
+        vecs: dict[str, np.ndarray] = {}
+        for sh, tile in zip(shots, tiles, strict=True):
+            small = np.asarray(tile.resize((8, 6)), dtype=np.float32).reshape(-1)
+            tile.close()
+            norm = float(np.linalg.norm(small))
+            if norm > 1e-6:
+                vecs[sh.shot_id.upper()] = small / norm
+
+        cluster_ids = [
+            a
+            for a in valid_seed
+            if a in vecs
+            and any(
+                a != b and b in vecs and float(np.dot(vecs[a], vecs[b])) >= pair_thresh
+                for b in valid_seed
+            )
+        ]
+        if len(cluster_ids) < 2:
+            return base
+
+        centroid = np.mean([vecs[a] for a in cluster_ids], axis=0)
+        c_norm = float(np.linalg.norm(centroid))
+        if c_norm <= 1e-6:
+            return base
+        centroid = centroid / c_norm
+
+        extra: list[str] = []
+        base_set = set(base)
+        for sh in shots:
+            sid = sh.shot_id.upper()
+            v = vecs.get(sid)
+            if (
+                sid not in base_set
+                and v is not None
+                and float(np.dot(v, centroid)) >= centroid_thresh
+            ):
+                extra.append(sid)
+        if extra:
+            logger.info("Studio-host cluster propagation bổ sung %s vào banned_shot_ids", extra)
+            return [*base, *extra]
+    except Exception as exc:
+        logger.debug("Bỏ qua studio-host propagation (%s)", exc)
+    return base
+
+
 def apply_banned_shot_cap(
     shots: Sequence[ShotInfo],
     ai_banned_shot_ids: Sequence[str],
     *,
     auto_banned_shot_ids: Sequence[str] = (),
     duration_sec: float = 0.0,
+    original_duration_sec: float = 0.0,
 ) -> list[str]:
-    """Giữ ổn định vùng sạch: xả bớt shot cấm do AI gắn quá tay nếu thiếu cảnh sạch."""
+    """Tách luật ban theo độ dài: clip ngắn `<=90s` áp Ban Cap 55%/40%; `>90s` giữ khóa."""
     valid_ids = {s.shot_id.upper() for s in shots}
     norm_auto = list(
         dict.fromkeys(
@@ -500,6 +737,15 @@ def apply_banned_shot_cap(
 
     total_shots = len(shots)
     banned_set = set(combined)
+    effective_src_dur = max(float(duration_sec or 0.0), float(original_duration_sec or 0.0))
+
+    if effective_src_dur > 90.0:
+        if len(banned_set) >= total_shots:
+            non_auto = [s for s in shots if s.shot_id.upper() not in set(norm_auto)] or list(shots)
+            keep_clean = max(non_auto, key=lambda s: s.end - s.start).shot_id.upper()
+            return [sid for sid in combined if sid != keep_clean]
+        return combined
+
     shot_ratio = len(banned_set) / total_shots
     total_dur = (
         float(duration_sec) if duration_sec > 0.0 else sum(max(0.0, s.end - s.start) for s in shots)
@@ -527,7 +773,7 @@ def _enforce_shot_audit_and_zoom_lock(
     shots: Sequence[ShotInfo],
     banned_shot_ids: Sequence[str],
 ) -> list[VirallsBeat]:
-    """Khóa sạch `banned_shot_ids`, chống trùng shot toàn bài & Single-Shot Zoom Lock."""
+    """Khóa `banned_shot_ids`, chặn `host_speech` vào `pause_listen`, chống nháy & Zoom Lock."""
     if not shots or not beats:
         return beats
 
@@ -543,17 +789,54 @@ def _enforce_shot_audit_and_zoom_lock(
         clean_shots = list(shots)
         banned_set = set()
 
+    smooth_clean = [s for s in clean_shots if (s.end - s.start) >= 1.4]
+    preferred_shots = smooth_clean if len(smooth_clean) >= 3 else clean_shots
+
     used_ids: set[str] = set()
     out: list[VirallsBeat] = []
+    last_body_end = 0.0
 
-    for b in beats:
+    for b_idx, b in enumerate(beats):
+        audio_mode: OrigAudioMode = b.orig_audio_mode
+        ev_mode: EvidenceMode = b.evidence_mode
+        want_pause = audio_mode == "pause_listen"
+
+        def _is_shot_ok(sh_id: str, *, for_pause: bool = want_pause) -> bool:
+            if sh_id not in shot_map or sh_id in banned_set or sh_id in used_ids:
+                return False
+            sh = shot_map[sh_id]
+            if for_pause and sh.audio_tag == "host_speech":
+                return False
+            return True
+
         req = [
             str(sid).strip().upper()
             for sid in (b.shot_ids or [])
-            if str(sid).strip().upper() in shot_map
-            and str(sid).strip().upper() not in banned_set
-            and str(sid).strip().upper() not in used_ids
+            if _is_shot_ok(str(sid).strip().upper())
         ]
+
+        base_pool = preferred_shots
+        if not req and want_pause:
+            non_host_ev = [
+                s
+                for s in clean_shots
+                if s.shot_id.upper() not in used_ids and s.audio_tag != "host_speech"
+            ]
+            action_ev = [s for s in non_host_ev if s.audio_tag in ("clean_action", "clean_quote")]
+            if action_ev:
+                req = [
+                    min(
+                        action_ev,
+                        key=lambda s: abs(s.mid - (b.src_start + b.src_end) / 2.0),
+                    ).shot_id.upper()
+                ]
+            elif non_host_ev:
+                base_pool = non_host_ev
+            else:
+                audio_mode = "mute"
+                want_pause = False
+                if b.beat_role == "evidence" or ev_mode == "source_audio":
+                    ev_mode = "sfx_evidence"
 
         if not req:
             overlapping = [
@@ -561,14 +844,13 @@ def _enforce_shot_audit_and_zoom_lock(
                     max(0.0, min(b.src_end, s.end) - max(b.src_start, s.start)),
                     s.shot_id.upper(),
                 )
-                for s in clean_shots
-                if s.shot_id.upper() not in used_ids
+                for s in base_pool
+                if _is_shot_ok(s.shot_id.upper())
                 and s.end > b.src_start + 0.05
                 and s.start < b.src_end - 0.05
             ]
             overlapping.sort(key=lambda row: (-row[0], shot_idx[row[1]]))
             if overlapping:
-                # Chỉ giữ các shot liên tục theo thứ tự thời gian nếu > 1 shot trùng khung
                 chosen_ov = [overlapping[0][1]]
                 if len(overlapping) > 1 and b.impact_fx == "none":
                     for _, sid in overlapping[1:]:
@@ -578,12 +860,18 @@ def _enforce_shot_audit_and_zoom_lock(
 
         if not req:
             mid_t = (b.src_start + b.src_end) / 2.0
-            avail = [s for s in clean_shots if s.shot_id.upper() not in used_ids]
-            pool = avail if avail else clean_shots
-            nearest = min(pool, key=lambda s: abs(s.mid - mid_t))
+            avail = [s for s in base_pool if _is_shot_ok(s.shot_id.upper())]
+            if not avail:
+                avail = [s for s in clean_shots if _is_shot_ok(s.shot_id.upper())]
+            if not avail:
+                avail = clean_shots
+            if b_idx >= 1 and b.beat_role != "hook":
+                fwd_avail = [s for s in avail if s.start >= last_body_end - 0.5]
+                if fwd_avail:
+                    avail = fwd_avail
+            nearest = min(avail, key=lambda s: abs(s.mid - mid_t))
             req = [nearest.shot_id.upper()]
 
-        # Bảo đảm cụm nhiều shot phải liền kề 100%, không nhảy cóc qua shot bị cấm
         contiguous = [req[0]]
         for sid in req[1:]:
             if shot_idx[sid] == shot_idx[contiguous[-1]] + 1:
@@ -593,8 +881,17 @@ def _enforce_shot_audit_and_zoom_lock(
         chosen = contiguous
         used_ids.update(chosen)
 
+        if audio_mode == "pause_listen" and any(
+            shot_map[sid].audio_tag == "host_speech" for sid in chosen
+        ):
+            audio_mode = "mute"
+            if b.beat_role == "evidence" or ev_mode == "source_audio":
+                ev_mode = "sfx_evidence"
+
         s_new = round(shot_map[chosen[0]].start, 2)
         e_new = round(shot_map[chosen[-1]].end, 2)
+        if b_idx >= 1 and b.beat_role != "hook":
+            last_body_end = max(last_body_end, e_new)
 
         fx = b.impact_fx
         f_subj = (b.focus_subject or "").strip()
@@ -612,12 +909,19 @@ def _enforce_shot_audit_and_zoom_lock(
             callout = None
             f_shot = f_shot if f_shot in chosen else ""
 
+        voice_txt = b.voice
+        if audio_mode == "pause_listen" or ev_mode == "sfx_evidence":
+            voice_txt = ""
+
         out.append(
             b.model_copy(
                 update={
                     "shot_ids": chosen,
                     "src_start": s_new,
                     "src_end": e_new,
+                    "voice": voice_txt,
+                    "orig_audio_mode": audio_mode,
+                    "evidence_mode": ev_mode,
                     "impact_fx": fx,
                     "callout_text": callout,
                     "focus_shot_id": f_shot or None,
@@ -639,6 +943,7 @@ def sanitize_viralls_beats(
     target_duration_preset: TargetDurationPreset = "standard_65s",
     shots: Sequence[ShotInfo] = (),
     banned_shot_ids: Sequence[str] = (),
+    original_duration_sec: float = 0.0,
 ) -> tuple[list[VirallsBeat], str]:
     """Hậu kiểm bắt buộc: kẹp biên giây, chống lặp/cấm shot, Single-Shot Zoom Lock & Pacing."""
     dur = max(0.1, float(duration_sec))
@@ -695,6 +1000,25 @@ def sanitize_viralls_beats(
         ]
         raw_focus_shot = str(data.get("focus_shot_id") or "").strip().upper() or None
         focus_subject = " ".join(str(data.get("focus_subject") or "").split()).strip()
+        visual_match = " ".join(str(data.get("visual_match") or "").split()).strip()
+        ev_raw = str(data.get("evidence_mode") or "none").strip().lower()
+        ev_mode: EvidenceMode = (
+            ev_raw if ev_raw in _VALID_EVIDENCE_MODES else "none"  # type: ignore[assignment]
+        )
+        if audio_mode == "pause_listen" and ev_mode == "none":
+            ev_mode = "source_audio"
+        raw_fxy = data.get("focus_xy") or (0.5, 0.5)
+        try:
+            fx_v = float(raw_fxy[0])
+            fy_v = float(raw_fxy[1])
+        except (TypeError, ValueError, IndexError):
+            fx_v, fy_v = 0.5, 0.5
+        if impact_fx == "none" and fx_v == 0.0 and fy_v == 0.0:
+            fx_v, fy_v = 0.5, 0.5
+        clamped_fxy = (
+            round(max(0.05, min(0.95, fx_v)), 4),
+            round(max(0.05, min(0.95, fy_v)), 4),
+        )
         cleaned.append(
             VirallsBeat(
                 id=bid,
@@ -706,12 +1030,14 @@ def sanitize_viralls_beats(
                 orig_audio_mode=audio_mode,
                 impact_fx=impact_fx,
                 impact_offset_ratio=round(offset_ratio, 2),
-                focus_xy=data.get("focus_xy") or (0.5, 0.5),
+                focus_xy=clamped_fxy,
                 callout_text=callout,
                 sfx_query=sfx_query,
                 shot_ids=raw_shot_ids,
                 focus_shot_id=raw_focus_shot,
                 focus_subject=focus_subject,
+                visual_match=visual_match,
+                evidence_mode=ev_mode,
             )
         )
 
@@ -719,10 +1045,16 @@ def sanitize_viralls_beats(
         return [], ""
 
     if shots:
-        effective_banned = apply_banned_shot_cap(shots, banned_shot_ids, duration_sec=dur)
+        effective_banned = apply_banned_shot_cap(
+            shots,
+            banned_shot_ids,
+            duration_sec=dur,
+            original_duration_sec=original_duration_sec,
+        )
         cleaned = _enforce_shot_audit_and_zoom_lock(cleaned, shots, effective_banned)
     else:
         cleaned = _deduplicate_beat_windows(cleaned, dur)
+    cleaned = enforce_three_act_balance(cleaned, target_duration_preset)
     max_five, max_freeze = pacing_budget_for_beats(len(cleaned), target_duration_preset)
 
     # 1. Trần PacingGovernor: tối đa `max_freeze` beat `freeze_red_callout` (ưu tiên twist/impact)
@@ -848,7 +1180,8 @@ def _ensure_beat_count_for_preset(
             }
         )
         out[longest_idx : longest_idx + 1] = [first, second]
-    if len(out) < 5:
+    min_floor = min(5, int(cfg["min_beats"]))
+    if len(out) < min_floor:
         step = round(max(0.8, duration_sec / 5.0), 2)
         rebuilt: list[VirallsBeat] = []
         roles: tuple[BeatRole, ...] = ("hook", "setup", "build", "impact", "payoff")
@@ -1027,7 +1360,15 @@ def _call_gemini_vision_director(
     ]
     seg_map_txt = "\n".join(seg_lines) if seg_lines else "(video nguồn đơn 1 khúc)"
     shot_lines = [
-        f"- {s.shot_id}: {s.start:.2f}–{s.end:.2f}s (dài {s.end - s.start:.2f}s)" for s in shots
+        (
+            f"- {s.shot_id}: {s.start:.2f}–{s.end:.2f}s (dài {s.end - s.start:.2f}s)"
+            + (
+                f" [AUDIO: {s.audio_tag}, peak {s.peak_dbfs:.1f}dB]"
+                if s.audio_tag is not None and s.peak_dbfs is not None
+                else ""
+            )
+        )
+        for s in shots
     ]
     shot_manifest = "\n".join(shot_lines) if shot_lines else "(không tách shot)"
     climax_txt = (
@@ -1083,8 +1424,9 @@ def _call_gemini_vision_director(
         f"{callout_guide}\n\n"
         "LUẬT CỨNG BẮT BUỘC (VI PHẠM SẼ BỊ TỪ CHỐI):\n"
         "1. AUDIT SHOT CẤM (`banned_shot_ids`): Soi TẤT CẢ các ô `[Sxx]` trên MỌI trang ảnh!\n"
-        "   - CHỈ gắn cờ cấm (`banned_shot_ids`) cho: (a) host / YouTuber phòng thu ngồi "
-        "bình luận chen ngang trước micro hoặc kệ đồ trên video tổng hợp dài, HOẶC "
+        "   - CHỈ gắn cờ cấm (`banned_shot_ids`) cho: (a) TẤT CẢ các ô quay host / YouTuber "
+        "phòng thu ngồi bình luận trước micro hoặc kệ đồ trên video tổng hợp dài (kể cả nếu nhãn "
+        "`AUDIO:` ghi `clean_quote` — vẫn CẤM tuyệt đối nếu thấy mặt host ngồi phòng thu!), HOẶC "
         "(b) khung chuyển cảnh đen/trắng/đơn sắc rác không có nội dung.\n"
         "   - CẤM TUYỆT ĐỐI gắn cờ cấm cho nhân vật chính đang diễn ra câu chuyện trong clip "
         "(người tham gia thử thách, nhân vật phỏng vấn, người đang ăn uống/nói chuyện/"
@@ -1104,22 +1446,50 @@ def _call_gemini_vision_director(
         "VÀ lời đọc beat đó viết THẬT GỌN **8–12 từ** (KHÔNG gộp 2 sự cố hay nhiều số km/h "
         "vào cùng 1 beat zoom để lời đọc ~3.2–4.2s vừa khít trong 1 shot)!\n"
         "   - Nếu beat dùng >= 2 shot HOẶC chọn shot ngắn < 2.2s -> BẮT BUỘC `impact_fx: 'none'`.\n"
-        "4. KẾT THÚC CỤ THỂ THEO `CLIMAX_FACTS`: CẢ 2 beat cuối cùng trong danh sách "
-        "(kể cả beat áp chót `twist` lẫn beat cuối cùng `payoff`) BẮT BUỘC phải nêu rõ "
-        "trực tiếp tên sự cố & con số thật từ `CLIMAX_FACTS` (VD: mỗi beat cuối nhắc ít nhất "
-        "1–2 chi tiết cụ thể như tên mẫu xe, số km, số giờ, lỗi điện/rò dầu/giới hạn phanh "
-        "— CẤM viết beat cuối chỉ là câu hỏi chung chung không nhắc tên xe/sự cố!).\n"
-        f"5. NHỊP CẮT GỌN & ĐỦ SỐ BEAT BẮT BUỘC: Chia thành **{preset_cfg['min_beats']}–"
-        f"{preset_cfg['max_beats']} beats**, mỗi beat CHỈ viết **1 câu ngắn 11–16 từ** (~3.5–4.5s) "
+        f"4. KHÓA BỐ CỤC 3 HỒI & KẾT CỤC THẬT (TỶ LỆ BẮT BUỘC):\n"
+        f"   - **Hồi 1 (`hook`, `setup`, 12%–20%):** 1–2 beat, đặt đúng 1 câu hỏi/xung đột "
+        f"khớp trực tiếp `headline_text`.\n"
+        f"   - **Hồi 2 (`build`, `tension`, `evidence`, 42%–52%):** đi đúng mạch nhân quả/"
+        f"thời gian, KHÔNG liệt kê lan man.\n"
+        f"   - **Hồi 3 (`twist`, `impact`, `payoff`, 28%–38%):** BẮT BUỘC tối thiểu "
+        f"**{preset_cfg['min_act3_beats']} beat riêng biệt**\n"
+        f"     (nguyên nhân cụ thể → bằng chứng/hậu quả thật từ `CLIMAX_FACTS` → câu chốt "
+        f"trả lời thẳng tiêu đề),\n"
+        f"     CẤM nén kết bài thành 1–2 câu cụt ngủn ở 10 giây cuối!\n"
+        + (
+            "   - **LUẬT `short_30s` 1 TRỌNG TÂM CỨNG:** CHỈ khai thác đúng 1 lát cắt/"
+            "sự kiện đắt giá nhất\n"
+            "     (không kể lịch sử nhiều năm), mỗi beat tối đa 14–18 từ để tổng <= 35s!\n"
+            if target_duration_preset == "short_30s"
+            else ""
+        )
+        + "5. NHỊP DẪN CHỨNG VIDEO & ÂM THANH (`evidence` / `pause_listen`):\n"
+        + "   - Nếu có shot `[AUDIO: clean_action ...]` hoặc `[AUDIO: clean_quote ...]`\n"
+        + "     khớp chủ đề (động cơ, pô xe, phản ứng thật), với video >= 45s chèn 1–2 beat\n"
+        + "     (`beat_role: 'evidence'`, `orig_audio_mode: 'pause_listen'`,\n"
+        + "      `voice: ''`, dài 1.8–3.2s) ngay sau câu dẫn mồi.\n"
+        + "   - **CẤM TUYỆT ĐỐI** đặt `orig_audio_mode: 'pause_listen'` lên shot `host_speech`.\n"
+        + "   - Nếu video essay bị host nói đè 100% (0 shot `clean_action`) mà nhắc tới "
+        "âm thanh đặc trưng,\n"
+        + "     có thể đặt 1 beat `beat_role: 'evidence'`, `evidence_mode: 'sfx_evidence'`,\n"
+        + "     `orig_audio_mode: 'mute'`, `voice: ''` kèm `sfx_query` phù hợp.\n"
+        + f"6. NHỊP CẮT GỌN, TRẬT TỰ CẢNH & `visual_match`: Chia thành "
+        f"**{preset_cfg['min_beats']}–"
+        f"{preset_cfg['max_beats']} beats**, mỗi beat CHỈ viết **1 câu ngắn 11–16 từ** "
         f"để tổng lời đọc đạt **{preset_cfg['target_words']} từ tiếng Việt** "
-        f"(tổng **{preset_cfg['target_sec']}s**, CẤM gộp nhiều câu vào 1 beat).\n"
-        '6. Beat có lời đọc đặt `orig_audio_mode: "mute"`. SFX chỉ đặt trên beat `intensity >= 4` '
-        'và `impact_fx != "none"`, CHỈ dùng `"deep bass drop"`, `"whoosh"`, '
-        '"cinematic hit", "riser" (CẤM comedy/cartoon/laugh/horn).\n'
-        "7. CẤM văn mẫu sáo rỗng & CẤM enum (`myth_reveal`...).\n"
-        f"8. PacingGovernor: tối đa {preset_cfg['max_intensity_5']} beat `intensity == 5`, "
+        f"(tổng **{preset_cfg['target_sec']}s**, CẤM gộp nhiều câu). "
+        f"Tránh dùng shot < 1.4s gây nháy cảnh ở 15s đầu; ngoài beat `hook` đầu, "
+        f"Hồi 2 & Hồi 3 xếp `shot_ids` theo trình tự mạch lạc. "
+        f"Mỗi beat điền `visual_match` mô tả đúng hình ảnh nhìn thấy trong shot đã chọn.\n"
+        + '7. Beat có lời đọc đặt `orig_audio_mode: "mute"`. SFX chỉ đặt trên beat '
+        "`intensity >= 4`\n"
+        '   và `impact_fx != "none"` (hoặc beat `sfx_evidence`), CHỈ dùng `"deep bass drop"`, '
+        '"whoosh",\n'
+        '   "cinematic hit", "riser", "engine rev" (CẤM comedy/cartoon/laugh/horn).\n'
+        "8. CẤM văn mẫu sáo rỗng & CẤM enum (`myth_reveal`...).\n"
+        f"9. PacingGovernor: tối đa {preset_cfg['max_intensity_5']} beat `intensity == 5`, "
         f'tối đa {preset_cfg["max_freeze"]} beat `freeze_red_callout`, `callout_text` để `""`.\n'
-        "9. Trả về đúng JSON object:\n"
+        "10. Trả về đúng JSON object:\n"
         "{\n"
         '  "banned_shot_ids": ["S02", "S07"],\n'
         '  "headline_text": "TIÊU ĐỀ IN HOA NGẮN GỌN <= 55 KÝ TỰ",\n'
@@ -1128,13 +1498,16 @@ def _call_gemini_vision_director(
         '  "beats": [\n'
         "    {\n"
         '      "id": "b01",\n'
-        '      "beat_role": "hook|setup|build|tension|impact|twist|payoff|reaction|outro",\n'
+        '      "beat_role": "hook|setup|build|tension|evidence|'
+        'impact|twist|payoff|reaction|outro",\n'
         '      "intensity": 1..5,\n'
         '      "shot_ids": ["S01"],\n'
         '      "src_start": 0.0,\n'
         '      "src_end": 2.4,\n'
+        '      "visual_match": "Mô tả hình ảnh thực tế trong shot S01",\n'
         '      "voice": "Lời thuyết minh tiếng Việt cụ thể bám sát hình & sự thật",\n'
         '      "orig_audio_mode": "mute|pause_listen",\n'
+        '      "evidence_mode": "none|source_audio|sfx_evidence",\n'
         '      "impact_fx": "none|slow_push_in|punch_zoom_shake|'
         'freeze_red_callout|slow_mo_twist",\n'
         '      "focus_shot_id": "S01",\n'
@@ -1256,6 +1629,9 @@ def generate_viralls_script(
     shots = list(source_meta.shots or [])
     if not shots and not reuse_existing_contact_sheet and src.is_file():
         shots = detect_shots(src)
+    eff_transcript = (transcript or source_meta.transcript or "").strip()
+    if shots and any(s.audio_tag is None for s in shots) and src.is_file():
+        shots = analyze_shot_audio_highlights(src, shots, transcript=eff_transcript)
 
     if reuse_existing_contact_sheet and cs_path.is_file():
         with Image.open(cs_path) as existing_im:
@@ -1274,13 +1650,13 @@ def generate_viralls_script(
             shot_ids=[s.shot_id for s in shots],
         )
     elif shots:
-        cs_meta = extract_shot_contact_sheet(src, shots, cs_path)
+        cs_shots = shots[:108]
+        cs_meta = extract_shot_contact_sheet(src, cs_shots, cs_path)
     else:
         max_cs_frames = 36 if approx_dur >= 65.0 else 24
         cs_meta = extract_timestamped_contact_sheet(src, cs_path, max_frames=max_cs_frames)
 
     duration_sec = float(source_meta.duration_sec or cs_meta.duration_sec or 5.0)
-    eff_transcript = (transcript or source_meta.transcript or "").strip()
     eff_notes = (context_notes or source_meta.context_notes or "").strip()
     eff_refs = list(reference_urls) if reference_urls else list(source_meta.reference_urls or [])
     ref_snippets = fetch_reference_snippets(eff_refs, transport=reference_transport)
@@ -1291,11 +1667,13 @@ def generate_viralls_script(
         target_duration_preset, DURATION_PRESET_CONFIG["standard_65s"]
     )
     min_req_beats = int(preset_cfg["min_beats"])
-    min_req_words = (
-        105
-        if target_duration_preset == "short_45s"
-        else (245 if target_duration_preset == "story_100s" else 195)
-    )
+    min_req_words = {
+        "short_30s": 60,
+        "short_45s": 105,
+        "standard_65s": 195,
+        "story_100s": 245,
+        "deep_180s": 390,
+    }.get(target_duration_preset, 195)
     try:
         raw_script = _call_gemini_vision_director(
             cs_meta.image_path,
@@ -1316,23 +1694,34 @@ def generate_viralls_script(
         raw_words = sum(
             len(str(b.get("voice") or "").split()) for b in raw_b if isinstance(b, dict)
         )
+        raw_act3_count = sum(
+            1
+            for b in raw_b
+            if isinstance(b, dict) and str(b.get("beat_role") or "").lower() in ACT3_ROLES
+        )
+        min_act3_req = int(preset_cfg.get("min_act3_beats", 3))
         if (
-            duration_sec >= 40.0
+            duration_sec >= 25.0
             and transport is None
-            and (len(raw_b) < min_req_beats or raw_words < min_req_words)
+            and (
+                len(raw_b) < min_req_beats
+                or raw_words < min_req_words
+                or raw_act3_count < min_act3_req
+            )
         ):
             retry_note = (
-                f"- Lần trước bạn chỉ viết {len(raw_b)} beats (~{raw_words} từ), vẫn chưa đủ "
-                f"{min_req_beats} beats / {min_req_words} từ!\n"
-                f"- BẮT BUỘC bổ sung thêm ít nhất {max(2, min_req_beats - len(raw_b) + 1)} beats "
-                f"(tổng ĐÚNG {min_req_beats}–{int(preset_cfg['max_beats'])} beats, >= 205 từ) "
-                "trải đều qua TẤT CẢ các phân đoạn sạch (đặc biệt bổ sung thêm beats giữa clip "
-                "và giữ nguyên 2 beat kết cục nêu rõ tên sự cố & con số cụ thể từ CLIMAX_FACTS)."
+                f"- Lần trước có {len(raw_b)} beats (~{raw_words} từ, "
+                f"{raw_act3_count} beat Hồi 3),\n"
+                f"  chưa đạt chuẩn ({min_req_beats}–{int(preset_cfg['max_beats'])} beats, "
+                f">={min_req_words} từ, tối thiểu {min_act3_req} beat Hồi 3 chiếm 28–38%)!\n"
+                "- BẮT BUỘC điều chỉnh lại phân bổ 3 hồi (Mở 12–20% · Thân 42–52% · Kết 28–38%)\n"
+                "  và bổ sung đủ số beat Hồi 3 nêu nguyên nhân, dẫn chứng & câu chốt."
             )
             logger.info(
-                "Kịch bản Viralls hơi ngắn (%d beats, %d từ) — gọi lại 1 lần để mở rộng",
+                "Kịch bản Viralls cần cân chỉnh (%d beats, %d từ, %d Hồi 3) — gọi lại 1 lần",
                 len(raw_b),
                 raw_words,
+                raw_act3_count,
             )
             expanded = _call_gemini_vision_director(
                 cs_meta.image_path,
@@ -1354,7 +1743,12 @@ def generate_viralls_script(
             exp_words = sum(
                 len(str(b.get("voice") or "").split()) for b in exp_b if isinstance(b, dict)
             )
-            if len(exp_b) >= len(raw_b) and exp_words >= raw_words:
+            exp_act3 = sum(
+                1
+                for b in exp_b
+                if isinstance(b, dict) and str(b.get("beat_role") or "").lower() in ACT3_ROLES
+            )
+            if (len(exp_b) >= len(raw_b) and exp_words >= raw_words) or exp_act3 > raw_act3_count:
                 raw_script = expanded
     except Exception as exc:
         if not allow_offline_fallback:
@@ -1366,11 +1760,17 @@ def generate_viralls_script(
             source_meta, duration_sec, tone, callout_reveal_mode=callout_reveal_mode
         )
 
-    banned_ids = apply_banned_shot_cap(
+    raw_ai_bans = _propagate_static_studio_bans(
+        src,
         shots,
         raw_script.get("banned_shot_ids") or (),
+    )
+    banned_ids = apply_banned_shot_cap(
+        shots,
+        raw_ai_bans,
         auto_banned_shot_ids=cs_meta.auto_banned_shot_ids or (),
         duration_sec=duration_sec,
+        original_duration_sec=source_meta.original_duration_sec,
     )
     raw_beats = raw_script.get("beats") or []
     sanitized, resolved_hero = sanitize_viralls_beats(
@@ -1383,6 +1783,7 @@ def generate_viralls_script(
         target_duration_preset=target_duration_preset,
         shots=shots,
         banned_shot_ids=banned_ids,
+        original_duration_sec=source_meta.original_duration_sec,
     )
     bounded = _ensure_beat_count_for_preset(sanitized, duration_sec, target_duration_preset)
     final_beats, final_hero = sanitize_viralls_beats(
@@ -1395,6 +1796,7 @@ def generate_viralls_script(
         target_duration_preset=target_duration_preset,
         shots=shots,
         banned_shot_ids=banned_ids,
+        original_duration_sec=source_meta.original_duration_sec,
     )
 
     headline = (

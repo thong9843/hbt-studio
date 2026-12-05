@@ -1610,9 +1610,11 @@ export const vi = {
     },
     durationPresetLabel: 'Thời lượng mục tiêu',
     durationPresets: {
+      short_30s: 'Short ~30s',
       short_45s: 'Ngắn ~45s',
       standard_65s: 'Chuẩn ~65s',
       story_100s: 'Kể sâu ~100s',
+      deep_180s: 'Chuyên sâu ~3 phút',
     },
     extractedSegmentsBadge: (count: number, totalMmss: string) =>
       `Đã trích ${count} khúc từ video ${totalMmss}`,

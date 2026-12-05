@@ -29,6 +29,7 @@ from hbt.viralls.models import (
     pacing_budget_for_beats,
 )
 from hbt.viralls.timelock import TimeLockPlan
+from hbt.viralls.vision_director import compute_three_act_stats
 
 
 class PreflightIssue(BaseModel):
@@ -311,6 +312,11 @@ def run_viralls_preflight(
         for s in (project.source.shots or [])
         if s.shot_id.upper() in banned_set
     ]
+    host_speech_intervals = [
+        (s.start, s.end, s.shot_id)
+        for s in (project.source.shots or [])
+        if s.audio_tag == "host_speech"
+    ]
 
     for item in items_src:
         bid = item.beat_id if plan is not None else item.id  # type: ignore[union-attr]
@@ -351,6 +357,25 @@ def run_viralls_preflight(
                     message=f"{bid} chạm shot {', '.join(hit_banned)}",
                 )
             )
+        if item.orig_audio_mode == "pause_listen" and host_speech_intervals:
+            hit_host_speech = [
+                hs_id
+                for cs, ce in intervals
+                for hs_s, hs_e, hs_id in host_speech_intervals
+                if min(ce, hs_e) - max(cs, hs_s) > 0.05
+            ]
+            if hit_host_speech:
+                issues.append(
+                    PreflightIssue(
+                        level="warn",
+                        code="PAUSE_LISTEN_ON_HOST_SPEECH",
+                        beat_id=bid,
+                        message=(
+                            f"{bid} đặt pause_listen trên shot có lời host "
+                            f"({', '.join(dict.fromkeys(hit_host_speech))})."
+                        ),
+                    )
+                )
         if dur < 0.8:
             issues.append(
                 PreflightIssue(
@@ -430,6 +455,33 @@ def run_viralls_preflight(
                 message=f"Số beat freeze_red_callout ({n_freeze}) vượt trần {max_freeze}.",
             )
         )
+
+    if len(items_src) >= 4:
+        act_stats = compute_three_act_stats(items_src, project.style.target_duration_preset)
+        if act_stats["act3_underweight"]:
+            issues.append(
+                PreflightIssue(
+                    level="warn",
+                    code="ACT3_UNDERWEIGHT",
+                    message=(
+                        f"Hồi 3 mới chiếm {act_stats['act3_pct']:.1f}% "
+                        f"({act_stats['act3_beats']} beat), "
+                        f"dưới chuẩn 28–38% (>= {act_stats['min_act3_beats']} beat)."
+                    ),
+                )
+            )
+        if act_stats["duration_exceeded"]:
+            issues.append(
+                PreflightIssue(
+                    level="warn",
+                    code="DURATION_CAP_EXCEEDED",
+                    message=(
+                        f"Tổng thời lượng {act_stats['total_sec']:.1f}s vượt trần "
+                        f"{act_stats['max_dur_sec']:.0f}s của gói "
+                        f"{project.style.target_duration_preset}."
+                    ),
+                )
+            )
 
     target_dir = (
         Path(out_dir)

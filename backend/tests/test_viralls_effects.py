@@ -5,17 +5,21 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image
 
+from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
 from hbt.viralls.effects import (
     VirallsOverlayBank,
     apply_zoom_and_shake,
+    blend_cross_dissolve_rgb,
     compose_frame_layout,
     compose_frame_with_camera,
     compute_effect_transform,
     compute_safe_zone,
     compute_smart_blur_stage_rect,
     draw_freeze_red_callout,
+    render_viralls_video_stream,
 )
 from hbt.viralls.models import VirallsStyle
+from hbt.viralls.timelock import LockedBeat, ShotClip, TimeLockPlan
 
 
 def test_compose_frame_layout_smart_blur_and_headline_frame() -> None:
@@ -250,3 +254,112 @@ def test_v5_balanced_16_9_framing_and_offcenter_focus_projection() -> None:
     yy, yx = np.where(yellow_mask)
     assert abs(float(rx.mean()) - float(yx.mean())) < 35.0
     assert abs(float(ry.mean()) - float(yy.mean())) < 35.0
+
+
+def test_v53_cross_dissolve_blend_and_stream_transition(tmp_path) -> None:
+    a = np.full((64, 64, 3), [220, 20, 20], dtype=np.uint8)
+    b = np.full((64, 64, 3), [20, 20, 220], dtype=np.uint8)
+    mid = blend_cross_dissolve_rgb(a, b, 0.5)
+    assert 105 <= int(mid[0, 0, 0]) <= 130
+    assert 105 <= int(mid[0, 0, 2]) <= 130
+
+    # Tạo clip 2s: 0-1s đỏ đặc, 1-2s xanh dương đặc, chạy render_viralls_video_stream @ 30fps
+    src = tmp_path / "colors.mp4"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:size=320x568:rate=30:duration=1.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:size=320x568:rate=30:duration=1.0",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(src),
+        ],
+        timeout=30.0,
+    )
+    out_mp4 = tmp_path / "dissolve_out.mp4"
+    plan = TimeLockPlan(
+        source_duration_sec=2.0,
+        total_duration_sec=2.0,
+        beats=[
+            LockedBeat(
+                beat_id="b01",
+                beat_index=0,
+                timeline_start=0.0,
+                timeline_end=1.0,
+                duration_sec=1.0,
+                orig_src_start=0.0,
+                orig_src_end=1.0,
+                eff_src_start=0.0,
+                eff_src_end=1.0,
+                shot_ids=["S01"],
+                shot_clips=[ShotClip(shot_id="S01", src_start=0.0, src_end=1.0, timeline_dur=1.0)],
+            ),
+            LockedBeat(
+                beat_id="b02",
+                beat_index=1,
+                timeline_start=1.0,
+                timeline_end=2.0,
+                duration_sec=1.0,
+                orig_src_start=1.0,
+                orig_src_end=2.0,
+                eff_src_start=1.0,
+                eff_src_end=2.0,
+                shot_ids=["S02"],
+                shot_clips=[ShotClip(shot_id="S02", src_start=1.0, src_end=2.0, timeline_dur=1.0)],
+            ),
+        ],
+    )
+    render_viralls_video_stream(
+        plan,
+        src,
+        VirallsStyle(credit_label="Credit: @demo"),
+        out_mp4,
+        width=360,
+        height=640,
+        fps=30,
+    )
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 1024
+
+    # Lấy frame tại 1.03s (vừa qua điểm cắt beat -> đang cross-dissolve đỏ -> xanh dương)
+    import subprocess
+
+    from hbt.pipeline.ffutil import ffmpeg_exe
+
+    pr = subprocess.run(
+        [
+            ffmpeg_exe(),
+            "-hide_banner",
+            "-v",
+            "error",
+            "-ss",
+            "1.04",
+            "-i",
+            str(out_mp4),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    frame = np.frombuffer(pr.stdout[: 360 * 640 * 3], dtype=np.uint8).reshape((640, 360, 3))
+    center = frame[320, 180]
+    assert int(center[0]) > 40 and int(center[2]) > 40  # Pha trộn cả đỏ lẫn xanh dương

@@ -1,5 +1,6 @@
 """Động cơ thứ 5: Viralls (`/viralls`) — Ingest, Channel Radar, Vision Director & Render 60fps."""
 
+from hbt.viralls.audio_evidence import analyze_shot_audio_highlights
 from hbt.viralls.ingest import (
     detect_shots,
     ingest_source,
@@ -14,9 +15,11 @@ from hbt.viralls.models import (
     VIRALLS_AI_MODEL,
     CalloutRevealMode,
     ContactSheetMeta,
+    EvidenceMode,
     IngestResult,
     ScriptMeta,
     SelectedSegment,
+    ShotAudioTag,
     ShotInfo,
     SourceMeta,
     TargetDurationPreset,
@@ -52,7 +55,10 @@ from hbt.viralls.timelock import (
     build_timelock_plan,
     synthesize_viralls_beats,
 )
+from hbt.viralls.tts_pronunciation import normalize_viralls_tts_text
 from hbt.viralls.vision_director import (
+    compute_three_act_stats,
+    enforce_three_act_balance,
     extract_shot_contact_sheet,
     extract_timestamped_contact_sheet,
     generate_viralls_script,
@@ -63,6 +69,7 @@ __all__ = [
     "CalloutRevealMode",
     "ContactSheetMeta",
     "DEFAULT_SOURCE_CACHE_MAX_BYTES",
+    "EvidenceMode",
     "IngestResult",
     "LockedBeat",
     "MAX_FREEZE_CALLOUT_BEATS",
@@ -72,6 +79,7 @@ __all__ = [
     "STRONG_IMPACT_FX",
     "ScriptMeta",
     "SelectedSegment",
+    "ShotAudioTag",
     "ShotInfo",
     "SourceMeta",
     "TargetDurationPreset",
@@ -84,12 +92,15 @@ __all__ = [
     "VirallsRenderResult",
     "VirallsScriptResult",
     "VirallsStyle",
+    "analyze_shot_audio_highlights",
     "build_timelock_plan",
     "cleanup_source_cache",
     "compute_laplacian_sharpness",
+    "compute_three_act_stats",
     "create_viralls_project",
     "delete_viralls_project",
     "detect_shots",
+    "enforce_three_act_balance",
     "extract_sharpest_hero_frame",
     "extract_shot_contact_sheet",
     "extract_timestamped_contact_sheet",
@@ -99,6 +110,7 @@ __all__ = [
     "ingest_source",
     "list_viralls_projects",
     "load_viralls_project",
+    "normalize_viralls_tts_text",
     "render_viralls",
     "run_viralls_preflight",
     "sanitize_viralls_beats",

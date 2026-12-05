@@ -29,6 +29,7 @@ from hbt.shared.ffmpeg_utils import (
     run_ffmpeg_low_prio,
 )
 from hbt.shared.llm.gemini import GeminiClientError, generate_structured_json
+from hbt.viralls.audio_evidence import analyze_shot_audio_highlights
 from hbt.viralls.models import (
     DEFAULT_SOURCE_CACHE_MAX_BYTES,
     VIRALLS_AI_MODEL,
@@ -497,6 +498,15 @@ def fetch_reference_snippets(
 
 
 _SEGMENT_PRESET_BUDGETS: dict[TargetDurationPreset, dict[str, Any]] = {
+    "short_30s": {
+        "seg_count_label": "3–4",
+        "seg_len_label": "8–12",
+        "min_total_s": 35.0,
+        "target_total_label": "38–48",
+        "max_total_s": 52.0,
+        "n_fallback": 3,
+        "seg_len_fallback": 12.0,
+    },
     "short_45s": {
         "seg_count_label": "5–6",
         "seg_len_label": "10–18",
@@ -522,6 +532,15 @@ _SEGMENT_PRESET_BUDGETS: dict[TargetDurationPreset, dict[str, Any]] = {
         "target_total_label": "120–145",
         "max_total_s": 155.0,
         "n_fallback": 7,
+        "seg_len_fallback": 19.0,
+    },
+    "deep_180s": {
+        "seg_count_label": "10–12",
+        "seg_len_label": "14–22",
+        "min_total_s": 175.0,
+        "target_total_label": "180–215",
+        "max_total_s": 225.0,
+        "n_fallback": 10,
         "seg_len_fallback": 19.0,
     },
 }
@@ -1039,7 +1058,10 @@ def _fallback_story_segments(
                 }
             )
     else:
-        anchors = (0.04, 0.22, 0.44, 0.62, 0.78, 0.88, 0.93)[:n_target]
+        if n_target <= 1:
+            anchors = [0.5]
+        else:
+            anchors = [0.03 + (0.90 * i) / (n_target - 1) for i in range(n_target)]
         for ratio in anchors:
             s0 = round(max(0.0, min(main_end - seg_len, main_end * ratio)), 2)
             e0 = round(min(main_end, s0 + seg_len), 2)
@@ -1122,6 +1144,9 @@ def select_story_segments_with_climax(
         "   - Xung đột / Đấu khẩu / Cao trào giữa truyện (45–75% video)\n"
         "   - **2 phân đoạn CUỐI CÙNG (~30–40s tổng cộng) BẮT BUỘC phải bao trùm đúng "
         "các `timestamp_sec` trong `climax_facts`** — tuyệt đối không dừng ở đoạn dạo cảnh!\n"
+        "   - Ưu tiên các khúc giàu B-roll / cảnh hành động / sản phẩm / động cơ / "
+        "bằng chứng thực tế,\n"
+        "     tránh cắt vào đoạn host ngồi nói chuyện dài trước micro trong phòng thu.\n"
         f"3. Chapters ({len(chapters)}):\n"
         + ("\n".join(chap_lines) if chap_lines else "(không có chapter)")
         + f"\n4. Top Heatmap: {json.dumps(top_heat, ensure_ascii=False)}\n"
@@ -1659,6 +1684,10 @@ def ingest_source(
 
     has_speech = _count_transcript_words(transcript) >= 6
     detected_shots = detect_shots(source_path) if source_path.is_file() else []
+    if detected_shots and source_path.is_file():
+        detected_shots = analyze_shot_audio_highlights(
+            source_path, detected_shots, transcript=transcript
+        )
 
     source_meta = SourceMeta(
         url=str(meta.get("webpage_url") or clean_url),
