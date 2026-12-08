@@ -2089,9 +2089,10 @@ class JobManager:
         voice_id: str = "adam_bua",
         context_notes: str = "",
         reference_urls: list[str] | None = None,
-        callout_reveal_mode: str = "tease_then_reveal",
+        callout_reveal_mode: str = "off",
         mute_source_on_vo: bool = True,
         target_duration_preset: str = "standard_65s",
+        bgm_track: str = "auto",
     ) -> Job:
         """Đưa job tạo dự án Viralls (Ingest + Vision Director) vào hàng đợi chung."""
         clean_url = (url or "").strip()
@@ -2127,6 +2128,7 @@ class JobManager:
             "callout_reveal_mode": callout_reveal_mode,
             "mute_source_on_vo": bool(mute_source_on_vo),
             "target_duration_preset": target_duration_preset or "standard_65s",
+            "bgm_track": (bgm_track or "auto").strip() or "auto",
         }
         job._progress(
             3.0,
@@ -2157,9 +2159,10 @@ class JobManager:
         reference_urls = [
             str(u).strip() for u in (opts.get("reference_urls") or []) if str(u).strip()
         ]
-        callout_reveal_mode = str(opts.get("callout_reveal_mode") or "tease_then_reveal")
+        callout_reveal_mode = str(opts.get("callout_reveal_mode") or "off")
         mute_source_on_vo = bool(opts.get("mute_source_on_vo", True))
         target_duration_preset = str(opts.get("target_duration_preset") or "standard_65s")
+        bgm_track = str(opts.get("bgm_track") or "auto").strip() or "auto"
         ws = self.storage.workspace_dir
         pdir = viralls_project_dir(ws, job.slug)
         pdir.mkdir(parents=True, exist_ok=True)
@@ -2173,6 +2176,7 @@ class JobManager:
                     pdir,
                     workspace_dir=ws,
                     target_duration_preset=target_duration_preset,  # type: ignore[arg-type]
+                    context_notes=context_notes,
                 )
                 job.token.check()
 
@@ -2220,6 +2224,7 @@ class JobManager:
                         mute_source_on_vo=mute_source_on_vo,
                         callout_reveal_mode=callout_reveal_mode,  # type: ignore[arg-type]
                         target_duration_preset=target_duration_preset,  # type: ignore[arg-type]
+                        bgm_track=bgm_track,
                     ),
                     beats=script_res.beats,
                     thumbnail=script_res.thumbnail,

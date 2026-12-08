@@ -705,3 +705,118 @@ def test_v53_smart_bgm_profile_blocks_pizzicato_and_calibrates_voice_ducking(
         _ = wf  # chỉ kiểm file sinh ra tồn tại
     # BGM calibrated voice diff -18 dB & pause_listen fade 0.15s đã kiểm ở viralls_mix_audit.json
     assert float(np.sqrt(np.mean((np.zeros(4, dtype=np.float32)) ** 2))) == 0.0
+
+
+def test_v54_bgm_metadata_block_and_explicit_track_plus_vo_leak_mute(tmp_path: Path) -> None:
+    import json
+
+    lib = tmp_path / "library"
+    music_dir = lib / "music"
+    music_dir.mkdir(parents=True)
+    # File 1 tên trung tính nhưng metadata moods lại mang comic/hài hước -> BẮT BUỘC bị chặn!
+    funny_wav = music_dir / "nkbloom-sprint-track.wav"
+    drama_wav = music_dir / "leberch-deep-cinematic.wav"
+    for p, freq in ((funny_wav, 660), (drama_wav, 130)):
+        run_ffmpeg_low_prio(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency={freq}:sample_rate=44100:duration=4.0",
+                "-c:a",
+                "pcm_s16le",
+                str(p),
+            ],
+            timeout=20.0,
+        )
+    (music_dir / "index.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "sprint-fun",
+                    "file": "nkbloom-sprint-track.wav",
+                    "title": "Sprint Track",
+                    "moods": ["comic", "hài hước"],
+                    "tags": ["funny", "bouncy"],
+                },
+                {
+                    "id": "deep-cine",
+                    "file": "leberch-deep-cinematic.wav",
+                    "title": "Deep Theme",
+                    "moods": ["drama", "kịch tính"],
+                    "tags": ["cinematic", "action"],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    src_mp4 = tmp_path / "source.mp4"
+    _make_synthetic_av_clip(src_mp4, duration_s=4.5)
+    vo = tmp_path / "vo.wav"
+    write_fallback_speech_wav_atomic(vo, "Bugatti Chiron 40 tỷ.", sample_rate=24000, audible=True)
+
+    plan = TimeLockPlan(
+        source_duration_sec=4.5,
+        total_duration_sec=4.0,
+        beats=[
+            LockedBeat(
+                beat_id="b01",
+                beat_index=0,
+                timeline_start=0.0,
+                timeline_end=2.0,
+                duration_sec=2.0,
+                orig_src_start=0.0,
+                orig_src_end=2.0,
+                eff_src_start=0.0,
+                eff_src_end=2.0,
+                shot_ids=["S01"],
+                voice="Bugatti.",
+                voice_wav_path=vo,
+                voice_dur_sec=1.5,
+            ),
+            LockedBeat(
+                beat_id="b02",
+                beat_index=1,
+                timeline_start=2.0,
+                timeline_end=4.0,
+                duration_sec=2.0,
+                orig_src_start=2.0,
+                orig_src_end=4.0,
+                eff_src_start=2.0,
+                eff_src_end=4.0,
+                shot_ids=["S02"],
+                voice="",
+                orig_audio_mode="pause_listen",
+                evidence_mode="source_audio",
+            ),
+        ],
+    )
+    audit_auto: dict[str, list[str]] = {}
+    build_viralls_master_audio(
+        plan,
+        src_mp4,
+        tmp_path / "b_auto",
+        music_mood="kich_tinh",
+        topic_text="Bugatti Chiron Việt Nam",
+        library_dir=lib,
+        workspace_dir=tmp_path / "ws1",
+        mute_source_on_vo=True,
+        shot_audio_tags={"S01": "host_speech", "S02": "clean_quote"},
+        audit_out=audit_auto,
+    )
+    assert audit_auto["bgm"] == ["leberch-deep-cinematic.wav"]
+    assert "nkbloom-sprint-track.wav" not in audit_auto["bgm"]
+
+    audit_none: dict[str, list[str]] = {}
+    build_viralls_master_audio(
+        plan,
+        src_mp4,
+        tmp_path / "b_none",
+        bgm_track="none",
+        library_dir=lib,
+        workspace_dir=tmp_path / "ws2",
+        audit_out=audit_none,
+    )
+    assert audit_none["bgm"] == []

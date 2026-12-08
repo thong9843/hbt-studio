@@ -224,7 +224,7 @@ def synthesize_viralls_beats(
         wav_path = target_dir / f"voice_{beat.id}.wav"
         hash_path = target_dir / f"voice_{beat.id}.sha256"
         sig = hashlib.sha256(
-            f"{spoken}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}|v53pron190".encode()
+            f"{spoken}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}|v54pron191".encode()
         ).hexdigest()
 
         if (
@@ -367,7 +367,10 @@ def _plan_clean_shot_clips_for_beat(
 
     def _pick_next(exclude_ids: set[str], after_t: float | None = None) -> ShotInfo | None:
         pool = [s for s in clean_shots if s.shot_id.upper() not in exclude_ids]
-        if in_first_15s:
+        long_22 = [s for s in pool if (s.end - s.start) >= 2.2]
+        if len(long_22) >= 2:
+            pool = long_22
+        elif in_first_15s:
             long_pool = [s for s in pool if (s.end - s.start) >= 1.8]
             if long_pool:
                 pool = long_pool
@@ -603,8 +606,13 @@ def build_timelock_plan(
         ):
             if has_clean_shot_mode:
                 want_pause = b_orig_audio_mode == "pause_listen"
+                has_audio_tags = any(s.audio_tag is not None for s in trimmed_clean_shots)
                 ev_pool = (
-                    [s for s in trimmed_clean_shots if s.audio_tag != "host_speech"]
+                    [
+                        s
+                        for s in trimmed_clean_shots
+                        if (s.audio_tag == "clean_action" if has_audio_tags else True)
+                    ]
                     if want_pause
                     else list(clean_shots)
                 )
@@ -613,9 +621,7 @@ def build_timelock_plan(
                     None,
                 )
                 if req is None and ev_pool:
-                    action_pool = [
-                        s for s in ev_pool if s.audio_tag in ("clean_action", "clean_quote")
-                    ]
+                    action_pool = [s for s in ev_pool if s.audio_tag == "clean_action"]
                     pick_pool = action_pool if action_pool else ev_pool
                     req = min(
                         pick_pool,

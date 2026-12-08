@@ -127,6 +127,19 @@ function baseRoutes(extra: Record<string, unknown> = {}) {
       provider: 'vieneu',
       voices: [{ id: 'adam_bua', label: 'Adam Bua' }],
     },
+    'GET /api/music': [
+      {
+        id: 'drama-slow-burn-confession',
+        file: 'alex-morgan-drama-slow-burn-confession-578478.mp3',
+        title: 'Drama Slow Burn Confession',
+        artist: 'Alex Morgan',
+        source: 'Pixabay',
+        url: '',
+        license: 'Pixabay',
+        moods: ['drama', 'kịch tính'],
+        bpm: null,
+      },
+    ],
     'GET /api/viralls/projects': {
       items: [
         {
@@ -405,6 +418,8 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     const user = userEvent.setup();
     const longDetail = structuredClone(demoDetail);
     (longDetail.project.source as Record<string, unknown>).original_duration_sec = 1503.0;
+    (longDetail.project.source as Record<string, unknown>).selected_story_chapter =
+      'Bugatti tại Việt Nam';
     (longDetail.project.source as Record<string, unknown>).selected_segments = [
       {
         orig_start: 10,
@@ -449,6 +464,11 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     expect(await screen.findByTestId('viralls-segments-badge')).toHaveTextContent(
       'Đã trích 3 khúc từ video 25:03',
     );
+    expect(screen.getByTestId('viralls-chapter-badge')).toHaveTextContent(
+      '1 góc truyện: Bugatti tại Việt Nam',
+    );
+    expect(screen.getByRole('combobox', { name: 'Nhạc nền (BGM)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Nghe thử' })).toBeDisabled();
     const storyBtns = screen.getAllByRole('button', { name: 'Kể sâu ~100s' });
     await user.click(storyBtns[storyBtns.length - 1]);
     expect(storyBtns[storyBtns.length - 1]).toHaveAttribute('aria-pressed', 'true');

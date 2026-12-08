@@ -76,6 +76,7 @@ class ShotInfo(BaseModel):
     peak_dbfs: float | None = None
     rms_dbfs: float | None = None
     speech_ratio: float | None = None
+    source_transcript: str = ""
 
 
 class SelectedSegment(BaseModel):
@@ -120,6 +121,7 @@ class SourceMeta(BaseModel):
     section_start: float | None = Field(default=None, ge=0.0)
     section_end: float | None = Field(default=None, ge=0.0)
     selected_segments: list[SelectedSegment] = Field(default_factory=list)
+    selected_story_chapter: str = ""
     shots: list[ShotInfo] = Field(default_factory=list)
     banned_shot_ids: list[str] = Field(default_factory=list)
     climax_facts: list[str] = Field(default_factory=list)
@@ -151,9 +153,10 @@ class VirallsStyle(BaseModel):
     voice_id: str = "adam_bua"
     voice_speed: float = Field(default=1.08, ge=0.7, le=1.5)
     music_mood: str = "kich_tinh"
+    bgm_track: str = "auto"
     include_outro: bool = True
     mute_source_on_vo: bool = True
-    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal"
+    callout_reveal_mode: CalloutRevealMode = "off"
     target_duration_preset: TargetDurationPreset = "standard_65s"
 
     @field_validator("credit_label")
@@ -253,6 +256,7 @@ class IngestResult(BaseModel):
     heatmap: list[dict[str, Any]] = Field(default_factory=list)
     downloaded_section: tuple[float, float] | None = None
     selected_segments: list[SelectedSegment] = Field(default_factory=list)
+    selected_story_chapter: str = ""
     climax_facts: list[str] = Field(default_factory=list)
     shots: list[ShotInfo] = Field(default_factory=list)
     evicted_cache_files: list[str] = Field(default_factory=list)

@@ -1226,7 +1226,15 @@ export interface VirallsSourceMeta {
   section_start?: number | null;
   section_end?: number | null;
   selected_segments?: VirallsSelectedSegment[];
-  shots?: Array<{ shot_id: string; start: number; end: number; mid: number }>;
+  selected_story_chapter?: string;
+  shots?: Array<{
+    shot_id: string;
+    start: number;
+    end: number;
+    mid: number;
+    audio_tag?: string | null;
+    source_transcript?: string;
+  }>;
   banned_shot_ids?: string[];
   climax_facts?: string[];
   auto_cleanup_source: boolean;
@@ -1244,6 +1252,7 @@ export interface VirallsStyle {
   voice_id: string;
   voice_speed: number;
   music_mood: string;
+  bgm_track?: string;
   include_outro: boolean;
   mute_source_on_vo?: boolean;
   callout_reveal_mode?: VirallsCalloutRevealMode;

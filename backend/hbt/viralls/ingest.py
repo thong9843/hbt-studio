@@ -657,6 +657,54 @@ def _summarize_transcript_across_timeline(
     return "\n".join(picked)[:max_chars]
 
 
+def attach_shot_transcripts(
+    shots: Sequence[ShotInfo],
+    transcript: str,
+) -> list[ShotInfo]:
+    """Ánh xạ lời thoại nguồn theo mốc giây cục bộ vào từng shot (`source_transcript`)."""
+    if not shots:
+        return []
+    raw_lines = (transcript or "").splitlines()
+    entries: list[tuple[float, str]] = []
+    time_re = re.compile(r"^\s*\[(?:(\d+):)?(\d+(?:\.\d+)?)s?\]\s*(.*)$")
+    for line in raw_lines:
+        m = time_re.match(line)
+        if not m:
+            continue
+        mins = int(m.group(1) or 0)
+        secs = float(m.group(2))
+        t_val = max(0.0, mins * 60.0 + secs)
+        body = re.sub(r"\[[^\]]+\]", " ", m.group(3) or "").strip()
+        if body:
+            entries.append((t_val, body))
+
+    if not entries:
+        return list(shots)
+
+    entries.sort(key=lambda r: r[0])
+    spans: list[tuple[float, float, str]] = []
+    for idx, (t0, body) in enumerate(entries):
+        est = max(1.2, min(6.5, len(body.split()) / 2.5))
+        t1 = t0 + est
+        if idx + 1 < len(entries) and entries[idx + 1][0] > t0:
+            t1 = min(t1, entries[idx + 1][0])
+        spans.append((t0, max(t0 + 0.2, t1), body))
+
+    out: list[ShotInfo] = []
+    for sh in shots:
+        matched: list[str] = []
+        s_lo = max(0.0, sh.start - 0.5)
+        s_hi = sh.end + 0.5
+        for t0, t1, body in spans:
+            if t1 >= s_lo and t0 <= s_hi and body not in matched:
+                matched.append(body)
+        joined = " ".join(matched).strip()
+        if len(joined) > 160:
+            joined = joined[:157].rsplit(" ", 1)[0].strip() + "..."
+        out.append(sh.model_copy(update={"source_transcript": joined}))
+    return out
+
+
 def _remap_transcript_to_segments(
     entries: Sequence[tuple[float, str]],
     segments: Sequence[SelectedSegment],
@@ -724,11 +772,12 @@ def _normalize_selected_segments(
     duration_sec: float,
     *,
     max_total_s: float,
+    max_seg_len: float = 24.0,
 ) -> list[SelectedSegment]:
     """Chuẩn hóa danh sách phân đoạn: tăng dần, không chồng chéo, không vượt trần tải."""
     dur = max(1.0, float(duration_sec))
     min_seg_len = min(8.0, dur)
-    max_seg_len = 24.0
+    max_seg_len = max(min_seg_len, float(max_seg_len))
     parsed: list[tuple[float, float, str, str]] = []
     for item in raw_segments:
         if not isinstance(item, dict):
@@ -799,7 +848,252 @@ _SPONSOR_OUTRO_RE = re.compile(
     r"(?i)\b(sponsor|outro|merch|subscribe|promo|advert|"
     r"ad read|patreon|giveaway|credit|ending|thanks)\b"
 )
+_INTRO_CHAPTER_RE = re.compile(r"(?i)^(?:intro|mở đầu|giới thiệu|prologue|teaser)\b")
+_LISTICLE_TITLE_RE = re.compile(
+    r"(?i)(?:top\s+\d+|\b\d+\s+(?:sự thật|điều|bí mật|fact|facts|thing|things|reason|reasons|"
+    r"secret|secrets|myth|myths)\b|tổng hợp\s+\d+)"
+)
+_STORY_APPEAL_RE = re.compile(
+    r"(?i)(?:việt nam|hà nội|sài gòn|tỷ|triệu|giá|scandal|thảm họa|phá sản|hồi sinh|"
+    r"sai lầm|sự cố|kỷ lục|đối đầu|bí mật|khách vip|bị|lỗi|tự chế|chiron|veyron|bugatti)"
+)
 _PTS_TIME_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
+
+
+def _match_chapter_for_notes(
+    chapters: Sequence[dict[str, Any]],
+    context_notes: str,
+) -> dict[str, Any] | None:
+    notes = (context_notes or "").strip().lower()
+    if not notes:
+        return None
+    note_tokens = {tok for tok in re.findall(r"[^\W_]+", notes) if len(tok) >= 3}
+    best_ch: dict[str, Any] | None = None
+    best_score = 0
+    for ch in chapters:
+        title = str(ch.get("title") or "").strip().lower()
+        if not title:
+            continue
+        if title in notes:
+            return ch
+        ch_tokens = {tok for tok in re.findall(r"[^\W_]+", title) if len(tok) >= 3}
+        hits = len(note_tokens & ch_tokens)
+        if hits >= 2 or (hits >= 1 and len(ch_tokens) <= 2):
+            if hits > best_score:
+                best_score = hits
+                best_ch = ch
+    return best_ch
+
+
+def detect_multi_topic_source(
+    meta: dict[str, Any],
+    duration_sec: float,
+    context_notes: str = "",
+) -> dict[str, Any]:
+    """Nhận diện video dài dạng Listicle/nhiều chương rời rạc để khóa đúng 1 góc truyện."""
+    chapters = [c for c in (meta.get("chapters") or []) if isinstance(c, dict)]
+    content_chapters = [
+        c
+        for c in chapters
+        if not _is_sponsor_or_outro_chapter(str(c.get("title") or ""))
+        and not _INTRO_CHAPTER_RE.search(str(c.get("title") or "").strip())
+        and (float(c.get("end_time") or 0.0) - float(c.get("start_time") or 0.0)) >= 8.0
+    ]
+    title = str(meta.get("title") or "").strip()
+    matched_ch = _match_chapter_for_notes(content_chapters, context_notes)
+    is_listicle_title = bool(_LISTICLE_TITLE_RE.search(title))
+    many_chapters = len(content_chapters) >= 8 and float(duration_sec) > 300.0
+    context_targeted = matched_ch is not None and len(content_chapters) >= 4
+    is_multi = (
+        (is_listicle_title and len(content_chapters) >= 3) or many_chapters or context_targeted
+    )
+
+    reason = ""
+    if is_listicle_title:
+        reason = "listicle_title"
+    elif many_chapters:
+        reason = "many_chapters"
+    elif context_targeted:
+        reason = "context_notes_chapter"
+
+    return {
+        "is_multi_topic": is_multi,
+        "reason": reason,
+        "chapters": content_chapters,
+        "matched_chapter": matched_ch,
+    }
+
+
+def _pick_single_focus_chapter(
+    meta: dict[str, Any],
+    content_chapters: Sequence[dict[str, Any]],
+    heatmap: Sequence[dict[str, Any]],
+    duration_sec: float,
+    *,
+    context_notes: str = "",
+    preferred_title: str = "",
+) -> dict[str, Any] | None:
+    if not content_chapters:
+        return None
+    if context_notes.strip():
+        matched = _match_chapter_for_notes(content_chapters, context_notes)
+        if matched is not None:
+            return matched
+    if preferred_title.strip():
+        pref_low = preferred_title.strip().lower()
+        for ch in content_chapters:
+            t_low = str(ch.get("title") or "").strip().lower()
+            if t_low and (pref_low == t_low or pref_low in t_low or t_low in pref_low):
+                return ch
+
+    best_ch = content_chapters[-1]
+    best_score = -1e9
+    dur = max(1.0, float(duration_sec))
+    for ch in content_chapters:
+        st = float(ch.get("start_time") or 0.0)
+        en = float(ch.get("end_time") or st)
+        span = max(1.0, en - st)
+        title = str(ch.get("title") or "").strip()
+        heat_max = max(
+            (
+                float(h.get("value") or 0.0)
+                for h in heatmap
+                if st <= float(h.get("start_time") or 0.0) <= en
+            ),
+            default=0.0,
+        )
+        appeal_hits = len(_STORY_APPEAL_RE.findall(title))
+        # Ưu tiên chương có đất kể >= 35s, có cao trào/liên hệ VN/số liệu rõ ràng
+        len_score = min(3.0, span / 35.0)
+        pos_bonus = 0.6 if (st / dur) >= 0.45 else 0.0
+        score = appeal_hits * 2.5 + heat_max * 2.0 + len_score + pos_bonus
+        if "việt nam" in title.lower():
+            score += 3.0
+        if score > best_score:
+            best_score = score
+            best_ch = ch
+    _ = meta
+    return best_ch
+
+
+def _build_single_story_segments_for_chapter(
+    chosen_ch: dict[str, Any],
+    all_chapters: Sequence[dict[str, Any]],
+    heatmap: Sequence[dict[str, Any]],
+    duration_sec: float,
+    *,
+    max_total_s: float,
+) -> list[SelectedSegment]:
+    """Trích 2–3 đoạn liên hoàn bên trong ĐÚNG 1 chương trọng tâm (né bumper đen đầu chương)."""
+    dur = max(1.0, float(duration_sec))
+    ch_title = str(chosen_ch.get("title") or "").strip()
+    raw_st = max(0.0, float(chosen_ch.get("start_time") or 0.0))
+    raw_en = min(dur, max(raw_st + 8.0, float(chosen_ch.get("end_time") or (raw_st + 40.0))))
+    raw_span = raw_en - raw_st
+    # Né bumper tiêu đề chương đầu/cuối (~3s đen đặc) khi chương đủ dài
+    ch_st = round(raw_st + (3.2 if raw_span >= 35.0 else 0.0), 2)
+    ch_en = round(raw_en - (4.0 if raw_span >= 45.0 else 0.0), 2)
+    if ch_en - ch_st < 10.0:
+        ch_st, ch_en = raw_st, raw_en
+    ch_span = ch_en - ch_st
+
+    raw: list[dict[str, Any]] = []
+    if ch_span <= min(46.0, max_total_s * 0.72):
+        raw.append(
+            {
+                "orig_start": round(ch_st, 2),
+                "orig_end": round(ch_en, 2),
+                "chapter_title": ch_title,
+                "reason": f"Trọng tâm 1 câu chuyện: {ch_title}",
+            }
+        )
+        if ch_span < 34.0 and max_total_s >= 60.0:
+            opener_max = max(8.0, min(11.0, ch_span * 0.22))
+            open_st = 4.0 if ch_st > 16.0 else 0.0
+            if open_st + opener_max < raw_st - 1.0:
+                raw.insert(
+                    0,
+                    {
+                        "orig_start": round(open_st, 2),
+                        "orig_end": round(open_st + opener_max, 2),
+                        "chapter_title": ch_title,
+                        "reason": f"B-roll mở màn cho câu chuyện {ch_title}",
+                    },
+                )
+    else:
+        target_cov = min(ch_span, max(54.0, min(92.0, max_total_s * 0.85)))
+        n_slices = 2 if target_cov <= 64.0 else 3
+        slice_len = min(34.0, max(16.0, target_cov / n_slices))
+        peak_h = max(
+            (h for h in heatmap if ch_st <= float(h.get("start_time") or 0.0) <= ch_en),
+            key=lambda h: float(h.get("value") or 0.0),
+            default=None,
+        )
+        anchors = [ch_st]
+        if n_slices == 3:
+            mid_t = (
+                float(peak_h.get("start_time") or (ch_st + ch_span * 0.45)) - slice_len * 0.4
+                if peak_h is not None
+                else (ch_st + (ch_span - slice_len) * 0.48)
+            )
+            anchors.append(max(ch_st + slice_len + 1.0, min(ch_en - slice_len * 2, mid_t)))
+        anchors.append(max(ch_st + slice_len + 1.0, ch_en - slice_len))
+        for st_a in anchors:
+            s0 = round(max(ch_st, min(ch_en - 8.0, st_a)), 2)
+            e0 = round(min(ch_en, s0 + slice_len), 2)
+            if e0 - s0 >= 8.0:
+                raw.append(
+                    {
+                        "orig_start": s0,
+                        "orig_end": e0,
+                        "chapter_title": ch_title,
+                        "reason": f"Trọng tâm 1 câu chuyện: {ch_title}",
+                    }
+                )
+
+    return _normalize_selected_segments(
+        raw, all_chapters, dur, max_total_s=max_total_s, max_seg_len=48.0
+    )
+
+
+def _enforce_single_chapter_segments(
+    segments: Sequence[SelectedSegment],
+    chosen_ch: dict[str, Any],
+    all_chapters: Sequence[dict[str, Any]],
+    heatmap: Sequence[dict[str, Any]],
+    duration_sec: float,
+    *,
+    max_total_s: float,
+) -> list[SelectedSegment]:
+    """Khóa >=80% thời lượng trong 1 chương & phủ đủ mở–cao trào–kết của chương dài."""
+    ch_title = str(chosen_ch.get("title") or "").strip()
+    ch_st = max(0.0, float(chosen_ch.get("start_time") or 0.0))
+    ch_en = min(
+        max(1.0, float(duration_sec)),
+        max(ch_st + 8.0, float(chosen_ch.get("end_time") or (ch_st + 40.0))),
+    )
+    ch_span = ch_en - ch_st
+    eff_st = ch_st + (2.5 if ch_span >= 35.0 else 0.0)
+    total_dur = sum(max(0.0, s.orig_end - s.orig_start) for s in segments)
+    in_ch_dur = sum(
+        max(0.0, min(s.orig_end, ch_en + 1.5) - max(s.orig_start, ch_st - 1.5)) for s in segments
+    )
+    long_chapter_covered = ch_span <= 70.0 or (
+        total_dur >= min(74.0, ch_span * 0.58)
+        and segments[0].orig_start >= eff_st - 0.2
+        and segments[-1].orig_end >= ch_st + ch_span * 0.72
+    )
+    if segments and total_dur >= 18.0 and (in_ch_dur / total_dur) >= 0.80 and long_chapter_covered:
+        return [
+            s.model_copy(update={"chapter_title": ch_title or s.chapter_title}) for s in segments
+        ]
+    return _build_single_story_segments_for_chapter(
+        chosen_ch,
+        all_chapters,
+        heatmap,
+        duration_sec,
+        max_total_s=max_total_s,
+    )
 
 
 def _is_sponsor_or_outro_chapter(title: str) -> bool:
@@ -1080,16 +1374,17 @@ def _fallback_highlight_section(meta: dict[str, Any], duration_sec: float) -> tu
     return _clamp_section_window(0.0, min(60.0, duration_sec), duration_sec)
 
 
-def select_story_segments_with_climax(
+def select_story_segments_detailed(
     meta: dict[str, Any],
     duration_sec: float,
     transcript_entries: Sequence[tuple[float, str]] = (),
     *,
     target_duration_preset: TargetDurationPreset = "standard_65s",
+    context_notes: str = "",
     api_key: str | None = None,
     transport: httpx.BaseTransport | None = None,
-) -> tuple[list[SelectedSegment], list[str]]:
-    """Pha 1 (0 MB): Đọc sâu vùng kết 75%→95% lấy `climax_facts` + chọn đa phân đoạn."""
+) -> tuple[list[SelectedSegment], list[str], str]:
+    """Pha 1 (0 MB): Khóa 1 câu chuyện nếu video Listicle, hoặc trích đa đoạn theo cao trào."""
     dur = max(0.0, float(duration_sec))
     if dur <= SHORT_CLIP_MAX_SEC:
         return (
@@ -1102,6 +1397,7 @@ def select_story_segments_with_climax(
                 )
             ],
             [],
+            "",
         )
 
     cfg = _SEGMENT_PRESET_BUDGETS.get(
@@ -1112,52 +1408,101 @@ def select_story_segments_with_climax(
     top_heat = sorted(heatmap, key=lambda h: float(h.get("value") or 0.0), reverse=True)[:10]
     entries = list(transcript_entries) or _extract_transcript_entries_from_meta(meta)
     main_end = _main_content_end_sec(chapters, dur)
-    early_entries = [e for e in entries if e[0] < main_end * 0.75] or entries
-    transcript_outline = _summarize_transcript_across_timeline(
-        early_entries, max(1.0, main_end * 0.75), max_chars=4200
-    )
-    climax_transcript = _extract_climax_transcript_block(entries, chapters, dur, max_chars=8000)
-    chap_lines = [
-        f"- [{_fmt_mmss(float(c.get('start_time') or 0.0))}–"
-        f"{_fmt_mmss(float(c.get('end_time') or 0.0))}] {c.get('title', '')}"
-        for c in chapters[:40]
-    ]
+    multi_info = detect_multi_topic_source(meta, dur, context_notes=context_notes)
+    is_multi_topic = bool(multi_info["is_multi_topic"])
+    content_chapters: list[dict[str, Any]] = list(multi_info["chapters"] or [])
 
-    system_prompt = (
-        "Bạn là đạo diễn biên tập video dài thành Reels/Shorts tóm tắt trọn vẹn câu chuyện. "
-        "BẮT BUỘC đọc kỹ toàn văn phần KẾT CỤC THỰC TẾ (75%→95% video), rút ra `climax_facts` "
-        "cụ thể (tên lỗi, con số, thời điểm) rồi khóa 2 phân đoạn cuối phủ đúng các mốc giây đó."
-    )
-    user_prompt = (
-        f"Tiêu đề: {meta.get('title', '')}\n"
-        f"Tổng thời lượng video gốc: {dur:.1f}s ({_fmt_mmss(dur)}), "
-        f"kết nội dung chính (trước outro/sponsor): ~{_fmt_mmss(main_end)}\n"
-        f"Gói thời lượng đích: `{target_duration_preset}` — hãy chọn **{cfg['seg_count_label']} "
-        f"phân đoạn** (mỗi đoạn {cfg['seg_len_label']}s, tổng tải mục tiêu "
-        f"{cfg['target_total_label']}s <= {int(cfg['max_total_s'])}s).\n\n"
-        "LUẬT PHÂN BỔ BẮT BUỘC:\n"
-        "1. Trước tiên liệt kê 3–5 sự cố/con số/bằng chứng đắt giá nhất trong phần KẾT "
-        "75%→95% vào `climax_facts` kèm đúng `timestamp_sec` (bỏ qua sponsor/outro).\n"
-        "2. Chia phân đoạn theo đúng trình tự thời gian, không chồng chéo:\n"
-        "   - Mở đầu / Hook (0–15% video)\n"
-        "   - Nhân vật & Bối cảnh chính (15–45% video)\n"
-        "   - Xung đột / Đấu khẩu / Cao trào giữa truyện (45–75% video)\n"
-        "   - **2 phân đoạn CUỐI CÙNG (~30–40s tổng cộng) BẮT BUỘC phải bao trùm đúng "
-        "các `timestamp_sec` trong `climax_facts`** — tuyệt đối không dừng ở đoạn dạo cảnh!\n"
-        "   - Ưu tiên các khúc giàu B-roll / cảnh hành động / sản phẩm / động cơ / "
-        "bằng chứng thực tế,\n"
-        "     tránh cắt vào đoạn host ngồi nói chuyện dài trước micro trong phòng thu.\n"
-        f"3. Chapters ({len(chapters)}):\n"
-        + ("\n".join(chap_lines) if chap_lines else "(không có chapter)")
-        + f"\n4. Top Heatmap: {json.dumps(top_heat, ensure_ascii=False)}\n"
-        + f"5. Tóm tắt phần mở–giữa (0%→75%):\n{transcript_outline or '(không có)'}\n\n"
-        + "6. TOÀN VĂN PHẦN KẾT (75%→95% — ĐỌC KỸ ĐỂ LẤY `climax_facts`):\n"
-        + (climax_transcript or "(không có)")
-        + "\n\nTrả về ĐÚNG JSON object:\n"
-        '{"climax_facts": [{"timestamp_sec": 1298.0, "fact": "Tên lỗi + con số cụ thể"}], '
-        '"segments": [{"orig_start": 12.0, "orig_end": 28.0, '
-        '"chapter_title": "...", "reason": "..."}]}'
-    )
+    if is_multi_topic and content_chapters:
+        ch_lines = []
+        for c in content_chapters[:35]:
+            c_start = float(c.get("start_time") or 0.0)
+            c_end = float(c.get("end_time") or 0.0)
+            c_dur = max(0.0, c_end - c_start)
+            ch_lines.append(
+                f"- [{_fmt_mmss(c_start)}–{_fmt_mmss(c_end)}] ({c_dur:.0f}s) {c.get('title', '')}"
+            )
+        full_outline = _summarize_transcript_across_timeline(entries, main_end, max_chars=6500)
+        system_prompt = (
+            "Bạn là đạo diễn biên tập video dài dạng Listicle/Top-facts thành Reels 1 chủ đề.\n"
+            "LUẬT BẮT BUỘC: Video gốc gồm nhiều mục rời rạc -> TUYỆT ĐỐI KHÔNG bốc mỗi chương "
+            "1 câu thành nồi lẩu! Chỉ được chọn ĐÚNG 1 CHƯƠNG / 1 CÂU CHUYỆN ĐẮT GIÁ NHẤT "
+            "và trích toàn bộ phân đoạn từ chính chương đó."
+        )
+        notes_part = (
+            f"- Ghi chú người dùng ưu tiên: {context_notes.strip()[:500]}\n"
+            if context_notes.strip()
+            else ""
+        )
+        user_prompt = (
+            f"Tiêu đề: {meta.get('title', '')}\n"
+            f"Tổng thời lượng: {dur:.1f}s ({_fmt_mmss(dur)}), gói `{target_duration_preset}` "
+            f"(tổng tải <= {int(cfg['max_total_s'])}s).\n"
+            f"{notes_part}"
+            f"Danh sách các CHƯƠNG NỘI DUNG ({len(content_chapters)}):\n"
+            + "\n".join(ch_lines)
+            + f"\nTop Heatmap: {json.dumps(top_heat, ensure_ascii=False)}\n"
+            f"Tóm tắt lời thoại theo mốc:\n{full_outline or '(không có)'}\n\n"
+            "YÊU CẦU:\n"
+            "1. Chọn ĐÚNG 1 chương hấp dẫn nhất làm `selected_story_chapter` "
+            "(nếu có Ghi chú người dùng khớp chủ đề nào -> ưu tiên chọn chương đó; "
+            "nếu là video xe/công nghệ -> ưu tiên câu chuyện có cao trào, liên hệ Việt Nam "
+            "hoặc con số sốc nhất).\n"
+            "2. Rút 3–4 chi tiết/con số thực tế TỪ ĐÚNG CHƯƠNG ĐÓ vào `climax_facts`.\n"
+            "3. Trích 1–3 phân đoạn nằm TRỌN BÊN TRONG `[start_time, end_time]` của đúng "
+            "`selected_story_chapter` (chiếm >= 80% thời lượng tải).\n\n"
+            "Trả về ĐÚNG JSON object:\n"
+            '{"selected_story_chapter": "Tên chapter chính xác", '
+            '"climax_facts": [{"timestamp_sec": 1110.0, "fact": "Số liệu cụ thể"}], '
+            '"segments": [{"orig_start": 1100.0, "orig_end": 1138.0, '
+            '"chapter_title": "Tên chapter", "reason": "..."}]}'
+        )
+    else:
+        early_entries = [e for e in entries if e[0] < main_end * 0.75] or entries
+        transcript_outline = _summarize_transcript_across_timeline(
+            early_entries, max(1.0, main_end * 0.75), max_chars=4200
+        )
+        climax_transcript = _extract_climax_transcript_block(entries, chapters, dur, max_chars=8000)
+        chap_lines = [
+            f"- [{_fmt_mmss(float(c.get('start_time') or 0.0))}–"
+            f"{_fmt_mmss(float(c.get('end_time') or 0.0))}] {c.get('title', '')}"
+            for c in chapters[:40]
+        ]
+
+        system_prompt = (
+            "Bạn là đạo diễn biên tập video dài thành Reels/Shorts tóm tắt trọn vẹn câu chuyện. "
+            "BẮT BUỘC đọc kỹ toàn văn phần KẾT CỤC THỰC TẾ (75%→95% video), rút ra "
+            "`climax_facts` cụ thể (tên lỗi, con số, thời điểm) rồi khóa 2 phân đoạn cuối."
+        )
+        user_prompt = (
+            f"Tiêu đề: {meta.get('title', '')}\n"
+            f"Tổng thời lượng video gốc: {dur:.1f}s ({_fmt_mmss(dur)}), "
+            f"kết nội dung chính (trước outro/sponsor): ~{_fmt_mmss(main_end)}\n"
+            f"Gói thời lượng đích: `{target_duration_preset}` — chọn **{cfg['seg_count_label']} "
+            f"phân đoạn** (mỗi đoạn {cfg['seg_len_label']}s, tổng tải mục tiêu "
+            f"{cfg['target_total_label']}s <= {int(cfg['max_total_s'])}s).\n\n"
+            "LUẬT PHÂN BỔ BẮT BUỘC:\n"
+            "1. Trước tiên liệt kê 3–5 sự cố/con số/bằng chứng đắt giá nhất trong phần KẾT "
+            "75%→95% vào `climax_facts` kèm đúng `timestamp_sec` (bỏ qua sponsor/outro).\n"
+            "2. Chia phân đoạn theo đúng trình tự thời gian, không chồng chéo:\n"
+            "   - Mở đầu / Hook (0–15% video)\n"
+            "   - Nhân vật & Bối cảnh chính (15–45% video)\n"
+            "   - Xung đột / Đấu khẩu / Cao trào giữa truyện (45–75% video)\n"
+            "   - **2 phân đoạn CUỐI CÙNG (~30–40s tổng cộng) BẮT BUỘC phải bao trùm đúng "
+            "các `timestamp_sec` trong `climax_facts`** — tuyệt đối không dừng ở đoạn dạo cảnh!\n"
+            "   - Ưu tiên các khúc giàu B-roll / cảnh hành động / sản phẩm / động cơ / "
+            "bằng chứng thực tế,\n"
+            "     tránh cắt vào đoạn host ngồi nói chuyện dài trước micro trong phòng thu.\n"
+            f"3. Chapters ({len(chapters)}):\n"
+            + ("\n".join(chap_lines) if chap_lines else "(không có chapter)")
+            + f"\n4. Top Heatmap: {json.dumps(top_heat, ensure_ascii=False)}\n"
+            + f"5. Tóm tắt phần mở–giữa (0%→75%):\n{transcript_outline or '(không có)'}\n\n"
+            + "6. TOÀN VĂN PHẦN KẾT (75%→95% — ĐỌC KỸ ĐỂ LẤY `climax_facts`):\n"
+            + (climax_transcript or "(không có)")
+            + "\n\nTrả về ĐÚNG JSON object:\n"
+            '{"climax_facts": [{"timestamp_sec": 1298.0, "fact": "Tên lỗi + con số cụ thể"}], '
+            '"segments": [{"orig_start": 12.0, "orig_end": 28.0, '
+            '"chapter_title": "...", "reason": "..."}]}'
+        )
     for attempt in range(2):
         try:
             parsed, _ = generate_structured_json(
@@ -1174,6 +1519,46 @@ def select_story_segments_with_climax(
             has_explicit_facts = isinstance(raw_facts, list) and len(raw_facts) > 0
             climax_facts, climax_ts = _parse_climax_facts(raw_facts, entries, main_end)
             raw_list = parsed.get("segments")
+            if is_multi_topic and content_chapters:
+                ai_ch_title = str(parsed.get("selected_story_chapter") or "").strip()
+                chosen_ch = _pick_single_focus_chapter(
+                    meta,
+                    content_chapters,
+                    heatmap,
+                    dur,
+                    context_notes=context_notes,
+                    preferred_title=ai_ch_title,
+                )
+                if chosen_ch is not None:
+                    chosen_title = str(chosen_ch.get("title") or "").strip() or ai_ch_title
+                    norm_segs = (
+                        _normalize_selected_segments(
+                            raw_list,
+                            chapters,
+                            dur,
+                            max_total_s=float(cfg["max_total_s"]),
+                            max_seg_len=48.0,
+                        )
+                        if isinstance(raw_list, list) and raw_list
+                        else []
+                    )
+                    locked_segs = _enforce_single_chapter_segments(
+                        norm_segs,
+                        chosen_ch,
+                        chapters,
+                        heatmap,
+                        dur,
+                        max_total_s=float(cfg["max_total_s"]),
+                    )
+                    ch_s = float(chosen_ch.get("start_time") or 0.0)
+                    ch_e = float(chosen_ch.get("end_time") or dur)
+                    ch_facts = [
+                        f"[{_fmt_mmss(t_orig)}] {txt[:140]}"
+                        for t_orig, txt in entries
+                        if ch_s - 1.0 <= t_orig <= ch_e + 1.0 and txt.strip()
+                    ][:5] or climax_facts
+                    return locked_segs, ch_facts, chosen_title
+
             if isinstance(raw_list, list) and raw_list:
                 normalized = _normalize_selected_segments(
                     raw_list,
@@ -1196,7 +1581,7 @@ def select_story_segments_with_climax(
                         if needs_enforce
                         else normalized
                     )
-                    return enforced, climax_facts
+                    return enforced, climax_facts, ""
             # Tương thích ngược nếu mock cũ trả single-section JSON {"section_start", "section_end"}
             if "section_start" in parsed or "section_end" in parsed:
                 raw_start = float(parsed.get("section_start") or 0.0)
@@ -1216,6 +1601,7 @@ def select_story_segments_with_climax(
                         )
                     ],
                     climax_facts,
+                    "",
                 )
             break
         except (GeminiClientError, Exception) as exc:
@@ -1228,11 +1614,58 @@ def select_story_segments_with_climax(
 
                 time.sleep(1.5)
                 continue
-            logger.info("Chọn đa phân đoạn dùng fallback trải đều chapters (%s)", exc)
+            logger.info("Chọn đa phân đoạn dùng fallback chapters (%s)", exc)
             break
 
+    if is_multi_topic and content_chapters:
+        chosen_ch = _pick_single_focus_chapter(
+            meta,
+            content_chapters,
+            heatmap,
+            dur,
+            context_notes=context_notes,
+        )
+        if chosen_ch is not None:
+            chosen_title = str(chosen_ch.get("title") or "").strip()
+            ch_segs = _build_single_story_segments_for_chapter(
+                chosen_ch,
+                chapters,
+                heatmap,
+                dur,
+                max_total_s=float(cfg["max_total_s"]),
+            )
+            ch_s = float(chosen_ch.get("start_time") or 0.0)
+            ch_e = float(chosen_ch.get("end_time") or dur)
+            ch_facts = [
+                f"[{_fmt_mmss(t_orig)}] {txt[:140]}"
+                for t_orig, txt in entries
+                if ch_s - 1.0 <= t_orig <= ch_e + 1.0 and txt.strip()
+            ][:5]
+            return ch_segs, ch_facts, chosen_title
+
     fb_facts, _ = _parse_climax_facts([], entries, main_end)
-    return _fallback_story_segments(meta, dur, target_duration_preset), fb_facts
+    return _fallback_story_segments(meta, dur, target_duration_preset), fb_facts, ""
+
+
+def select_story_segments_with_climax(
+    meta: dict[str, Any],
+    duration_sec: float,
+    transcript_entries: Sequence[tuple[float, str]] = (),
+    *,
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+    api_key: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[list[SelectedSegment], list[str]]:
+    """Pha 1 (0 MB): Đọc sâu vùng kết hoặc khóa 1 góc truyện Listicle + `climax_facts`."""
+    segs, facts, _ = select_story_segments_detailed(
+        meta,
+        duration_sec,
+        transcript_entries,
+        target_duration_preset=target_duration_preset,
+        api_key=api_key,
+        transport=transport,
+    )
+    return segs, facts
 
 
 def select_story_segments(
@@ -1570,6 +2003,7 @@ def ingest_source(
     transport: httpx.BaseTransport | None = None,
     enable_whisper_transcript: bool | None = None,
     target_duration_preset: TargetDurationPreset = "standard_65s",
+    context_notes: str = "",
 ) -> IngestResult:
     """Probe metadata 0 MB rồi tải `<=90s` hoặc trích ghép đa phân đoạn khi video `>90s`."""
     clean_url = (url or "").strip()
@@ -1592,14 +2026,17 @@ def ingest_source(
     chapters = [c for c in (meta.get("chapters") or []) if isinstance(c, dict)]
     heatmap = [h for h in (meta.get("heatmap") or []) if isinstance(h, dict)]
     transcript_entries = _extract_transcript_entries_from_meta(meta)
+    has_caption_entries = bool(transcript_entries)
+    desc_fallback = str(meta.get("description") or "").strip()[:1200]
     transcript = (
         _summarize_transcript_across_timeline(transcript_entries, duration_sec, max_chars=3600)
         if transcript_entries
-        else str(meta.get("description") or "").strip()[:1200]
+        else ""
     )
 
     selected_section: tuple[float, float] | None = None
     selected_segments: list[SelectedSegment] = []
+    selected_story_chapter = ""
     climax_facts: list[str] = []
 
     if section_start is not None or section_end is not None:
@@ -1622,11 +2059,12 @@ def ingest_source(
             )
         ]
     elif duration_sec > SHORT_CLIP_MAX_SEC:
-        selected_segments, climax_facts = select_story_segments_with_climax(
+        selected_segments, climax_facts, selected_story_chapter = select_story_segments_detailed(
             meta,
             duration_sec,
             transcript_entries,
             target_duration_preset=target_duration_preset,
+            context_notes=context_notes,
             api_key=api_key,
             transport=transport,
         )
@@ -1656,6 +2094,8 @@ def ingest_source(
                 if alt_file.is_file():
                     source_path = alt_file
                     break
+        if selected_segments and transcript_entries:
+            transcript = _remap_transcript_to_segments(transcript_entries, selected_segments)
 
     probed = probe_media_info(source_path) if source_path.is_file() else None
     actual_dur = (
@@ -1677,10 +2117,13 @@ def ingest_source(
         if enable_whisper_transcript is not None
         else (not bool(os.environ.get("PYTEST_CURRENT_TEST")))
     )
-    if len(transcript.strip()) < 40 and use_whisper and source_path.is_file():
+    need_whisper = not has_caption_entries or len(transcript.strip()) < 40
+    if need_whisper and use_whisper and source_path.is_file():
         whisper_txt = extract_source_transcript_whisper(source_path)
         if whisper_txt.strip():
             transcript = whisper_txt
+    if not transcript.strip() and desc_fallback:
+        transcript = desc_fallback
 
     has_speech = _count_transcript_words(transcript) >= 6
     detected_shots = detect_shots(source_path) if source_path.is_file() else []
@@ -1688,6 +2131,7 @@ def ingest_source(
         detected_shots = analyze_shot_audio_highlights(
             source_path, detected_shots, transcript=transcript
         )
+        detected_shots = attach_shot_transcripts(detected_shots, transcript)
 
     source_meta = SourceMeta(
         url=str(meta.get("webpage_url") or clean_url),
@@ -1701,6 +2145,7 @@ def ingest_source(
         section_start=selected_section[0] if selected_section else None,
         section_end=selected_section[1] if selected_section else None,
         selected_segments=selected_segments,
+        selected_story_chapter=selected_story_chapter,
         shots=detected_shots,
         climax_facts=climax_facts,
         auto_cleanup_source=True,
@@ -1726,6 +2171,7 @@ def ingest_source(
         heatmap=heatmap,
         downloaded_section=selected_section,
         selected_segments=selected_segments,
+        selected_story_chapter=selected_story_chapter,
         climax_facts=climax_facts,
         shots=detected_shots,
         evicted_cache_files=evicted,

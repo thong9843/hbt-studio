@@ -39,7 +39,11 @@ from hbt.shared.llm.gemini import (
 )
 from hbt.shared.pillow_utils import load_cached_font
 from hbt.viralls.audio_evidence import analyze_shot_audio_highlights
-from hbt.viralls.ingest import detect_shots, fetch_reference_snippets
+from hbt.viralls.ingest import (
+    attach_shot_transcripts,
+    detect_shots,
+    fetch_reference_snippets,
+)
 from hbt.viralls.models import (
     STRONG_IMPACT_FX,
     VIRALLS_AI_MODEL,
@@ -338,6 +342,9 @@ def _is_junk_transition_tile(tile: Image.Image) -> bool:
     if std_val < 8.0:
         return True
     r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+    dark_ratio = float(np.mean((r < 22) & (g < 22) & (b < 22)))
+    if dark_ratio >= 0.85:
+        return True
     white_ratio = float(np.mean((r > 232) & (g > 232) & (b > 232)))
     red_ratio = float(np.mean((r > 180) & (g < 45) & (b < 45)))
     if (white_ratio > 0.88 or red_ratio > 0.85) and std_val < 22.0:
@@ -789,8 +796,14 @@ def _enforce_shot_audit_and_zoom_lock(
         clean_shots = list(shots)
         banned_set = set()
 
+    smooth_22 = [s for s in clean_shots if (s.end - s.start) >= 2.2]
     smooth_clean = [s for s in clean_shots if (s.end - s.start) >= 1.4]
-    preferred_shots = smooth_clean if len(smooth_clean) >= 3 else clean_shots
+    preferred_shots = (
+        smooth_22
+        if len(smooth_22) >= 3
+        else (smooth_clean if len(smooth_clean) >= 3 else clean_shots)
+    )
+    has_audio_tags = any(s.audio_tag is not None for s in clean_shots)
 
     used_ids: set[str] = set()
     out: list[VirallsBeat] = []
@@ -805,7 +818,7 @@ def _enforce_shot_audit_and_zoom_lock(
             if sh_id not in shot_map or sh_id in banned_set or sh_id in used_ids:
                 return False
             sh = shot_map[sh_id]
-            if for_pause and sh.audio_tag == "host_speech":
+            if for_pause and has_audio_tags and sh.audio_tag != "clean_action":
                 return False
             return True
 
@@ -817,12 +830,16 @@ def _enforce_shot_audit_and_zoom_lock(
 
         base_pool = preferred_shots
         if not req and want_pause:
-            non_host_ev = [
+            action_ev = [
                 s
                 for s in clean_shots
-                if s.shot_id.upper() not in used_ids and s.audio_tag != "host_speech"
+                if s.shot_id.upper() not in used_ids
+                and (
+                    s.audio_tag == "clean_action"
+                    if has_audio_tags
+                    else s.audio_tag != "host_speech"
+                )
             ]
-            action_ev = [s for s in non_host_ev if s.audio_tag in ("clean_action", "clean_quote")]
             if action_ev:
                 req = [
                     min(
@@ -830,8 +847,6 @@ def _enforce_shot_audit_and_zoom_lock(
                         key=lambda s: abs(s.mid - (b.src_start + b.src_end) / 2.0),
                     ).shot_id.upper()
                 ]
-            elif non_host_ev:
-                base_pool = non_host_ev
             else:
                 audio_mode = "mute"
                 want_pause = False
@@ -882,7 +897,9 @@ def _enforce_shot_audit_and_zoom_lock(
         used_ids.update(chosen)
 
         if audio_mode == "pause_listen" and any(
-            shot_map[sid].audio_tag == "host_speech" for sid in chosen
+            (has_audio_tags and shot_map[sid].audio_tag != "clean_action")
+            or shot_map[sid].audio_tag == "host_speech"
+            for sid in chosen
         ):
             audio_mode = "mute"
             if b.beat_role == "evidence" or ev_mode == "source_audio":
@@ -1331,7 +1348,7 @@ def _call_gemini_vision_director(
     shots: Sequence[ShotInfo] = (),
     context_notes: str = "",
     reference_snippets: str = "",
-    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal",
+    callout_reveal_mode: CalloutRevealMode = "off",
     target_duration_preset: TargetDurationPreset = "standard_65s",
     extra_feedback: str = "",
     api_key: str | None = None,
@@ -1359,18 +1376,28 @@ def _call_gemini_vision_director(
         for s in (source_meta.selected_segments or [])
     ]
     seg_map_txt = "\n".join(seg_lines) if seg_lines else "(video nguồn đơn 1 khúc)"
-    shot_lines = [
-        (
-            f"- {s.shot_id}: {s.start:.2f}–{s.end:.2f}s (dài {s.end - s.start:.2f}s)"
-            + (
-                f" [AUDIO: {s.audio_tag}, peak {s.peak_dbfs:.1f}dB]"
-                if s.audio_tag is not None and s.peak_dbfs is not None
-                else ""
-            )
+    shot_lines = []
+    for s in shots:
+        audio_part = (
+            f" | AUDIO: {s.audio_tag}, peak {s.peak_dbfs:.1f}dB"
+            if s.audio_tag is not None and s.peak_dbfs is not None
+            else ""
         )
-        for s in shots
-    ]
+        tr_clean = (s.source_transcript or "").strip()
+        tr_part = f' | GỐC ĐANG NÓI: "{tr_clean[:140]}"' if tr_clean else ""
+        shot_lines.append(
+            f"- [SHOT {s.shot_id} | {s.start:.2f}–{s.end:.2f}s "
+            f"(dài {s.end - s.start:.2f}s){tr_part}{audio_part}]"
+        )
     shot_manifest = "\n".join(shot_lines) if shot_lines else "(không tách shot)"
+    story_chapter = (source_meta.selected_story_chapter or "").strip()
+    story_lock_rule = (
+        f"0. **KHÓA 1 CÂU CHUYỆN DUY NHẤT (`{story_chapter}`):** Toàn bộ kịch bản CHỈ kể sâu "
+        f"1 câu chuyện thống nhất thuộc chương `{story_chapter}` — CẤM nhảy cóc sang các chủ đề "
+        "khác nhau thành nồi lẩu Listicle!\n"
+        if story_chapter
+        else ""
+    )
     climax_txt = (
         "\n".join(f"- {f}" for f in (source_meta.climax_facts or []))
         if source_meta.climax_facts
@@ -1423,7 +1450,8 @@ def _call_gemini_vision_director(
         f"{reference_snippets.strip()[:1200] if reference_snippets.strip() else '(không có)'}\n\n"
         f"{callout_guide}\n\n"
         "LUẬT CỨNG BẮT BUỘC (VI PHẠM SẼ BỊ TỪ CHỐI):\n"
-        "1. AUDIT SHOT CẤM (`banned_shot_ids`): Soi TẤT CẢ các ô `[Sxx]` trên MỌI trang ảnh!\n"
+        + story_lock_rule
+        + "1. AUDIT SHOT CẤM (`banned_shot_ids`): Soi TẤT CẢ các ô `[Sxx]` trên MỌI trang ảnh!\n"
         "   - CHỈ gắn cờ cấm (`banned_shot_ids`) cho: (a) TẤT CẢ các ô quay host / YouTuber "
         "phòng thu ngồi bình luận trước micro hoặc kệ đồ trên video tổng hợp dài (kể cả nếu nhãn "
         "`AUDIO:` ghi `clean_quote` — vẫn CẤM tuyệt đối nếu thấy mặt host ngồi phòng thu!), HOẶC "
@@ -1463,24 +1491,23 @@ def _call_gemini_vision_director(
             if target_duration_preset == "short_30s"
             else ""
         )
-        + "5. NHỊP DẪN CHỨNG VIDEO & ÂM THANH (`evidence` / `pause_listen`):\n"
-        + "   - Nếu có shot `[AUDIO: clean_action ...]` hoặc `[AUDIO: clean_quote ...]`\n"
-        + "     khớp chủ đề (động cơ, pô xe, phản ứng thật), với video >= 45s chèn 1–2 beat\n"
-        + "     (`beat_role: 'evidence'`, `orig_audio_mode: 'pause_listen'`,\n"
-        + "      `voice: ''`, dài 1.8–3.2s) ngay sau câu dẫn mồi.\n"
-        + "   - **CẤM TUYỆT ĐỐI** đặt `orig_audio_mode: 'pause_listen'` lên shot `host_speech`.\n"
-        + "   - Nếu video essay bị host nói đè 100% (0 shot `clean_action`) mà nhắc tới "
-        "âm thanh đặc trưng,\n"
-        + "     có thể đặt 1 beat `beat_role: 'evidence'`, `evidence_mode: 'sfx_evidence'`,\n"
-        + "     `orig_audio_mode: 'mute'`, `voice: ''` kèm `sfx_query` phù hợp.\n"
-        + f"6. NHỊP CẮT GỌN, TRẬT TỰ CẢNH & `visual_match`: Chia thành "
-        f"**{preset_cfg['min_beats']}–"
-        f"{preset_cfg['max_beats']} beats**, mỗi beat CHỈ viết **1 câu ngắn 11–16 từ** "
-        f"để tổng lời đọc đạt **{preset_cfg['target_words']} từ tiếng Việt** "
-        f"(tổng **{preset_cfg['target_sec']}s**, CẤM gộp nhiều câu). "
-        f"Tránh dùng shot < 1.4s gây nháy cảnh ở 15s đầu; ngoài beat `hook` đầu, "
-        f"Hồi 2 & Hồi 3 xếp `shot_ids` theo trình tự mạch lạc. "
-        f"Mỗi beat điền `visual_match` mô tả đúng hình ảnh nhìn thấy trong shot đã chọn.\n"
+        + "5. NHỊP DẪN CHỨNG ÂM THANH (`evidence` / `pause_listen`):\n"
+        + "   - CHỈ được đặt `orig_audio_mode: 'pause_listen'` lên shot mang nhãn "
+        "`[AUDIO: clean_action ...]` (âm thanh cơ khí/động cơ/hành động sạch 100%, "
+        "tuyệt đối KHÔNG có lời người nói).\n"
+        + "   - **CẤM TUYỆT ĐỐI** bật `pause_listen` lên shot `host_speech` hoặc `clean_quote`.\n"
+        + "   - Nếu 0 có shot `clean_action`, có thể đặt 1 beat `beat_role: 'evidence'`, "
+        "`evidence_mode: 'sfx_evidence'`, `orig_audio_mode: 'mute'`, `voice: ''`.\n"
+        + f"6. **LUẬT KHỚP HÌNH 1-1 THEO TRANSCRIPT & SHOT (>= 2.2s/shot):** Chia thành "
+        f"**{preset_cfg['min_beats']}–{preset_cfg['max_beats']} beats**, mỗi beat 1 câu ngắn "
+        f"11–16 từ để đạt **{preset_cfg['target_words']} từ** (**{preset_cfg['target_sec']}s**).\n"
+        "   - ĐỌC KỸ cả ảnh ô `[Sxx]` lẫn dòng `GỐC ĐANG NÓI:` của từng shot!\n"
+        "   - CẤM TUYỆT ĐỐI dùng shot quay chủ thể A (vd cầu thủ Ronaldo, robot hàn nhà máy, "
+        "người đi bộ sa mạc) để minh họa cho lời thoại về chủ thể B (vd chủ xe Việt Nam, "
+        "bản chế thủ công, chìa khóa tốc độ). Nếu không có shot khớp chủ thể -> chọn shot "
+        "cận cảnh xe/động cơ sạch đúng mạch!\n"
+        "   - Ưu tiên shot dài `>= 2.2s`, tránh cắt nháy `< 1.4s`; điền `visual_match` "
+        "mô tả đúng hình nhìn thấy trong `shot_ids`.\n"
         + '7. Beat có lời đọc đặt `orig_audio_mode: "mute"`. SFX chỉ đặt trên beat '
         "`intensity >= 4`\n"
         '   và `impact_fx != "none"` (hoặc beat `sfx_evidence`), CHỈ dùng `"deep bass drop"`, '
@@ -1608,7 +1635,7 @@ def generate_viralls_script(
     contact_sheet_path: Path | None = None,
     context_notes: str = "",
     reference_urls: Sequence[str] = (),
-    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal",
+    callout_reveal_mode: CalloutRevealMode = "off",
     mute_source_on_vo: bool = True,
     target_duration_preset: TargetDurationPreset = "standard_65s",
     reuse_existing_contact_sheet: bool = False,
@@ -1632,6 +1659,8 @@ def generate_viralls_script(
     eff_transcript = (transcript or source_meta.transcript or "").strip()
     if shots and any(s.audio_tag is None for s in shots) and src.is_file():
         shots = analyze_shot_audio_highlights(src, shots, transcript=eff_transcript)
+    if shots and eff_transcript and not any(s.source_transcript for s in shots):
+        shots = attach_shot_transcripts(shots, eff_transcript)
 
     if reuse_existing_contact_sheet and cs_path.is_file():
         with Image.open(cs_path) as existing_im:

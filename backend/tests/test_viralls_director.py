@@ -863,3 +863,105 @@ def test_v53_five_presets_three_act_balance_and_longform_ban_cap(tmp_path: Path)
     )
     assert fxy_cleaned[0].focus_xy == (0.5, 0.5)
     assert fxy_cleaned[1].focus_xy == (0.05, 0.95)
+
+
+def test_v54_prompt_shot_transcripts_single_story_lock_and_default_off(tmp_path: Path) -> None:
+    clip = tmp_path / "build" / "source.mp4"
+    _make_synthetic_clip(clip, duration_s=5.0)
+    cs_path = tmp_path / "contact_sheet.jpg"
+    Image.new("RGB", (640, 360), (30, 30, 30)).save(cs_path)
+    captured_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        for p in json.loads(request.content)["contents"][0]["parts"]:
+            if "text" in p:
+                captured_prompts.append(p["text"])
+        beats_json = [
+            {
+                "id": "b01",
+                "beat_role": "hook",
+                "intensity": 5,
+                "shot_ids": ["S01"],
+                "src_start": 0.0,
+                "src_end": 2.5,
+                "visual_match": "Xe Bugatti Veyron màu trắng đen",
+                "voice": "Chiếc Bugatti Veyron từng tốn 40 tỷ đồng.",
+                "impact_fx": "freeze_red_callout",
+                "focus_shot_id": "S01",
+                "focus_subject": "Bugatti Veyron",
+                "focus_xy": [0.5, 0.5],
+            },
+            {
+                "id": "b02",
+                "beat_role": "payoff",
+                "intensity": 4,
+                "shot_ids": ["S02"],
+                "src_start": 2.5,
+                "src_end": 5.0,
+                "visual_match": "Bản chế Chiron tại xưởng",
+                "voice": "Còn bản tự chế chỉ tốn khoảng 600 triệu.",
+                "impact_fx": "none",
+            },
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "headline_text": "BUGATTI VIỆT NAM",
+                                            "thumbnail_hook": "BỐN MƯƠI TỶ",
+                                            "hero_beat_id": "b01",
+                                            "beats": beats_json,
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    src_meta = SourceMeta(
+        url="https://youtube.com/watch?v=NBXXv3YL9Zk",
+        duration_sec=5.0,
+        selected_story_chapter="Bugatti tại Việt Nam",
+        shots=[
+            ShotInfo(
+                shot_id="S01",
+                start=0.0,
+                end=2.5,
+                mid=1.25,
+                source_transcript="Ông Vũ sở hữu Veyron 40 tỷ",
+                audio_tag="host_speech",
+                peak_dbfs=-3.0,
+            ),
+            ShotInfo(
+                shot_id="S02",
+                start=2.5,
+                end=5.0,
+                mid=3.75,
+                source_transcript="Nhết TV làm Chiron 600 triệu",
+                audio_tag="host_speech",
+                peak_dbfs=-3.0,
+            ),
+        ],
+    )
+    res = generate_viralls_script(
+        clip,
+        src_meta,
+        reuse_existing_contact_sheet=True,
+        contact_sheet_path=cs_path,
+        api_key="AIzaSyTestKey123456789012345678901234",
+        transport=httpx.MockTransport(handler),
+        allow_offline_fallback=False,
+    )
+    assert "KHÓA 1 CÂU CHUYỆN DUY NHẤT (`Bugatti tại Việt Nam`)" in captured_prompts[0]
+    assert 'GỐC ĐANG NÓI: "Ông Vũ sở hữu Veyron 40 tỷ"' in captured_prompts[0]
+    # Mặc định callout_reveal_mode = "off" -> hạ freeze_red_callout về slow_push_in
+    assert all(b.impact_fx != "freeze_red_callout" for b in res.beats)

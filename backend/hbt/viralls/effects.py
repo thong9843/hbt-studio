@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -36,11 +37,26 @@ SAFE_RIGHT_1080 = 920
 SAFE_TOP_1080 = 200
 SAFE_BOTTOM_1080 = 1520
 
-RED_CALLOUT_HEX = (239, 68, 68)  # #EF4444
-GOLD_ACCENT_HEX = (250, 204, 21)  # #FACC15
-BRAND_DARK_HEX = (11, 13, 18)  # #0B0D12
+RED_CALLOUT_HEX = (255, 77, 87)  # #FF4D57 (Crimson HBT)
+CRIMSON_HBT_HEX = RED_CALLOUT_HEX
+GOLD_ACCENT_HEX = (246, 200, 95)  # #F6C85F (Champagne Gold)
+CHAMPAGNE_GOLD_HEX = GOLD_ACCENT_HEX
+BRAND_DARK_HEX = (9, 11, 16)  # #090B10 (Editorial Obsidian)
+EDITORIAL_BG_HEX = BRAND_DARK_HEX
 BRAND_RED_HEX = (217, 35, 46)  # #D9232E
-CROSS_DISSOLVE_S = 0.18
+CROSS_DISSOLVE_S = 0.10
+VIRALLS_OVERLAYS_SUBDIR = "viralls_overlays"
+
+_HUD_CACHE: dict[tuple[int, tuple[int, int, int], tuple[int, int, int]], Image.Image] = {}
+_ROUNDED_ASSETS_CACHE: dict[
+    tuple[int, int, int, int], tuple[Image.Image, Image.Image, Image.Image, int]
+] = {}
+_GRADIENT_BACKDROP_CACHE: dict[tuple[int, int], Image.Image] = {}
+_HEADLINE_HIGHLIGHT_RE = re.compile(
+    r"(\d|bugatti|chiron|veyron|mistral|gt-?r|r3[245]|v\d+|w16|"
+    r"triệu|tỷ|km/h|usd|bí mật|sự thật|thật sự)",
+    re.I,
+)
 
 
 def blend_cross_dissolve_rgb(frame_a: np.ndarray, frame_b: np.ndarray, alpha: float) -> np.ndarray:
@@ -146,25 +162,66 @@ def _fit_font_and_wrap(
     return chosen_font, chosen_lines
 
 
+def _pick_headline_highlight_indices(words: Sequence[str]) -> set[int]:
+    """Chọn từ đắt nhấn màu Vàng Champagne trong tiêu đề (số liệu, tên xe hoặc 1–2 từ chốt)."""
+    clean_words = [w.strip() for w in words if w.strip()]
+    matched = {i for i, w in enumerate(clean_words) if _HEADLINE_HIGHLIGHT_RE.search(w)}
+    if matched and len(matched) < len(clean_words):
+        return matched
+    n = len(clean_words)
+    if n >= 3:
+        return {n - 2, n - 1}
+    if n == 2:
+        return {1}
+    return set()
+
+
+def _draw_shadowed_word_line(
+    draw: ImageDraw.ImageDraw,
+    line: str,
+    *,
+    y: int,
+    center_x: int,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    accent_tokens: set[str],
+    accent_rgb: tuple[int, int, int] = CHAMPAGNE_GOLD_HEX,
+) -> None:
+    words = line.split()
+    if not words:
+        return
+    space_w = max(4, draw.textbbox((0, 0), " ", font=font)[2])
+    boxes = [draw.textbbox((0, 0), w, font=font) for w in words]
+    total_w = sum(b[2] - b[0] for b in boxes) + space_w * max(0, len(words) - 1)
+    x = center_x - total_w // 2
+    min_top = min((b[1] for b in boxes), default=0)
+    ty = y - min_top
+    for w, box in zip(words, boxes, strict=True):
+        fill = (*accent_rgb, 255) if w.upper() in accent_tokens else (255, 255, 255, 255)
+        draw.text((x + 2, ty + 3), w, font=font, fill=(0, 0, 0, 185))
+        draw.text((x, ty + 1), w, font=font, fill=(0, 0, 0, 120))
+        draw.text((x, ty), w, font=font, fill=fill)
+        x += (box[2] - box[0]) + space_w
+
+
 def build_headline_bar_rgba(
     headline_text: str,
     *,
     width: int,
     height: int,
 ) -> Image.Image | None:
-    """Vẽ dải tiêu đề in hoa cho layout `headline_frame` nằm gọn trong Safe-Zone trên."""
+    """Vẽ dải tiêu đề Editorial in hoa cho layout `headline_frame` trong Safe-Zone trên."""
     clean = (headline_text or "").strip().upper()
     if not clean:
         return None
     s = width / 1080.0
-    safe_l, safe_t, safe_r, _ = compute_safe_zone(width, height)
+    safe_l, _, safe_r, _ = compute_safe_zone(width, height)
     bar_h = max(84, int(round(148 * s)))
-    bar = Image.new("RGBA", (width, bar_h), (24, 8, 11, 236))
+    bar = Image.new("RGBA", (width, bar_h), (20, 12, 16, 234))
     draw = ImageDraw.Draw(bar)
 
-    # Đường viền đỏ thương hiệu ở đáy dải tiêu đề
-    accent_h = max(3, int(round(5 * s)))
-    draw.rectangle((0, bar_h - accent_h, width, bar_h), fill=(*BRAND_RED_HEX, 255))
+    # Đường viền mảnh sang trọng ở đáy dải tiêu đề
+    accent_h = max(2, int(round(3 * s)))
+    draw.rectangle((0, bar_h - accent_h, width, bar_h), fill=(*CRIMSON_HBT_HEX, 235))
 
     max_text_w = max(120, (safe_r - safe_l) - int(round(28 * s)))
     font, lines = _fit_font_and_wrap(
@@ -175,17 +232,28 @@ def build_headline_bar_rgba(
         min_size=max(14, int(round(26 * s))),
         max_lines=2,
     )
-    line_heights = [draw.textbbox((0, 0), ln, font=font)[3] for ln in lines]
+    all_words = clean.split()
+    hi_idxs = _pick_headline_highlight_indices(all_words)
+    accent_tokens = {all_words[i] for i in hi_idxs if 0 <= i < len(all_words)}
+
+    line_heights = [
+        max(12, draw.textbbox((0, 0), ln, font=font)[3] - draw.textbbox((0, 0), ln, font=font)[1])
+        for ln in lines
+    ]
     gap = max(4, int(round(8 * s)))
     total_h = sum(line_heights) + gap * max(0, len(lines) - 1)
     y = max(4, (bar_h - accent_h - total_h) // 2)
     center_x = (safe_l + safe_r) // 2
     for ln, lh in zip(lines, line_heights, strict=True):
-        tw = draw.textbbox((0, 0), ln, font=font)[2]
-        x = max(safe_l + 6, center_x - tw // 2)
-        draw.text((x, y), ln, font=font, fill=(255, 255, 255, 255))
+        _draw_shadowed_word_line(
+            draw,
+            ln,
+            y=y,
+            center_x=center_x,
+            font=font,
+            accent_tokens=accent_tokens,
+        )
         y += lh + gap
-    _ = safe_t
     return bar
 
 
@@ -195,7 +263,7 @@ def build_smart_blur_headline_rgba(
     width: int,
     height: int,
 ) -> Image.Image | None:
-    """Vẽ hộp tiêu đề ngắn 1–2 dòng gọn trong Safe-Zone ngay trên video `smart_blur` 16:9."""
+    """Vẽ tiêu đề Editorial nổi trực tiếp trên nền mờ (0 hộp xám, 0 vạch đỏ, nhấn chữ vàng)."""
     _ = height
     clean = (headline_text or "").strip().upper()
     if not clean:
@@ -206,46 +274,81 @@ def build_smart_blur_headline_rgba(
     font, lines = _fit_font_and_wrap(
         clean,
         FONT_EXTRABOLD,
-        max_width=max(120, box_w - int(round(76 * s))),
-        start_size=max(16, int(round(34 * s))),
-        min_size=max(13, int(round(22 * s))),
+        max_width=max(120, box_w - int(round(28 * s))),
+        start_size=max(18, int(round(46 * s))),
+        min_size=max(14, int(round(26 * s))),
         max_lines=2,
     )
     probe = Image.new("RGBA", (16, 16))
     d0 = ImageDraw.Draw(probe)
     line_boxes = [d0.textbbox((0, 0), ln, font=font) for ln in lines]
     probe.close()
-    gap = max(4, int(round(8 * s)))
-    text_h = sum(max(12, b[3] - b[1]) for b in line_boxes) + gap * max(0, len(lines) - 1)
-    pad_y = max(10, int(round(16 * s)))
-    box_h = min(max(64, int(round(126 * s))), text_h + pad_y * 2)
 
-    card = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(card)
-    draw.rounded_rectangle(
-        (0, 0, box_w - 1, box_h - 1),
-        radius=max(10, int(round(16 * s))),
-        fill=(11, 13, 18, 185),
-        outline=(250, 204, 21, 95),
-        width=max(1, int(round(2 * s))),
-    )
-    stripe_w = max(4, int(round(6 * s)))
-    draw.rounded_rectangle(
-        (0, 0, stripe_w, box_h - 1),
-        radius=max(2, stripe_w // 2),
-        fill=(*BRAND_RED_HEX, 235),
-    )
+    all_words = clean.split()
+    hi_idxs = _pick_headline_highlight_indices(all_words)
+    accent_tokens = {all_words[i] for i in hi_idxs if 0 <= i < len(all_words)}
 
-    y = max(4, (box_h - text_h) // 2)
-    for ln, lb in zip(lines, line_boxes, strict=True):
+    gap = max(6, int(round(10 * s)))
+    line_heights = [max(14, b[3] - b[1]) for b in line_boxes]
+    text_h = sum(line_heights) + gap * max(0, len(lines) - 1)
+    accent_gap = max(8, int(round(14 * s)))
+    accent_bar_h = max(2, int(round(3 * s)))
+    pad_y = max(4, int(round(8 * s)))
+    box_h = text_h + accent_gap + accent_bar_h + pad_y * 2
+
+    title_img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    shadow_layer = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    sh_draw = ImageDraw.Draw(shadow_layer)
+    y_sh = pad_y
+    center_x = box_w // 2
+    for ln, lb, lh in zip(lines, line_boxes, line_heights, strict=True):
         tw = lb[2] - lb[0]
-        lh = max(12, lb[3] - lb[1])
-        tx = max(stripe_w + 10, (box_w - tw) // 2)
-        ty = y - lb[1]
-        draw.text((tx + 2, ty + 2), ln, font=font, fill=(0, 0, 0, 190))
-        draw.text((tx, ty), ln, font=font, fill=(255, 255, 255, 252))
+        tx = center_x - tw // 2
+        sh_draw.text((tx, y_sh - lb[1] + 3), ln, font=font, fill=(0, 0, 0, 175))
+        y_sh += lh + gap
+    shadow_soft = shadow_layer.filter(ImageFilter.GaussianBlur(radius=max(1.5, 4.0 * s)))
+    shadow_layer.close()
+    title_img.alpha_composite(shadow_soft)
+    shadow_soft.close()
+
+    draw = ImageDraw.Draw(title_img)
+    y = pad_y
+    for ln, lh in zip(lines, line_heights, strict=True):
+        _draw_shadowed_word_line(
+            draw,
+            ln,
+            y=y,
+            center_x=center_x,
+            font=font,
+            accent_tokens=accent_tokens,
+        )
         y += lh + gap
-    return card
+
+    bar_w = max(36, int(round(76 * s)))
+    bx0 = center_x - bar_w // 2
+    by0 = y - gap + accent_gap
+    draw.rounded_rectangle(
+        (bx0, by0, bx0 + bar_w, by0 + accent_bar_h),
+        radius=max(1, accent_bar_h // 2),
+        fill=(*CRIMSON_HBT_HEX, 230),
+    )
+    mid_glint = max(12, bar_w // 3)
+    draw.rounded_rectangle(
+        (center_x - mid_glint // 2, by0, center_x + mid_glint // 2, by0 + accent_bar_h),
+        radius=max(1, accent_bar_h // 2),
+        fill=(*CHAMPAGNE_GOLD_HEX, 245),
+    )
+    return title_img
+
+
+def _format_eyebrow_credit(credit_label: str) -> str:
+    raw = (credit_label or "@source").strip()
+    stripped = re.sub(r"^(?:credit|nguồn)\s*:\s*", "", raw, flags=re.I).strip()
+    if not stripped:
+        stripped = "@source"
+    if stripped.upper().startswith("HBT INSIGHT"):
+        return stripped.upper()
+    return f"HBT INSIGHT  ·  NGUỒN {stripped.upper()}"
 
 
 def build_credit_badge_rgba(
@@ -254,46 +357,50 @@ def build_credit_badge_rgba(
     width: int,
     max_width: int,
 ) -> Image.Image:
-    """Vẽ huy hiệu nguồn `Credit: @...` gọn sắc nét đặt trong Safe-Zone."""
+    """Vẽ dòng siêu nhãn Editorial `HBT INSIGHT · NGUỒN @...` không đóng viên thuốc vàng."""
     s = width / 1080.0
-    text = (credit_label or "Credit: @source").strip()
-    font = load_cached_font(FONT_BOLD, max(13, int(round(25 * s))))
+    text = _format_eyebrow_credit(credit_label)
+    font = load_cached_font(FONT_BOLD, max(11, int(round(22 * s))))
+    tracking = max(1, int(round(2 * s)))
+
     probe = Image.new("RGBA", (16, 16))
     d0 = ImageDraw.Draw(probe)
-    box = d0.textbbox((0, 0), text, font=font)
-    while box[2] - box[0] > max_width - int(round(42 * s)) and getattr(font, "size", 20) > 13:
+
+    def _measure_tracked(fnt: ImageFont.FreeTypeFont | ImageFont.ImageFont, trk: int) -> int:
+        return sum(max(2, d0.textbbox((0, 0), ch, font=fnt)[2]) + trk for ch in text) - trk
+
+    tw = _measure_tracked(font, tracking)
+    while tw > max_width - int(round(16 * s)) and getattr(font, "size", 20) > 11:
         font = load_cached_font(FONT_BOLD, int(font.size) - 2)
-        box = d0.textbbox((0, 0), text, font=font)
+        tw = _measure_tracked(font, tracking)
+    if tw > max_width - int(round(16 * s)):
+        tracking = 0
+        tw = d0.textbbox((0, 0), text, font=font)[2]
+    box = d0.textbbox((0, 0), text, font=font)
     probe.close()
 
-    tw = max(12, box[2] - box[0])
-    th = max(12, box[3] - box[1])
-    pad_x = max(10, int(round(16 * s)))
-    pad_y = max(6, int(round(9 * s)))
-    dot_r = max(3, int(round(5 * s)))
-    dot_gap = max(6, int(round(10 * s)))
-    pill_w = min(max_width, pad_x * 2 + dot_r * 2 + dot_gap + tw)
-    pill_h = th + pad_y * 2
+    th = max(10, box[3] - box[1])
+    pad_x = max(4, int(round(6 * s)))
+    pad_y = max(3, int(round(5 * s)))
+    badge_w = min(max_width, max(32, tw + pad_x * 2))
+    badge_h = th + pad_y * 2
 
-    pill = Image.new("RGBA", (pill_w, pill_h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(pill)
-    draw.rounded_rectangle(
-        (0, 0, pill_w - 1, pill_h - 1),
-        radius=pill_h // 2,
-        fill=(11, 13, 18, 195),
-        outline=(250, 204, 21, 180),
-        width=max(1, int(round(2 * s))),
-    )
-    cx = pad_x + dot_r
-    cy = pill_h // 2
-    draw.ellipse((cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r), fill=(*GOLD_ACCENT_HEX, 255))
-    draw.text(
-        (cx + dot_r + dot_gap, pad_y - box[1]),
-        text,
-        font=font,
-        fill=(255, 255, 255, 245),
-    )
-    return pill
+    badge = Image.new("RGBA", (badge_w, badge_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(badge)
+    x = pad_x
+    ty = pad_y - box[1]
+    if tracking > 0:
+        for ch in text:
+            ch_w = max(2, draw.textbbox((0, 0), ch, font=font)[2])
+            if x + ch_w > badge_w - pad_x:
+                break
+            draw.text((x + 1, ty + 1), ch, font=font, fill=(0, 0, 0, 160))
+            draw.text((x, ty), ch, font=font, fill=(255, 255, 255, 198))
+            x += ch_w + tracking
+    else:
+        draw.text((pad_x + 1, ty + 1), text, font=font, fill=(0, 0, 0, 160))
+        draw.text((pad_x, ty), text, font=font, fill=(255, 255, 255, 198))
+    return badge
 
 
 def _load_brand_watermark_patch(
@@ -332,46 +439,113 @@ def _prebake_vignette_rgba(width: int, height: int) -> Image.Image:
     return Image.fromarray(rgba, mode="RGBA")
 
 
-def group_karaoke_phrases(words: Sequence[KaraokeWord]) -> list[KaraokePhrase]:
-    """Gom các từ Karaoke thành cụm ngắn 3–6 từ vừa bề ngang Safe-Zone."""
+def _rebalance_phrase_words(
+    groups: list[list[KaraokeWord]],
+    *,
+    max_chars: int,
+) -> list[list[KaraokeWord]]:
+    """Diệt triệt để cụm mồ côi 1 chữ ở cuối câu/câu ghép (`cao?`, `này?`)."""
+    if len(groups) < 2:
+        return groups
+    out = [list(g) for g in groups if g]
+    if len(out) >= 2 and len(out[-1]) == 1:
+        prev = out[-2]
+        orphan = out[-1][0]
+        joined_len = sum(len(x.text) + 1 for x in prev) + len(orphan.text)
+        if len(prev) <= 4 and joined_len <= max_chars + 10:
+            prev.append(orphan)
+            out.pop()
+        elif len(prev) >= 3:
+            moved = prev.pop()
+            out[-1].insert(0, moved)
+    return out
+
+
+def chunk_karaoke_words(
+    words: Sequence[KaraokeWord],
+    *,
+    max_words: int = 5,
+    max_chars: int = 26,
+) -> list[KaraokePhrase]:
+    """Gom từ Karaoke thành cụm 3–5 từ cân đối, cấm tuyệt đối rớt mồ côi 1 từ."""
     if not words:
         return []
-    phrases: list[KaraokePhrase] = []
-    cur: list[KaraokeWord] = []
-    p_idx = 0
 
-    for w in words:
-        cur_chars = sum(len(x.text) + 1 for x in cur)
-        if cur and (w.chunk_break or len(cur) >= 5 or cur_chars + len(w.text) > 26):
-            phrases.append(
-                KaraokePhrase(
-                    phrase_idx=p_idx,
-                    start_s=cur[0].start_s,
-                    end_s=cur[-1].end_s,
-                    words=tuple(cur),
-                )
-            )
-            p_idx += 1
-            cur = []
-        cur.append(
+    segments: list[list[KaraokeWord]] = []
+    cur_seg: list[KaraokeWord] = []
+    for idx, w in enumerate(words):
+        if cur_seg:
+            prev_w = cur_seg[-1]
+            gap = max(0.0, w.start_s - prev_w.end_s)
+            ends_sentence = bool(prev_w.text) and prev_w.text[-1] in ".?!…"
+            if w.chunk_break or gap > 0.48 or ends_sentence:
+                segments.append(cur_seg)
+                cur_seg = []
+        cur_seg.append(w)
+        _ = idx
+    if cur_seg:
+        segments.append(cur_seg)
+
+    raw_chunks: list[list[KaraokeWord]] = []
+    for seg in segments:
+        seg_chunks: list[list[KaraokeWord]] = []
+        cur: list[KaraokeWord] = []
+        for w in seg:
+            cur_chars = sum(len(x.text) + 1 for x in cur)
+            if cur and (len(cur) >= max_words or cur_chars + len(w.text) > max_chars):
+                seg_chunks.append(cur)
+                cur = []
+            cur.append(w)
+        if cur:
+            seg_chunks.append(cur)
+        raw_chunks.extend(_rebalance_phrase_words(seg_chunks, max_chars=max_chars))
+
+    # Gộp nốt cụm 1 chữ đơn lẻ nếu đứng sát cụm liền kề trong cùng nhịp thở
+    merged: list[list[KaraokeWord]] = []
+    for ch in raw_chunks:
+        if len(ch) == 1 and merged:
+            prev = merged[-1]
+            gap = max(0.0, ch[0].start_s - prev[-1].end_s)
+            cand_chars = sum(len(x.text) + 1 for x in prev) + len(ch[0].text)
+            if gap <= 0.65 and cand_chars <= max_chars + 12:
+                prev.extend(ch)
+                continue
+        if merged and len(merged[-1]) == 1:
+            gap = max(0.0, ch[0].start_s - merged[-1][-1].end_s)
+            if gap <= 0.65 and len(ch) >= 2:
+                if len(ch) >= 3:
+                    merged[-1].append(ch.pop(0))
+                else:
+                    ch.insert(0, merged[-1][0])
+                    merged.pop()
+        merged.append(ch)
+
+    phrases: list[KaraokePhrase] = []
+    for p_idx, ch in enumerate(merged):
+        numbered = tuple(
             KaraokeWord(
                 text=w.text,
                 start_s=w.start_s,
                 end_s=w.end_s,
                 phrase_idx=p_idx,
-                chunk_break=w.chunk_break,
+                chunk_break=(wi == 0 and w.chunk_break),
             )
+            for wi, w in enumerate(ch)
         )
-    if cur:
         phrases.append(
             KaraokePhrase(
                 phrase_idx=p_idx,
-                start_s=cur[0].start_s,
-                end_s=cur[-1].end_s,
-                words=tuple(cur),
+                start_s=numbered[0].start_s,
+                end_s=numbered[-1].end_s,
+                words=numbered,
             )
         )
     return phrases
+
+
+def group_karaoke_phrases(words: Sequence[KaraokeWord]) -> list[KaraokePhrase]:
+    """Gom các từ Karaoke thành cụm 3–5 từ cân đối (0 cụm 1 chữ mồ côi)."""
+    return chunk_karaoke_words(words)
 
 
 def _render_karaoke_pill(
@@ -382,23 +556,30 @@ def _render_karaoke_pill(
     max_width: int,
 ) -> Image.Image:
     s = width / 1080.0
-    font_size = max(18, int(round(42 * s)))
-    font = load_cached_font(FONT_EXTRABOLD, font_size)
+    base_size = max(18, int(round(42 * s)))
+    font = load_cached_font(FONT_EXTRABOLD, base_size)
     probe = Image.new("RGBA", (16, 16))
     d0 = ImageDraw.Draw(probe)
     full_text = " ".join(w.text for w in phrase.words)
     box = d0.textbbox((0, 0), full_text, font=font)
-    while box[2] - box[0] > max_width - int(round(40 * s)) and getattr(font, "size", 24) > 16:
-        font = load_cached_font(FONT_EXTRABOLD, int(font.size) - 2)
+    while box[2] - box[0] > max_width - int(round(48 * s)) and getattr(font, "size", 24) > 16:
+        base_size = int(font.size) - 2
+        font = load_cached_font(FONT_EXTRABOLD, base_size)
         box = d0.textbbox((0, 0), full_text, font=font)
+
+    active_size = max(base_size + 1, int(round(base_size * 1.04)))
+    active_font = load_cached_font(FONT_EXTRABOLD, active_size)
     space_w = max(4, d0.textbbox((0, 0), " ", font=font)[2])
-    word_boxes = [d0.textbbox((0, 0), w.text, font=font) for w in phrase.words]
+    word_boxes = [
+        d0.textbbox((0, 0), w.text, font=(active_font if idx == active_idx else font))
+        for idx, w in enumerate(phrase.words)
+    ]
     probe.close()
 
     total_text_w = sum(wb[2] - wb[0] for wb in word_boxes) + space_w * max(0, len(phrase.words) - 1)
     text_h = max((wb[3] - wb[1] for wb in word_boxes), default=24)
-    pad_x = max(12, int(round(22 * s)))
-    pad_y = max(8, int(round(13 * s)))
+    pad_x = max(14, int(round(24 * s)))
+    pad_y = max(9, int(round(13 * s)))
     pill_w = min(max_width, total_text_w + pad_x * 2)
     pill_h = text_h + pad_y * 2
 
@@ -406,19 +587,22 @@ def _render_karaoke_pill(
     draw = ImageDraw.Draw(pill)
     draw.rounded_rectangle(
         (0, 0, pill_w - 1, pill_h - 1),
-        radius=max(10, int(round(18 * s))),
-        fill=(11, 13, 18, 205),
-        outline=(255, 255, 255, 45),
+        radius=max(12, int(round(20 * s))),
+        fill=(10, 12, 18, 124),
+        outline=(255, 255, 255, 42),
         width=1,
     )
 
     x = max(pad_x, (pill_w - total_text_w) // 2)
     min_top = min((wb[1] for wb in word_boxes), default=0)
-    y = pad_y - min_top
+    base_y = pad_y - min_top
     for idx, (word, wb) in enumerate(zip(phrase.words, word_boxes, strict=True)):
-        color = (*GOLD_ACCENT_HEX, 255) if idx == active_idx else (255, 255, 255, 250)
-        draw.text((x + 2, y + 2), word.text, font=font, fill=(0, 0, 0, 190))
-        draw.text((x, y), word.text, font=font, fill=color)
+        is_active = idx == active_idx
+        fnt = active_font if is_active else font
+        y_adj = base_y - (1 if is_active and s >= 0.7 else 0)
+        color = (*CHAMPAGNE_GOLD_HEX, 255) if is_active else (255, 255, 255, 252)
+        draw.text((x + 2, y_adj + 2), word.text, font=fnt, fill=(0, 0, 0, 200))
+        draw.text((x, y_adj), word.text, font=fnt, fill=color)
         x += (wb[2] - wb[0]) + space_w
     return pill
 
@@ -452,6 +636,7 @@ class VirallsOverlayBank:
         self.credit_badge = build_credit_badge_rgba(
             style.credit_label, width=width, max_width=max_badge_w
         )
+        self.custom_callout_overlay = load_custom_callout_overlay(brand_dir)
         is_landscape_blur = (
             style.frame_layout == "smart_blur" and src_aspect is not None and src_aspect > 1.25
         )
@@ -464,19 +649,20 @@ class VirallsOverlayBank:
             )
             if self.smart_blur_headline is not None:
                 hl_y = max(
-                    safe_t + max(36, int(round(62 * s))),
-                    stg_y - self.smart_blur_headline.height - max(12, int(round(22 * s))),
+                    safe_t + max(32, int(round(52 * s))),
+                    stg_y - self.smart_blur_headline.height - max(12, int(round(20 * s))),
                 )
                 self.smart_blur_headline_xy = (safe_l, hl_y)
                 badge_y = max(
                     safe_t + max(4, int(round(6 * s))),
-                    hl_y - self.credit_badge.height - max(10, int(round(16 * s))),
+                    hl_y - self.credit_badge.height - max(6, int(round(10 * s))),
                 )
             else:
                 badge_y = max(
                     safe_t + max(4, int(round(6 * s))),
                     stg_y - self.credit_badge.height - max(10, int(round(18 * s))),
                 )
+            badge_x = max(safe_l, ((safe_l + safe_r) - self.credit_badge.width) // 2)
             karaoke_bottom_y = min(
                 safe_b - max(12, int(round(18 * s))),
                 stg_y + stg_h + max(80, int(round(196 * s))),
@@ -487,13 +673,17 @@ class VirallsOverlayBank:
                 if self.headline_bar is not None
                 else safe_t + max(8, int(round(10 * s)))
             )
+            badge_x = safe_l + max(4, int(round(8 * s)))
             karaoke_bottom_y = safe_b - max(18, int(round(28 * s)))
 
-        self.credit_xy = (safe_l + max(4, int(round(8 * s))), badge_y)
+        self.credit_xy = (badge_x, badge_y)
 
         self.watermark = _load_brand_watermark_patch(width=width, brand_dir=brand_dir)
         self.watermark_xy = (
-            (safe_r - self.watermark.width - max(6, int(round(8 * s))), badge_y)
+            (
+                safe_r - self.watermark.width - max(6, int(round(8 * s))),
+                safe_t + max(4, int(round(4 * s))),
+            )
             if self.watermark is not None
             else (0, 0)
         )
@@ -630,6 +820,78 @@ def crop_source_viewport_and_project(
     return stage_img, (round(proj_nx, 4), round(proj_ny, 4))
 
 
+def _get_editorial_gradient_backdrop(width: int, height: int) -> Image.Image:
+    """Gradient dọc obsidian mượt (#090B10) để xóa vết cắt thô giữa nền blur & video."""
+    key = (width, height)
+    cached = _GRADIENT_BACKDROP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    yy = np.linspace(0.0, 1.0, max(2, height), dtype=np.float32)[:, None]
+    # Tối sâu trên/dưới để nổi chữ Editorial, thoáng hơn quanh dải video giữa (~0.32..0.64)
+    dist_mid = np.abs(yy - 0.48)
+    alpha_1d = np.clip(0.30 + (dist_mid / 0.52) * 0.56, 0.25, 0.88)
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)
+    rgba[..., 0] = EDITORIAL_BG_HEX[0]
+    rgba[..., 1] = EDITORIAL_BG_HEX[1]
+    rgba[..., 2] = EDITORIAL_BG_HEX[2]
+    rgba[..., 3] = (alpha_1d * 255.0).astype(np.uint8)
+    grad = Image.fromarray(rgba, mode="RGBA")
+    _GRADIENT_BACKDROP_CACHE[key] = grad
+    return grad
+
+
+def _get_rounded_card_assets(
+    card_w: int,
+    card_h: int,
+    radius: int,
+    width: int,
+) -> tuple[Image.Image, Image.Image, Image.Image, int]:
+    """Tạo sẵn mask bo góc 4x supersampling + đổ bóng đa tầng + viền kính mỏng `1.5px`."""
+    key = (card_w, card_h, radius, width)
+    cached = _ROUNDED_ASSETS_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    s = width / 1080.0
+    # 1. Mask bo góc 4x supersampling -> resize LANCZOS 0% răng cưa
+    hi_w, hi_h, hi_r = card_w * 4, card_h * 4, radius * 4
+    hi_mask = Image.new("L", (hi_w, hi_h), 0)
+    hi_draw = ImageDraw.Draw(hi_mask)
+    hi_draw.rounded_rectangle((0, 0, hi_w - 1, hi_h - 1), radius=hi_r, fill=255)
+    mask = hi_mask.resize((card_w, card_h), Image.Resampling.LANCZOS)
+    hi_mask.close()
+
+    # 2. Viền kính 1.5px ở độ phân giải 2x
+    rim_2x = Image.new("RGBA", (card_w * 2, card_h * 2), (0, 0, 0, 0))
+    rim_draw = ImageDraw.Draw(rim_2x)
+    rim_w = max(2, int(round(3.0 * s)))
+    rim_draw.rounded_rectangle(
+        (0, 0, card_w * 2 - 1, card_h * 2 - 1),
+        radius=radius * 2,
+        outline=(255, 255, 255, 62),
+        width=rim_w,
+    )
+    rim = rim_2x.resize((card_w, card_h), Image.Resampling.LANCZOS)
+    rim_2x.close()
+
+    # 3. Đổ bóng sâu đa tầng mềm mại
+    sh_pad = max(12, int(round(34 * s)))
+    sh_w, sh_h = card_w + sh_pad * 2, card_h + sh_pad * 2
+    shadow_raw = Image.new("RGBA", (sh_w, sh_h), (0, 0, 0, 0))
+    sh_draw = ImageDraw.Draw(shadow_raw)
+    sh_draw.rounded_rectangle(
+        (sh_pad, sh_pad + int(round(8 * s)), sh_pad + card_w, sh_pad + card_h + int(round(14 * s))),
+        radius=radius + 2,
+        fill=(0, 0, 0, 175),
+    )
+    shadow = shadow_raw.filter(ImageFilter.GaussianBlur(radius=max(6.0, 18.0 * s)))
+    shadow_raw.close()
+
+    assets = (mask, rim, shadow, sh_pad)
+    _ROUNDED_ASSETS_CACHE[key] = assets
+    return assets
+
+
 def compose_frame_with_camera(
     src_rgb: np.ndarray,
     *,
@@ -689,20 +951,37 @@ def compose_frame_with_camera(
         src_img.close()
         return out_crop, proj_focus
 
-    # Nền mờ mượt nhẹ ấm ở kích thước nhỏ (O(1) RAM) trước khi upscale lên 1080x1920
+    # Nền Ambient Blur tối kết hợp gradient obsidian dọc (0 vết cắt thô)
     bg_small = src_img.resize((72, 128), Image.Resampling.BILINEAR)
-    bg_blurred = bg_small.filter(ImageFilter.GaussianBlur(radius=6))
+    bg_blurred = bg_small.filter(ImageFilter.GaussianBlur(radius=7))
     bg_small.close()
-    warm_tint = Image.new("RGB", (72, 128), (18, 15, 16))
-    bg_toned = Image.blend(bg_blurred, warm_tint, 0.28)
+    deep_tint = Image.new("RGB", (72, 128), EDITORIAL_BG_HEX)
+    bg_toned = Image.blend(bg_blurred, deep_tint, 0.45)
     bg_blurred.close()
-    warm_tint.close()
-    canvas = bg_toned.resize((width, height), Image.Resampling.BILINEAR)
+    deep_tint.close()
+    canvas_rgba = bg_toned.resize((width, height), Image.Resampling.BILINEAR).convert("RGBA")
     bg_toned.close()
+    canvas_rgba.alpha_composite(_get_editorial_gradient_backdrop(width, height))
+
+    s = width / 1080.0
+    if src_aspect > 1.25:
+        card_mx = max(10, int(round(22 * s)))
+        card_w = max(64, width - 2 * card_mx)
+        card_h = min(stg_h, max(64, int(round(card_w / max(1.25, min(1.85, src_aspect))))))
+        if card_h % 2 == 1:
+            card_h = max(2, card_h - 1)
+        card_x = (width - card_w) // 2
+        card_y = sy + (stg_h - card_h) // 2
+        card_rect = (card_x, card_y, card_w, card_h)
+        radius = max(10, int(round(28 * s)))
+    else:
+        card_rect = stage_rect
+        card_x, card_y, card_w, card_h = card_rect
+        radius = max(8, int(round(18 * s)))
 
     fg, proj_focus = crop_source_viewport_and_project(
         src_img,
-        stage_rect=stage_rect,
+        stage_rect=card_rect,
         canvas_size=(width, height),
         focus_xy=focus_xy,
         scale=scale,
@@ -710,15 +989,15 @@ def compose_frame_with_camera(
         dy=dy,
     )
     src_img.close()
-    draw = ImageDraw.Draw(canvas)
-    border_pad = max(2, int(round(3 * (width / 1080.0))))
-    draw.rectangle(
-        (max(0, sx), max(0, sy - border_pad), width, min(height, sy + stg_h + border_pad)),
-        fill=(12, 14, 20),
-    )
-    canvas.paste(fg, (sx, sy))
+
+    mask, rim, shadow, sh_pad = _get_rounded_card_assets(card_w, card_h, radius, width)
+    canvas_rgba.alpha_composite(shadow, dest=(card_x - sh_pad, card_y - sh_pad))
+    canvas_rgba.paste(fg, (card_x, card_y), mask)
     fg.close()
-    return canvas, proj_focus
+    canvas_rgba.alpha_composite(rim, dest=(card_x, card_y))
+    canvas_rgb = canvas_rgba.convert("RGB")
+    canvas_rgba.close()
+    return canvas_rgb, proj_focus
 
 
 def compose_frame_layout(
@@ -838,6 +1117,131 @@ def apply_zoom_and_shake(
     return resized
 
 
+def load_custom_callout_overlay(brand_dir: Path | None = None) -> Image.Image | None:
+    """Nạp PNG overlay độ phân giải cao từ `brand/viralls_overlays/` nếu chủ dự án đặt sẵn."""
+    root = (brand_dir or BRAND_DIR) / VIRALLS_OVERLAYS_SUBDIR
+    if not root.is_dir():
+        return None
+    for name in ("reticle.png", "callout_ring.png"):
+        cand = root / name
+        if cand.is_file():
+            try:
+                with Image.open(cand) as raw:
+                    return raw.convert("RGBA")
+            except Exception:
+                return None
+    return None
+
+
+def _render_modern_callout_4x(
+    size_px: int,
+    *,
+    accent_rgb: tuple[int, int, int] = CRIMSON_HBT_HEX,
+    tick_rgb: tuple[int, int, int] = CHAMPAGNE_GOLD_HEX,
+) -> Image.Image:
+    """Vẽ khung Spotlight HUD tối giản ở 4x rồi hạ `LANCZOS` (0% răng cưa, 0% đứt nét)."""
+    target = max(48, int(size_px))
+    key = (target, accent_rgb, tick_rgb)
+    cached = _HUD_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    hi = target * 4
+    pad = int(round(hi * 0.14))
+    x0, y0, x1, y1 = pad, pad, hi - pad, hi - pad
+    arm = int(round((x1 - x0) * 0.24))
+    stroke = max(12, int(round(hi * 0.028)))
+    corner_r = max(16, int(round(hi * 0.08)))
+
+    def _draw_brackets(d: ImageDraw.ImageDraw, col: tuple[int, int, int, int], w_px: int) -> None:
+        # Top-left, Top-right, Bottom-left, Bottom-right modern brackets bo góc
+        d.line([(x0 + corner_r, y0), (x0 + arm, y0)], fill=col, width=w_px)
+        d.line([(x0, y0 + corner_r), (x0, y0 + arm)], fill=col, width=w_px)
+        d.arc((x0, y0, x0 + corner_r * 2, y0 + corner_r * 2), 180, 270, fill=col, width=w_px)
+
+        d.line([(x1 - arm, y0), (x1 - corner_r, y0)], fill=col, width=w_px)
+        d.line([(x1, y0 + corner_r), (x1, y0 + arm)], fill=col, width=w_px)
+        d.arc((x1 - corner_r * 2, y0, x1, y0 + corner_r * 2), 270, 360, fill=col, width=w_px)
+
+        d.line([(x0 + corner_r, y1), (x0 + arm, y1)], fill=col, width=w_px)
+        d.line([(x0, y1 - arm), (x0, y1 - corner_r)], fill=col, width=w_px)
+        d.arc((x0, y1 - corner_r * 2, x0 + corner_r * 2, y1), 90, 180, fill=col, width=w_px)
+
+        d.line([(x1 - arm, y1), (x1 - corner_r, y1)], fill=col, width=w_px)
+        d.line([(x1, y1 - arm), (x1, y1 - corner_r)], fill=col, width=w_px)
+        d.arc((x1 - corner_r * 2, y1 - corner_r * 2, x1, y1), 0, 90, fill=col, width=w_px)
+
+    # Lớp phát sáng 2 tầng mịn (glow ngoài + glow sát nét)
+    glow_layer = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    _draw_brackets(ImageDraw.Draw(glow_layer), (*accent_rgb, 150), stroke + 14)
+    glow_wide = glow_layer.filter(ImageFilter.GaussianBlur(radius=16))
+    glow_tight = glow_layer.filter(ImageFilter.GaussianBlur(radius=6))
+    glow_layer.close()
+
+    hud_hi = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    hud_hi.alpha_composite(glow_wide)
+    hud_hi.alpha_composite(glow_tight)
+    glow_wide.close()
+    glow_tight.close()
+
+    d_main = ImageDraw.Draw(hud_hi)
+    _draw_brackets(d_main, (*accent_rgb, 255), stroke)
+
+    # Vòng quỹ đạo mảnh & vạch vàng champagne tinh tế ở bên trong
+    ring_m = pad + int(round((x1 - x0) * 0.14))
+    tick_w = max(6, stroke // 2)
+    for deg in (25, 115, 205, 295):
+        d_main.arc(
+            (ring_m, ring_m, hi - ring_m, hi - ring_m),
+            deg,
+            deg + 40,
+            fill=(*tick_rgb, 210),
+            width=tick_w,
+        )
+    mid_xy = hi // 2
+    dot_r = max(6, stroke // 3)
+    d_main.ellipse((mid_xy - dot_r, y0 - dot_r, mid_xy + dot_r, y0 + dot_r), fill=(*tick_rgb, 230))
+    d_main.ellipse((mid_xy - dot_r, y1 - dot_r, mid_xy + dot_r, y1 + dot_r), fill=(*tick_rgb, 230))
+
+    hud = hud_hi.resize((target, target), Image.Resampling.LANCZOS)
+    hud_hi.close()
+    _HUD_CACHE[key] = hud
+    return hud
+
+
+def _apply_spotlight_vignette(
+    rgba_img: Image.Image,
+    *,
+    cx: int,
+    cy: int,
+    focal_radius: int,
+) -> Image.Image:
+    """Làm dịu tối vùng ngoài `~28%` quanh `focus_xy` để bật chủ thể trung tâm."""
+    w, h = rgba_img.size
+    gw = max(24, w // 8)
+    gh = max(40, h // 8)
+    yy, xx = np.mgrid[0:gh, 0:gw]
+    gx = (xx + 0.5) * (w / float(gw))
+    gy = (yy + 0.5) * (h / float(gh))
+    dist = np.sqrt((gx - cx) ** 2 + (gy - cy) ** 2)
+    r_inner = max(20.0, float(focal_radius) * 0.95)
+    r_outer = max(r_inner + 40.0, float(min(w, h)) * 0.48)
+    t = np.clip((dist - r_inner) / (r_outer - r_inner), 0.0, 1.0)
+    smooth = t * t * (3.0 - 2.0 * t)
+    alpha_small = (smooth * 72.0).astype(np.uint8)
+    overlay_small = np.zeros((gh, gw, 4), dtype=np.uint8)
+    overlay_small[..., 0] = EDITORIAL_BG_HEX[0]
+    overlay_small[..., 1] = EDITORIAL_BG_HEX[1]
+    overlay_small[..., 2] = EDITORIAL_BG_HEX[2]
+    overlay_small[..., 3] = alpha_small
+    spot_rgba = Image.fromarray(overlay_small, mode="RGBA").resize(
+        (w, h), Image.Resampling.BILINEAR
+    )
+    rgba_img.alpha_composite(spot_rgba)
+    spot_rgba.close()
+    return rgba_img
+
+
 def draw_freeze_red_callout(
     img: Image.Image,
     *,
@@ -845,81 +1249,66 @@ def draw_freeze_red_callout(
     callout_text: str | None,
     progress: float,
     safe_zone: tuple[int, int, int, int],
+    brand_dir: Path | None = None,
+    custom_overlay: Image.Image | None = None,
 ) -> Image.Image:
-    """Vẽ vòng khoanh đỏ `#EF4444` tại `focus_xy` (trơn không chữ khi `callout_text` rỗng)."""
+    """Vẽ Spotlight HUD 4x Supersampling (`brand/viralls_overlays/`) tại `focus_xy`."""
     w, h = img.size
     s = w / 1080.0
     safe_l, safe_t, safe_r, safe_b = safe_zone
     out = img.convert("RGBA")
-    draw = ImageDraw.Draw(out)
 
     cx = max(safe_l + 30, min(safe_r - 30, int(round(focus_xy[0] * w))))
     cy = max(safe_t + 30, min(safe_b - 30, int(round(focus_xy[1] * h))))
 
     ease = 1.0 - (1.0 - max(0.0, min(1.0, progress))) ** 3
-    radius = int(round((88 - 20 * ease) * s))
-    ring_w = max(3, int(round(8 * s)))
+    scale_factor = 1.18 - 0.18 * ease
+    base_size = max(56, int(round(168 * s)))
+    hud_size = max(48, int(round(base_size * scale_factor)))
+    radius = hud_size // 2
 
-    # Vòng phát sáng dịu + vòng đỏ #EF4444 sắc nét
-    draw.ellipse(
-        (cx - radius - 4, cy - radius - 4, cx + radius + 4, cy + radius + 4),
-        outline=(239, 68, 68, 120),
-        width=ring_w + 4,
-    )
-    draw.ellipse(
-        (cx - radius, cy - radius, cx + radius, cy + radius),
-        outline=(*RED_CALLOUT_HEX, 255),
-        width=ring_w,
-    )
+    out = _apply_spotlight_vignette(out, cx=cx, cy=cy, focal_radius=radius)
+
+    ext_overlay = custom_overlay or load_custom_callout_overlay(brand_dir)
+    if ext_overlay is not None:
+        hud_patch = ext_overlay.resize((hud_size, hud_size), Image.Resampling.LANCZOS)
+    else:
+        hud_patch = _render_modern_callout_4x(base_size).resize(
+            (hud_size, hud_size), Image.Resampling.LANCZOS
+        )
+    px = max(safe_l, min(safe_r - hud_size, cx - hud_size // 2))
+    py = max(safe_t, min(safe_b - hud_size, cy - hud_size // 2))
+    out.alpha_composite(hud_patch, dest=(px, py))
+    if ext_overlay is not None or hud_size != base_size:
+        hud_patch.close()
 
     clean_label = (callout_text or "").strip().upper()
     if clean_label:
-        # Chỉ vẽ mũi tên & hộp chữ khi người dùng chủ động nhập nhãn callout
-        arrow_above = cy - safe_t > safe_b - cy
-        tip_y = (
-            cy - radius - int(round(12 * s)) if arrow_above else cy + radius + int(round(12 * s))
-        )
-        tail_y = tip_y - int(round(88 * s)) if arrow_above else tip_y + int(round(88 * s))
-        tail_y = max(safe_t + 42, min(safe_b - 42, tail_y))
-        tip_x = cx
-        tail_x = cx - int(round(46 * s)) if cx > (safe_l + safe_r) // 2 else cx + int(round(46 * s))
-        tail_x = max(safe_l + 40, min(safe_r - 40, tail_x))
-
-        draw.line([(tail_x, tail_y), (tip_x, tip_y)], fill=(*RED_CALLOUT_HEX, 255), width=ring_w)
-        ang = math.atan2(tip_y - tail_y, tip_x - tail_x)
-        head_len = max(12, int(round(24 * s)))
-        p1 = (
-            tip_x - head_len * math.cos(ang - 0.52),
-            tip_y - head_len * math.sin(ang - 0.52),
-        )
-        p2 = (
-            tip_x - head_len * math.cos(ang + 0.52),
-            tip_y - head_len * math.sin(ang + 0.52),
-        )
-        draw.polygon([(tip_x, tip_y), p1, p2], fill=(*RED_CALLOUT_HEX, 255))
-
-        font = load_cached_font(FONT_EXTRABOLD, max(16, int(round(36 * s))))
+        draw = ImageDraw.Draw(out)
+        above = cy - safe_t > safe_b - cy
+        font = load_cached_font(FONT_EXTRABOLD, max(15, int(round(32 * s))))
         tb = draw.textbbox((0, 0), clean_label, font=font)
         tw = tb[2] - tb[0]
         th = tb[3] - tb[1]
-        px, py = max(10, int(round(18 * s))), max(6, int(round(10 * s)))
-        box_w = min(safe_r - safe_l - 8, tw + px * 2)
-        box_h = th + py * 2
-        bx = max(safe_l + 4, min(safe_r - box_w - 4, tail_x - box_w // 2))
+        pad_x, pad_y = max(12, int(round(20 * s))), max(7, int(round(10 * s)))
+        box_w = min(safe_r - safe_l - 8, tw + pad_x * 2)
+        box_h = th + pad_y * 2
+        bx = max(safe_l + 4, min(safe_r - box_w - 4, cx - box_w // 2))
+        gap_y = max(10, int(round(18 * s)))
         by = (
-            max(safe_t + 4, tail_y - box_h - int(round(10 * s)))
-            if arrow_above
-            else min(safe_b - box_h - 4, tail_y + int(round(10 * s)))
+            max(safe_t + 4, py - box_h - gap_y)
+            if above
+            else min(safe_b - box_h - 4, py + hud_size + gap_y)
         )
         draw.rounded_rectangle(
             (bx, by, bx + box_w, by + box_h),
-            radius=max(8, int(round(12 * s))),
-            fill=(*RED_CALLOUT_HEX, 245),
-            outline=(255, 255, 255, 230),
+            radius=max(10, int(round(14 * s))),
+            fill=(*CRIMSON_HBT_HEX, 232),
+            outline=(*CHAMPAGNE_GOLD_HEX, 225),
             width=max(1, int(round(2 * s))),
         )
         draw.text(
-            (bx + (box_w - tw) // 2, by + py - tb[1]),
+            (bx + (box_w - tw) // 2, by + pad_y - tb[1]),
             clean_label,
             font=font,
             fill=(255, 255, 255, 255),
@@ -1089,11 +1478,17 @@ def render_viralls_video_stream(
                 ]
 
             effective_fx: ImpactFx = "none" if len(clips) > 1 else beat.impact_fx
+            if style.callout_reveal_mode == "off" and effective_fx == "freeze_red_callout":
+                effective_fx = "none" if len(clips) > 1 else "slow_push_in"
             effective_focus = (0.5, 0.5) if effective_fx == "none" else beat.focus_xy
 
             freeze_start_idx = -1
             freeze_count = 0
-            if effective_fx == "freeze_red_callout" and beat.freeze_dur_s > 0.0:
+            if (
+                style.callout_reveal_mode != "off"
+                and effective_fx == "freeze_red_callout"
+                and beat.freeze_dur_s > 0.0
+            ):
                 freeze_count = min(beat_frames, max(1, int(round(beat.freeze_dur_s * fps))))
                 f_local = float(beat.freeze_at_local_s or 0.0)
                 freeze_start_idx = max(
@@ -1244,12 +1639,25 @@ def render_viralls_video_stream(
                                 callout_text=beat.callout_text,
                                 progress=prog,
                                 safe_zone=bank.safe_zone,
+                                brand_dir=brand_dir,
+                                custom_overlay=bank.custom_callout_overlay,
                             )
                             frame_img.close()
                             frame_img = drawn_freeze
 
                         stage_arr = np.asarray(frame_img, dtype=np.uint8)
                         last_clip_stage_rgb = stage_arr
+                        if (
+                            dissolve_len > 0
+                            and local_cf < dissolve_len
+                            and prev_stage_rgb is not None
+                        ):
+                            # Ngắt cross-dissolve nếu độ chênh sáng 2 cảnh quá gắt -> hard cut sạch
+                            if local_cf == 0:
+                                prev_luma = float(prev_stage_rgb.mean())
+                                curr_luma = float(stage_arr.mean())
+                                if abs(prev_luma - curr_luma) > 55.0:
+                                    dissolve_len = 0
                         if (
                             dissolve_len > 0
                             and local_cf < dissolve_len

@@ -380,7 +380,7 @@ def test_v53_audio_evidence_tags_blocks_host_speech_and_smooth_opening(tmp_path:
     tagged = analyze_shot_audio_highlights(
         src,
         raw_shots,
-        speech_intervals=[(0.0, 2.3)],  # S01 có host speech 92%, S02 có speech_ratio = 0%
+        speech_intervals=[(0.0, 2.0)],  # S01 host speech, S02 cách vùng thoại 0.5s > guard 0.35s
     )
     assert tagged[0].audio_tag == "host_speech"
     assert tagged[1].audio_tag == "clean_action"
@@ -411,3 +411,63 @@ def test_v53_audio_evidence_tags_blocks_host_speech_and_smooth_opening(tmp_path:
     )
     assert plan_host.beats[0].orig_audio_mode == "mute"
     assert plan_host.beats[0].evidence_mode == "sfx_evidence"
+
+
+def test_v54_audio_leak_eradication_blocks_clean_quote_and_edge_speech(tmp_path: Path) -> None:
+    # Clip mô phỏng voiceover essay (> 45% mật độ thoại) + 900Hz nhấp nhô (mod > 0.3)
+    src = tmp_path / "vo_essay.mp4"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x568:rate=15:duration=8.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=900:sample_rate=16000:duration=8.0",
+            "-af",
+            "tremolo=f=4.5:d=0.9,volume=4.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src),
+        ],
+        timeout=30.0,
+    )
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.0, mid=1.0),
+        ShotInfo(shot_id="S02", start=2.0, end=4.0, mid=3.0),  # nằm trong đoạn thoại 0..4.2s
+        ShotInfo(shot_id="S03", start=4.15, end=5.5, mid=4.8),  # cách thoại 0.05s (< 0.35s guard)
+        ShotInfo(shot_id="S04", start=5.5, end=7.5, mid=6.5),  # dải giọng 900Hz nhấp nhô âm tiết
+    ]
+    tagged = analyze_shot_audio_highlights(
+        src,
+        shots,
+        speech_intervals=[(0.0, 2.5), (2.6, 4.1)],  # >50% nguồn là thoại (voiceover_essay=True)
+    )
+    # Tuyệt đối KHÔNG trả về clean_quote hay clean_action cho bất kỳ shot nào ở đây
+    assert all(s.audio_tag != "clean_quote" for s in tagged)
+    assert all(s.audio_tag != "clean_action" for s in tagged)
+
+    beats = [
+        VirallsBeat(
+            id="b01",
+            beat_role="evidence",
+            intensity=4,
+            shot_ids=["S03"],
+            src_start=4.15,
+            src_end=5.5,
+            orig_audio_mode="pause_listen",
+            evidence_mode="source_audio",
+            voice="",
+        )
+    ]
+    plan = build_timelock_plan(beats, source_duration_sec=8.0, voice_durations={}, shots=tagged)
+    assert plan.beats[0].orig_audio_mode == "mute"

@@ -125,6 +125,13 @@ BGM_DRAMA_BLOCK_KEYWORDS: tuple[str, ...] = (
     "lullaby",
     "sleepy",
     "elevator",
+    "playful",
+    "upbeat_fun",
+    "humorous",
+    "silly",
+    "bouncy",
+    "jazzy",
+    "groov",
     "hài hước",
     "vui nhộn",
     "dí dỏm",
@@ -219,10 +226,10 @@ def _is_drama_context(music_mood: str, narrative_tone: str = "") -> bool:
     return mood in DRAMA_MOODS or tone in DRAMA_MOODS
 
 
-def _load_audio_index_map(index_path: Path) -> dict[str, str]:
-    meta_map: dict[str, str] = {}
+def _load_audio_index_entries(index_path: Path) -> dict[str, dict[str, Any]]:
+    entries_by_file: dict[str, dict[str, Any]] = {}
     if not index_path.is_file():
-        return meta_map
+        return entries_by_file
     try:
         entries = json.loads(index_path.read_text(encoding="utf-8"))
         if isinstance(entries, list):
@@ -230,14 +237,23 @@ def _load_audio_index_map(index_path: Path) -> dict[str, str]:
                 if not isinstance(item, dict) or not item.get("file"):
                     continue
                 fname = str(item["file"]).strip().lower()
-                tokens = [
-                    str(item.get("title") or ""),
-                    *(str(m) for m in (item.get("moods") or [])),
-                    *(str(t) for t in (item.get("tags") or [])),
-                ]
-                meta_map[fname] = " ".join(tokens).lower()
+                entries_by_file[fname] = item
     except Exception:
         pass
+    return entries_by_file
+
+
+def _load_audio_index_map(index_path: Path) -> dict[str, str]:
+    meta_map: dict[str, str] = {}
+    for fname, item in _load_audio_index_entries(index_path).items():
+        tokens = [
+            str(item.get("id") or ""),
+            str(item.get("title") or ""),
+            str(item.get("genre") or ""),
+            *(str(m) for m in (item.get("moods") or [])),
+            *(str(t) for t in (item.get("tags") or [])),
+        ]
+        meta_map[fname] = " ".join(tokens).lower()
     return meta_map
 
 
@@ -276,6 +292,13 @@ def select_viralls_bgm_profile(
             "thể thao",
             "racing",
             "supercar",
+            "hypercar",
+            "bugatti",
+            "chiron",
+            "veyron",
+            "mistral",
+            "w16",
+            "volkswagen",
             "công nghệ",
         )
     ):
@@ -307,8 +330,13 @@ def _select_profile_bgm_playlist(
     profile: BGMProfile,
     freshness_memory: FreshnessMemory | None,
     record_usage: bool,
+    preferred_track: str = "auto",
 ) -> list[Path]:
-    """Lọc kho nhạc theo hồ sơ `BGMProfile`, chặn tuyệt đối pizzicato/quirky/comedy cho xe/drama."""
+    """Lọc kho nhạc theo `BGMProfile` + metadata `index.json` hoặc `preferred_track`."""
+    pref = (preferred_track or "auto").strip()
+    if pref.lower() == "none":
+        return []
+
     music_dir = library_dir / "music"
     if not music_dir.is_dir():
         alt_dir = library_dir.parent / "assets" / "music"
@@ -317,12 +345,34 @@ def _select_profile_bgm_playlist(
         else:
             return []
 
-    index_map = _load_audio_index_map(music_dir / "index.json")
+    index_path = music_dir / "index.json"
+    index_entries = _load_audio_index_entries(index_path)
+    index_map = _load_audio_index_map(index_path)
     all_files = sorted(
         f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() in AUDIO_EXTS
     )
 
-    if profile == "playful_upbeat":
+    if pref and pref.lower() != "auto":
+        pref_low = pref.lower()
+        pref_name = Path(pref).name.lower()
+        explicit = [
+            f
+            for f in all_files
+            if f.name.lower() == pref_name
+            or f.stem.lower() == pref_low
+            or str(index_entries.get(f.name.lower(), {}).get("id") or "").strip().lower()
+            == pref_low
+        ]
+        if explicit:
+            vetted = explicit
+        else:
+            vetted = []
+    else:
+        vetted = []
+
+    if vetted:
+        pass
+    elif profile == "playful_upbeat":
         vetted = [
             f
             for f in all_files
@@ -410,7 +460,7 @@ def _select_profile_bgm_playlist(
     if not vetted:
         return []
 
-    if freshness_memory is not None:
+    if freshness_memory is not None and (not pref or pref.lower() == "auto"):
         cur_seq = freshness_memory.current_video_seq()
         vetted = _rank_tracks_by_freshness(vetted, freshness_memory, cur_seq)
 
@@ -780,6 +830,7 @@ def build_viralls_master_audio(
     build_dir: Path,
     *,
     music_mood: str = "kich_tinh",
+    bgm_track: str = "auto",
     narrative_tone: str = "",
     topic_text: str = "",
     library_dir: Path | None = None,
@@ -787,6 +838,7 @@ def build_viralls_master_audio(
     allow_online_assets: bool = False,
     record_bgm_usage: bool = False,
     mute_source_on_vo: bool = True,
+    shot_audio_tags: dict[str, str] | None = None,
     audit_out: dict[str, list[str]] | None = None,
 ) -> tuple[Path, Path, float | None]:
     """Dựng `viralls_voice_full.wav` + trộn OrigAudio/SFX/BGM (-14 LUFS) -> `master_audio`."""
@@ -831,6 +883,15 @@ def build_viralls_master_audio(
             if mute_source_on_vo and beat.orig_audio_mode != "pause_listen" and has_vo:
                 continue
             is_pause = beat.orig_audio_mode == "pause_listen"
+            if is_pause and mute_source_on_vo and shot_audio_tags:
+                beat_sids = list(beat.shot_ids or []) or [
+                    c.shot_id for c in (beat.shot_clips or []) if c.shot_id
+                ]
+                if any(
+                    shot_audio_tags.get(str(sid).upper()) not in (None, "clean_action")
+                    for sid in beat_sids
+                ):
+                    continue
             gain = 1.0 if is_pause else 0.0251  # -32 dB nền môi trường
             tmp_orig = bdir / f"orig_{beat.beat_id}.wav"
             try:
@@ -968,15 +1029,33 @@ def build_viralls_master_audio(
     try:
         mem = FreshnessMemory(ws / "asset_usage.json")
         has_music_root = (lib / "music").is_dir() or (lib.parent / "assets" / "music").is_dir()
-        playlist = _select_profile_bgm_playlist(
-            lib,
-            total_dur,
-            profile=bgm_profile,
-            freshness_memory=mem,
-            record_usage=record_bgm_usage,
+        playlist = (
+            []
+            if (bgm_track or "").strip().lower() == "none"
+            else _select_profile_bgm_playlist(
+                lib,
+                total_dur,
+                profile=bgm_profile,
+                freshness_memory=mem,
+                record_usage=record_bgm_usage,
+                preferred_track=bgm_track,
+            )
         )
+        bgm_meta_items: list[dict[str, Any]] = []
         if playlist:
             selected_bgm_files.extend(dict.fromkeys(p.name for p in playlist))
+            idx_map = _load_audio_index_entries(lib / "music" / "index.json")
+            for p in dict.fromkeys(playlist):
+                meta_row = idx_map.get(p.name.lower())
+                if meta_row:
+                    bgm_meta_items.append(
+                        {
+                            "file": p.name,
+                            "title": meta_row.get("title", ""),
+                            "moods": meta_row.get("moods", []),
+                            "tags": meta_row.get("tags", []),
+                        }
+                    )
             try:
                 from hbt.pipeline.audio import pick_music_start
 
@@ -984,7 +1063,7 @@ def build_viralls_master_audio(
             except Exception:
                 bgm_start_sec = 0.0
             built_bgm = render_smart_bgm_wav(playlist, total_dur, bgm_wav)
-        elif has_music_root:
+        elif (bgm_track or "").strip().lower() != "none" and has_music_root:
             built_bgm = _synthesize_dark_ambient_bgm_wav(total_dur, bgm_wav)
             selected_bgm_files.append("__ffmpeg_dark_ambient__")
         else:
@@ -1006,6 +1085,7 @@ def build_viralls_master_audio(
         audit_out["sfx"] = selected_sfx_files
         audit_out["bgm_profile"] = [bgm_profile]
         audit_out["bgm_start_sec"] = [f"{bgm_start_sec:.2f}"]
+        audit_out["bgm_meta"] = [json.dumps(m, ensure_ascii=False) for m in bgm_meta_items]
         if voice_rms > 0.002 and np.any(active_voice_mask):
             bgm_on_vo = bgm_buf[active_voice_mask]
             bgm_vo_rms = float(np.sqrt(np.mean(bgm_on_vo * bgm_on_vo))) if len(bgm_on_vo) else 0.0
@@ -1407,11 +1487,17 @@ def render_viralls(
         ]
     )
     audio_audit: dict[str, list[str]] = {}
+    shot_audio_tags = {
+        s.shot_id.upper(): s.audio_tag
+        for s in (project.source.shots or ())
+        if s.audio_tag is not None
+    }
     voice_full_wav, master_wav, lufs_val = build_viralls_master_audio(
         plan,
         src_path,
         build_dir,
         music_mood=project.style.music_mood,
+        bgm_track=project.style.bgm_track,
         narrative_tone=project.style.narrative_tone,
         topic_text=topic_str,
         library_dir=lib,
@@ -1419,6 +1505,7 @@ def render_viralls(
         allow_online_assets=allow_online_assets,
         record_bgm_usage=not is_preview,
         mute_source_on_vo=project.style.mute_source_on_vo,
+        shot_audio_tags=shot_audio_tags,
         audit_out=audio_audit,
     )
     phrases, align_src, align_reason = align_viralls_karaoke(

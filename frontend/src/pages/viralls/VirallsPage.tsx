@@ -141,6 +141,8 @@ export function VirallsPage() {
   const [selectedBeatId, setSelectedBeatId] = useState<string | null>(null);
   const [preflightReport, setPreflightReport] = useState<VirallsPreflightReport | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [bgmPlaying, setBgmPlaying] = useState(false);
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const handledJobIdsRef = useRef<Set<string>>(new Set());
 
@@ -152,6 +154,13 @@ export function VirallsPage() {
   const voicesQuery = useQuery({
     queryKey: ['voices'],
     queryFn: api.listVoices,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const musicQuery = useQuery({
+    queryKey: ['music'],
+    queryFn: api.listMusic,
     staleTime: 60_000,
     retry: false,
   });
@@ -236,6 +245,46 @@ export function VirallsPage() {
     return raw.map((v) => ({ value: v.id, label: v.label }));
   }, [voicesQuery.data]);
 
+  const musicTracks = useMemo(() => musicQuery.data ?? [], [musicQuery.data]);
+
+  const bgmSelectOptions = useMemo(
+    () => [
+      { value: 'auto', label: T.bgmAutoOption },
+      ...musicTracks.map((m) => ({
+        value: m.file,
+        label: m.moods?.length ? `${m.title} · ${m.moods.slice(0, 2).join(', ')}` : m.title,
+      })),
+      { value: 'none', label: T.bgmNoneOption },
+    ],
+    [T.bgmAutoOption, T.bgmNoneOption, musicTracks],
+  );
+
+  const stopBgmPreview = () => {
+    const el = bgmAudioRef.current;
+    if (el) {
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    }
+    setBgmPlaying(false);
+  };
+
+  useEffect(() => () => stopBgmPreview(), []);
+
+  const toggleBgmPreview = (trackFile: string) => {
+    const el = bgmAudioRef.current;
+    if (!el) return;
+    if (bgmPlaying) {
+      stopBgmPreview();
+      return;
+    }
+    const found = musicTracks.find((m) => m.file === trackFile || m.id === trackFile);
+    if (!found) return;
+    el.src = api.libraryMusicUrl(found.id);
+    setBgmPlaying(true);
+    void el.play().catch(() => setBgmPlaying(false));
+  };
+
   const radarMut = useMutation({
     mutationFn: (q: string) => api.virallsRadar(q),
     onSuccess: (res) => {
@@ -253,7 +302,7 @@ export function VirallsPage() {
         voice_id: createVoiceId,
         context_notes: createContextNotes.trim(),
         reference_urls: parseRefUrlsText(createRefUrlsText),
-        callout_reveal_mode: 'tease_then_reveal',
+        callout_reveal_mode: 'off',
         mute_source_on_vo: true,
         target_duration_preset: createDurationPreset,
       }),
@@ -770,6 +819,11 @@ export function VirallsPage() {
                         )}
                       </Badge>
                     )}
+                    {draft.source.selected_story_chapter && (
+                      <Badge tone="neutral" data-testid="viralls-chapter-badge">
+                        {T.selectedChapterBadge(draft.source.selected_story_chapter)}
+                      </Badge>
+                    )}
                     {(draft.source.banned_shot_ids?.length ?? 0) > 0 && (
                       <span
                         data-testid="viralls-banned-shots-bar"
@@ -874,6 +928,40 @@ export function VirallsPage() {
                   />
                 </div>
 
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="min-w-[220px] flex-1">
+                    <StudioSelect
+                      label={T.bgmLabel}
+                      value={draft.style.bgm_track ?? 'auto'}
+                      onChange={(bgm_track) => {
+                        stopBgmPreview();
+                        updateDraft((prev) => ({
+                          ...prev,
+                          style: { ...prev.style, bgm_track },
+                        }));
+                      }}
+                      options={bgmSelectOptions}
+                    />
+                  </div>
+                  <Button
+                    tone="soft"
+                    size="sm"
+                    disabled={
+                      (draft.style.bgm_track ?? 'auto') === 'auto' ||
+                      (draft.style.bgm_track ?? 'auto') === 'none'
+                    }
+                    onClick={() => toggleBgmPreview(draft.style.bgm_track ?? 'auto')}
+                  >
+                    {bgmPlaying ? T.bgmStopBtn : T.bgmPreviewBtn}
+                  </Button>
+                  <audio
+                    ref={bgmAudioRef}
+                    preload="none"
+                    onEnded={() => setBgmPlaying(false)}
+                    className="hidden"
+                  />
+                </div>
+
                 {draft.script_meta?.used_fallback && (
                   <div
                     role="alert"
@@ -925,8 +1013,7 @@ export function VirallsPage() {
                     </span>
                     <div className="flex flex-wrap gap-1.5">
                       {CALLOUT_MODE_OPTIONS.map((opt) => {
-                        const active =
-                          (draft.style.callout_reveal_mode ?? 'tease_then_reveal') === opt.id;
+                        const active = (draft.style.callout_reveal_mode ?? 'off') === opt.id;
                         return (
                           <button
                             key={opt.id}

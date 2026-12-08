@@ -89,6 +89,18 @@ def test_tts_uses_phonetic_text_while_karaoke_preserves_display_symbols(tmp_path
     assert "e rờ bê hai mươi sáu" in spoken
     assert "đô la mỹ" in spoken
 
+    bugatti = normalize_viralls_tts_text(
+        "Volkswagen hồi sinh Bugatti Veyron W16, rồi ra Chiron, Mistral, Rimac và xe máy Toyota."
+    ).lower()
+    assert "vôn xơ va ghen" in bugatti
+    assert "bu ga ti" in bugatti
+    assert "vây rông" in bugatti
+    assert "vê kép mười sáu" in bugatti
+    assert "si rông" in bugatti
+    assert "mít tờ ran" in bugatti
+    assert "ri mắc" in bugatti
+    assert "tô yô ta" in bugatti
+
     plan = build_timelock_plan(
         beats,
         source_duration_sec=5.0,

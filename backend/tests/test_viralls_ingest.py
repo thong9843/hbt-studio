@@ -438,3 +438,53 @@ def test_v51_detect_shots_merge_split_and_climax_enforcement(tmp_path: Path) -> 
     assert len(facts) == 2
     assert any(s.orig_start - 3.0 <= 1298.0 <= s.orig_end + 3.0 for s in segs[-2:])
     assert any(s.orig_start - 3.0 <= 1360.0 <= s.orig_end + 3.0 for s in segs[-2:])
+
+
+def test_v54_listicle_single_story_chapter_lock_and_shot_transcripts() -> None:
+    from hbt.viralls.ingest import (
+        attach_shot_transcripts,
+        detect_multi_topic_source,
+        select_story_segments_detailed,
+    )
+    from hbt.viralls.models import ShotInfo
+
+    chapters = [
+        {"start_time": 0.0, "end_time": 25.0, "title": "Intro"},
+        {"start_time": 25.0, "end_time": 200.0, "title": "Suýt phá sản, được Volkswagen hồi sinh"},
+        {"start_time": 200.0, "end_time": 420.0, "title": "Động cơ W16 huyền thoại"},
+        {"start_time": 420.0, "end_time": 650.0, "title": "Top speed Key"},
+        {"start_time": 650.0, "end_time": 900.0, "title": "Cr7, Benzema - Khách Vip"},
+        {"start_time": 900.0, "end_time": 1160.0, "title": "Bugatti tại Việt Nam"},
+    ]
+    meta = {"title": "15 SỰ THẬT THÚ VỊ - BUGATTI", "chapters": chapters}
+    det = detect_multi_topic_source(meta, 1160.0, context_notes="tập trung Bugatti tại Việt Nam")
+    assert det["is_multi_topic"] is True
+    assert det["matched_chapter"]["title"] == "Bugatti tại Việt Nam"
+
+    entries = [
+        (30.0, "Volkswagen mua lại Bugatti"),
+        (920.0, "Bugatti Veyron giá 40 tỷ của ông Vũ"),
+        (1060.0, "Nhết TV chế Chiron tốn 600 triệu"),
+    ]
+    segs, facts, chosen_ch = select_story_segments_detailed(
+        meta,
+        1160.0,
+        entries,
+        target_duration_preset="standard_65s",
+        context_notes="Bugatti tại Việt Nam",
+        api_key="",
+    )
+    assert chosen_ch == "Bugatti tại Việt Nam"
+    assert segs
+    assert all(900.0 <= s.orig_start and s.orig_end <= 1160.0 for s in segs)
+    assert any("Nhết TV" in f or "ông Vũ" in f for f in facts)
+
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.5, mid=1.25),
+        ShotInfo(shot_id="S02", start=2.5, end=5.5, mid=4.0),
+    ]
+    attached = attach_shot_transcripts(
+        shots, "[0.2s] Bugatti Veyron giá 40 tỷ\n[3.0s] Nhết TV chế khung thép mất 365 ngày"
+    )
+    assert "Veyron" in attached[0].source_transcript
+    assert "Nhết TV" in attached[1].source_transcript

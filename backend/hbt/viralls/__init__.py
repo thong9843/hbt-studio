@@ -1,7 +1,10 @@
 """Động cơ thứ 5: Viralls (`/viralls`) — Ingest, Channel Radar, Vision Director & Render 60fps."""
 
 from hbt.viralls.audio_evidence import analyze_shot_audio_highlights
+from hbt.viralls.effects import chunk_karaoke_words, load_custom_callout_overlay
 from hbt.viralls.ingest import (
+    attach_shot_transcripts,
+    detect_multi_topic_source,
     detect_shots,
     ingest_source,
     scan_channel_or_search,
@@ -93,12 +96,15 @@ __all__ = [
     "VirallsScriptResult",
     "VirallsStyle",
     "analyze_shot_audio_highlights",
+    "attach_shot_transcripts",
     "build_timelock_plan",
+    "chunk_karaoke_words",
     "cleanup_source_cache",
     "compute_laplacian_sharpness",
     "compute_three_act_stats",
     "create_viralls_project",
     "delete_viralls_project",
+    "detect_multi_topic_source",
     "detect_shots",
     "enforce_three_act_balance",
     "extract_sharpest_hero_frame",
@@ -109,6 +115,7 @@ __all__ = [
     "generate_viralls_thumbnails",
     "ingest_source",
     "list_viralls_projects",
+    "load_custom_callout_overlay",
     "load_viralls_project",
     "normalize_viralls_tts_text",
     "render_viralls",

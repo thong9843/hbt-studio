@@ -1618,6 +1618,12 @@ export const vi = {
     },
     extractedSegmentsBadge: (count: number, totalMmss: string) =>
       `Đã trích ${count} khúc từ video ${totalMmss}`,
+    selectedChapterBadge: (chapter: string) => `1 góc truyện: ${chapter}`,
+    bgmLabel: 'Nhạc nền (BGM)',
+    bgmAutoOption: 'Tự động theo chủ đề (khuyên dùng)',
+    bgmNoneOption: 'Không nhạc nền',
+    bgmPreviewBtn: 'Nghe thử',
+    bgmStopBtn: 'Dừng',
     bannedShotsBadge: (count: number) => `Đang ẩn ${count} shot host`,
     unblockShotsBtn: 'Bỏ chặn shot',
     unblockShotsOk: 'Đã bỏ chặn toàn bộ shot bị gắn cờ',

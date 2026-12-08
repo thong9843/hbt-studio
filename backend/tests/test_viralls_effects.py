@@ -346,7 +346,7 @@ def test_v53_cross_dissolve_blend_and_stream_transition(tmp_path) -> None:
             "-v",
             "error",
             "-ss",
-            "1.04",
+            "1.03",
             "-i",
             str(out_mp4),
             "-frames:v",
@@ -363,3 +363,64 @@ def test_v53_cross_dissolve_blend_and_stream_transition(tmp_path) -> None:
     frame = np.frombuffer(pr.stdout[: 360 * 640 * 3], dtype=np.uint8).reshape((640, 360, 3))
     center = frame[320, 180]
     assert int(center[0]) > 40 and int(center[2]) > 40  # Pha trộn cả đỏ lẫn xanh dương
+
+
+def test_v54_editorial_graphics_4x_hud_custom_overlay_and_no_orphan_karaoke(
+    tmp_path,
+) -> None:
+    from hbt.viralls.effects import (
+        KaraokeWord,
+        _render_modern_callout_4x,
+        build_smart_blur_headline_rgba,
+        chunk_karaoke_words,
+        load_custom_callout_overlay,
+    )
+
+    # 1. chunk_karaoke_words cấm để mồ côi 1 từ cuối câu ("cao?", "này?")
+    raw_words = [
+        KaraokeWord(text=w, start_s=i * 0.25, end_s=(i + 1) * 0.25)
+        for i, w in enumerate(
+            ["Tại", "sao", "chiếc", "siêu", "xe", "Bugatti", "lại", "đắt", "giá", "cao?"]
+        )
+    ]
+    raw_words.extend(
+        KaraokeWord(text=w, start_s=(10 + i) * 0.25, end_s=(11 + i) * 0.25, chunk_break=(i == 0))
+        for i, w in enumerate(["Hãy", "xem", "ngay", "sự", "thật", "này?"])
+    )
+    chunks = chunk_karaoke_words(raw_words)
+    assert chunks
+    assert all(len(c.words) >= 2 for c in chunks)
+
+    # 2. Header Editorial không có hộp xám đục (góc trên-trái nền hoàn toàn trong suốt alpha == 0)
+    hl = build_smart_blur_headline_rgba(
+        "BUGATTI CHIRON: TỪ 120 TỶ ĐẾN BẢN 600 TRIỆU?", width=540, height=960
+    )
+    assert hl is not None
+    assert hl.getpixel((2, 2))[3] == 0
+
+    # 3. 4x Modern Callout HUD & khe load PNG từ brand/viralls_overlays/reticle.png
+    hud = _render_modern_callout_4x(160)
+    assert hud.size == (160, 160)
+    assert hud.getpixel((0, 0))[3] == 0
+
+    brand_dir = tmp_path / "brand"
+    overlays_dir = brand_dir / "viralls_overlays"
+    overlays_dir.mkdir(parents=True)
+    custom_png = Image.new("RGBA", (128, 128), (0, 240, 200, 255))
+    custom_png.save(overlays_dir / "reticle.png")
+    loaded = load_custom_callout_overlay(brand_dir)
+    assert loaded is not None
+    drawn_custom = draw_freeze_red_callout(
+        Image.new("RGB", (540, 960), (80, 80, 80)),
+        focus_xy=(0.5, 0.5),
+        callout_text="",
+        progress=1.0,
+        safe_zone=compute_safe_zone(540, 960),
+        custom_overlay=loaded,
+    )
+    arr = np.asarray(drawn_custom)
+    teal_mask = (arr[..., 1] > 180) & (arr[..., 2] > 160)
+    assert int(teal_mask.sum()) > 100
+
+    # 4. Stream render tôn trọng callout_reveal_mode="off" (không đóng băng / không vẽ vòng đỏ)
+    assert VirallsStyle(credit_label="Credit: @demo").callout_reveal_mode == "off"
