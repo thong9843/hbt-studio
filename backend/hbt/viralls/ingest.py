@@ -920,14 +920,22 @@ def detect_multi_topic_source(
     title = str(meta.get("title") or "").strip()
     matched_ch = _match_chapter_for_notes(content_chapters, context_notes)
     is_listicle_title = bool(_LISTICLE_TITLE_RE.search(title))
+    is_chapterless_listicle = (
+        is_listicle_title and not content_chapters and float(duration_sec) > 180.0
+    )
     many_chapters = len(content_chapters) >= 8 and float(duration_sec) > 300.0
     context_targeted = matched_ch is not None and len(content_chapters) >= 4
     is_multi = (
-        (is_listicle_title and len(content_chapters) >= 3) or many_chapters or context_targeted
+        (is_listicle_title and len(content_chapters) >= 3)
+        or is_chapterless_listicle
+        or many_chapters
+        or context_targeted
     )
 
     reason = ""
-    if is_listicle_title:
+    if is_chapterless_listicle:
+        reason = "chapterless_listicle_title"
+    elif is_listicle_title:
         reason = "listicle_title"
     elif many_chapters:
         reason = "many_chapters"
@@ -936,6 +944,7 @@ def detect_multi_topic_source(
 
     return {
         "is_multi_topic": is_multi,
+        "is_chapterless_listicle": is_chapterless_listicle,
         "reason": reason,
         "chapters": content_chapters,
         "matched_chapter": matched_ch,
@@ -1602,6 +1611,7 @@ def select_story_segments_detailed(
     main_end = _main_content_end_sec(chapters, dur)
     multi_info = detect_multi_topic_source(meta, dur, context_notes=context_notes)
     is_multi_topic = bool(multi_info["is_multi_topic"])
+    is_chapterless_listicle = bool(multi_info.get("is_chapterless_listicle"))
     content_chapters: list[dict[str, Any]] = list(multi_info["chapters"] or [])
 
     if is_multi_topic and content_chapters:
@@ -1647,6 +1657,40 @@ def select_story_segments_detailed(
             '"climax_facts": [{"timestamp_sec": 1110.0, "fact": "Số liệu cụ thể"}], '
             '"segments": [{"orig_start": 1100.0, "orig_end": 1138.0, '
             '"chapter_title": "Tên chapter", "reason": "..."}]}'
+        )
+    elif is_chapterless_listicle and entries:
+        full_outline = _summarize_transcript_across_timeline(entries, main_end, max_chars=9000)
+        notes_part = (
+            f"- Ghi chú người dùng ưu tiên: {context_notes.strip()[:500]}\n"
+            if context_notes.strip()
+            else ""
+        )
+        system_prompt = (
+            "Bạn là đạo diễn biên tập video dài dạng Listicle KHÔNG CÓ CHAPTER "
+            "thành Shorts 1 CHỦ ĐỀ.\n"
+            "CẤM TUYỆT ĐỐI nhặt nhiều mẩu sự thật rời rạc rải rác khắp video thành nồi lẩu!\n"
+            "Chỉ được chọn ĐÚNG 1 CÂU CHUYỆN / SỰ THẬT ĐẮT GIÁ NHẤT có mở-thân-kết rõ ràng "
+            "và trả về 1 KHÚC LIỀN MẠCH duy nhất (45–90s) chứa trọn câu chuyện đó."
+        )
+        user_prompt = (
+            f"Tiêu đề: {meta.get('title', '')}\n"
+            f"Tổng thời lượng: {dur:.1f}s ({_fmt_mmss(dur)}), gói `{target_duration_preset}` "
+            f"(trích 1 khúc liền mạch 45–{int(min(95.0, float(cfg['max_total_s'])))}s).\n"
+            f"{notes_part}"
+            f"Top Heatmap: {json.dumps(top_heat, ensure_ascii=False)}\n"
+            f"Mục lục transcript theo mốc giây:\n{full_outline}\n\n"
+            "YÊU CẦU:\n"
+            "1. Chọn ĐÚNG 1 câu chuyện sâu nhất (có nguyên nhân, con số/tên dòng xe "
+            "hoặc sự cố cụ thể, "
+            "hệ quả rõ ràng) làm `selected_story_chapter`.\n"
+            "2. Rút 2–4 chi tiết thật TỪ CHÍNH KHÚC ĐÓ vào `climax_facts`.\n"
+            "3. Trả về ĐÚNG 1 đoạn liền mạch `[orig_start, orig_end]` (dài 45–90s) bao trọn "
+            "câu chuyện ấy (KHÔNG ghép nhiều khúc ở nhiều mốc xa nhau).\n\n"
+            "Trả về ĐÚNG JSON object:\n"
+            '{"selected_story_chapter": "Tên 1 câu chuyện duy nhất", '
+            '"climax_facts": [{"timestamp_sec": 2005.0, "fact": "Số liệu cụ thể"}], '
+            '"segments": [{"orig_start": 1975.0, "orig_end": 2045.0, '
+            '"chapter_title": "Tên câu chuyện", "reason": "..."}]}'
         )
     else:
         early_entries = [e for e in entries if e[0] < main_end * 0.75] or entries
@@ -1696,6 +1740,8 @@ def select_story_segments_detailed(
             '"chapter_title": "...", "reason": "..."}]}'
         )
     for attempt in range(2):
+        if is_chapterless_listicle and not entries:
+            break
         try:
             parsed, _ = generate_structured_json(
                 system_prompt,
@@ -1750,6 +1796,47 @@ def select_story_segments_detailed(
                         if ch_s - 1.0 <= t_orig <= ch_e + 1.0 and txt.strip()
                     ][:5] or climax_facts
                     return locked_segs, ch_facts, chosen_title
+
+            if is_chapterless_listicle and isinstance(raw_list, list) and raw_list:
+                ai_ch_title = str(parsed.get("selected_story_chapter") or "").strip()
+                best_row = max(
+                    (r for r in raw_list if isinstance(r, dict)),
+                    key=lambda r: (
+                        float(r.get("orig_end") or 0.0) - float(r.get("orig_start") or 0.0)
+                    ),
+                    default=None,
+                )
+                if best_row is not None:
+                    s0 = max(0.0, float(best_row.get("orig_start") or 0.0))
+                    e0 = min(main_end, float(best_row.get("orig_end") or (s0 + 60.0)))
+                    max_single = min(95.0, max(55.0, float(cfg["max_total_s"])))
+                    if e0 - s0 > max_single:
+                        e0 = round(s0 + max_single, 2)
+                    elif e0 - s0 < 40.0:
+                        e0 = round(min(main_end, s0 + 55.0), 2)
+                        if e0 - s0 < 40.0:
+                            s0 = round(max(0.0, e0 - 55.0), 2)
+                    if e0 - s0 >= 15.0:
+                        seg = SelectedSegment(
+                            orig_start=round(s0, 2),
+                            orig_end=round(e0, 2),
+                            local_start=0.0,
+                            local_end=round(e0 - s0, 2),
+                            chapter_title=ai_ch_title or str(best_row.get("chapter_title") or ""),
+                            reason=str(best_row.get("reason") or f"1 câu chuyện: {ai_ch_title}"),
+                        )
+                        scoped_facts = [
+                            f"[{_fmt_mmss(t_orig)}] {txt[:140]}"
+                            for t_orig, txt in entries
+                            if (seg.orig_start - 2.0) <= t_orig <= (seg.orig_end + 2.0)
+                            and txt.strip()
+                        ][:5]
+                        scoped_facts = scoped_facts or [
+                            f
+                            for f in climax_facts
+                            if any(seg.orig_start <= ts <= seg.orig_end for ts in climax_ts)
+                        ]
+                        return [seg], scoped_facts or climax_facts, ai_ch_title
 
             if isinstance(raw_list, list) and raw_list:
                 normalized = _normalize_selected_segments(
@@ -1834,6 +1921,58 @@ def select_story_segments_detailed(
                 if ch_s - 1.0 <= t_orig <= ch_e + 1.0 and txt.strip()
             ][:5]
             return ch_segs, ch_facts, chosen_title
+
+    if is_chapterless_listicle:
+        span_w = min(80.0, max(52.0, float(cfg["max_total_s"]) * 0.78))
+        if entries:
+            best_s = max(0.0, main_end * 0.60)
+            best_sc = -1.0
+            for t_anchor, _txt in entries:
+                if t_anchor < main_end * 0.08 or t_anchor > main_end - 25.0:
+                    continue
+                w_end = min(main_end, t_anchor + span_w)
+                window_txt = " ".join(txt for t0, txt in entries if t_anchor <= t0 <= w_end)
+                hits = len(_STORY_APPEAL_RE.findall(window_txt))
+                heat_v = max(
+                    (
+                        float(h.get("value") or 0.0)
+                        for h in heatmap
+                        if t_anchor <= float(h.get("start_time") or 0.0) <= w_end
+                    ),
+                    default=0.0,
+                )
+                sc = hits * 1.5 + heat_v * 3.0 + min(2.0, len(window_txt.split()) / 80.0)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_s = t_anchor
+            seg_e = round(min(main_end, best_s + span_w), 2)
+            seg_s = round(max(0.0, seg_e - span_w), 2)
+        elif top_heat:
+            # Không có sẵn phụ đề từ metadata -> khóa thẳng 1 khúc 68–75s quanh đỉnh Heatmap #1
+            pk_st = float(top_heat[0].get("start_time") or (main_end * 0.70))
+            pk_en = float(top_heat[0].get("end_time") or (pk_st + 24.0))
+            pk_mid = (pk_st + pk_en) / 2.0
+            seg_s = round(max(0.0, min(main_end - span_w, pk_mid - span_w * 0.45)), 2)
+            seg_e = round(min(main_end, seg_s + span_w), 2)
+        else:
+            seg_e = round(min(main_end, main_end * 0.94), 2)
+            seg_s = round(max(0.0, seg_e - span_w), 2)
+
+        ch_label = f"{str(meta.get('title') or '').strip()} · Tâm điểm {_fmt_mmss(seg_s)}"
+        seg = SelectedSegment(
+            orig_start=seg_s,
+            orig_end=seg_e,
+            local_start=0.0,
+            local_end=round(seg_e - seg_s, 2),
+            chapter_title=ch_label,
+            reason="Khóa 1 mạch câu chuyện liền mạch từ Listicle không chapter",
+        )
+        scoped_facts = [
+            f"[{_fmt_mmss(t_orig)}] {txt[:140]}"
+            for t_orig, txt in entries
+            if (seg_s - 2.0) <= t_orig <= (seg_e + 2.0) and txt.strip()
+        ][:5]
+        return [seg], scoped_facts, ch_label
 
     fb_facts, _ = _parse_climax_facts([], entries, main_end)
     return _fallback_story_segments(meta, dur, target_duration_preset), fb_facts, ""

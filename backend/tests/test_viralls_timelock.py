@@ -586,3 +586,65 @@ def test_v55_timelock_hold_cap_and_wikimedia_bypass(tmp_path: Path) -> None:
     assert plan.beats[1].shot_clips == []
     assert plan.beats[2].shot_ids == ["S03"]
     assert compute_max_visual_cluster_hold_s(plan, shots) <= MAX_VISUAL_HOLD_S
+
+
+def test_v551_final_wikimedia_beat_over_4_5s_splits_and_no_shot_repeat(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from hbt.viralls.timelock import MAX_VISUAL_HOLD_S, compute_max_visual_cluster_hold_s
+
+    wiki_1 = tmp_path / "ferrari_488.jpg"
+    wiki_2 = tmp_path / "ferrari_458.jpg"
+    Image.new("RGB", (800, 450), (200, 30, 35)).save(wiki_1)
+    Image.new("RGB", (800, 450), (35, 70, 190)).save(wiki_2)
+
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=3.2, mid=1.6, visual_cluster_id="C01"),
+        ShotInfo(shot_id="S02", start=3.2, end=6.4, mid=4.8, visual_cluster_id="C02"),
+    ]
+    beats = [
+        VirallsBeat(
+            id="b01",
+            slot_type="hook_bait",
+            beat_role="hook",
+            shot_ids=["S01"],
+            src_start=0.0,
+            src_end=3.2,
+            voice="Mở đầu.",
+        ),
+        VirallsBeat(
+            id="b02",
+            slot_type="twist_reveal",
+            beat_role="twist",
+            shot_ids=["S02"],
+            src_start=3.2,
+            src_end=6.4,
+            voice="Bẻ lái.",
+        ),
+        VirallsBeat(
+            id="b03",
+            slot_type="closing_payoff",
+            beat_role="payoff",
+            src_start=6.4,
+            src_end=10.0,
+            voice="Beat cuối dài bảy giây rưỡi dùng Wikimedia phải tự chia đôi dưới bốn giây rưỡi.",
+            visual_source="wikimedia_photo",
+            broll_image_path=str(wiki_1),
+            broll_secondary_image_path=str(wiki_2),
+            broll_credit="Ferrari 488",
+        ),
+    ]
+    plan = build_timelock_plan(
+        beats,
+        source_duration_sec=10.0,
+        voice_durations={"b01": 2.4, "b02": 2.4, "b03": 7.0},
+        shots=shots,
+    )
+    last_beat = plan.beats[-1]
+    assert len(last_beat.broll_segments) == 2
+    assert last_beat.broll_segments[0].image_path == str(wiki_1)
+    assert last_beat.broll_segments[1].image_path == str(wiki_2)
+    assert all(seg.timeline_dur <= MAX_VISUAL_HOLD_S for seg in last_beat.broll_segments)
+    assert compute_max_visual_cluster_hold_s(plan, shots) <= MAX_VISUAL_HOLD_S
+    used_sids = [sid for b in plan.beats for sid in b.shot_ids]
+    assert len(used_sids) == len(set(used_sids))

@@ -543,3 +543,30 @@ def test_v55_short_chapter_continuous_ingest_no_mid_hole() -> None:
     assert 1185.0 <= seg.orig_end <= 1189.0
     # Cảnh xe chế hoàn thiện lăn bánh tại 1142s nằm trọn bên trong, 0 lỗ hổng giữa!
     assert seg.orig_start <= 1142.0 <= seg.orig_end
+
+
+def test_v551_chapterless_listicle_locks_single_story() -> None:
+    from hbt.viralls.ingest import detect_multi_topic_source, select_story_segments_detailed
+
+    meta = {"title": "101 SỰ THẬT THÚ VỊ VỀ FERRARI", "chapters": []}
+    info = detect_multi_topic_source(meta, 2400.0)
+    assert info["is_multi_topic"] is True
+    assert info["is_chapterless_listicle"] is True
+
+    entries = [
+        (30.0, "Fact 1 về logo ngựa chồm Ferrari"),
+        (900.0, "Fact 40 về phim Cars hoạt hình"),
+        (2005.0, "Fact 83 năm 2022 Ferrari triệu hồi 23.000 xe tại Mỹ vì lỗi nắp dầu phanh"),
+        (2035.0, "Nắp bình dầu phanh không thoát khí gây mất áp suất nguy hiểm khi chạy"),
+    ]
+    segs, facts, title = select_story_segments_detailed(
+        meta,
+        2400.0,
+        entries,
+        target_duration_preset="standard_65s",
+        api_key="",
+    )
+    assert len(segs) == 1
+    assert segs[0].orig_end - segs[0].orig_start <= 90.0
+    assert facts and any("phanh" in f.lower() or "ferrari" in f.lower() for f in facts)
+    assert isinstance(title, str)

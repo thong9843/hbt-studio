@@ -1292,3 +1292,327 @@ def test_v55_model_ladder_key_pool_rotation_and_two_pass_hybrid_broll(tmp_path: 
     assert wiki_beats[0].broll_query == "Bugatti Veyron red black"
     assert wiki_beats[1].broll_query == "Bugatti Veyron white"
     assert all(b.shot_ids == [] for b in wiki_beats)
+
+
+def test_v551_validate_blueprint_misdirect_early_spoiler_and_retry(tmp_path: Path) -> None:
+    from hbt.viralls.vision_director import validate_viral_blueprint
+
+    bad_bp = {
+        "story_blueprint": {
+            "narrative_mode": "plot_twist_misdirect",
+            "central_subject": "Người đàn ông đổ nước sôi lên siêu xe giữa trời đông",
+            "false_expectation_setup": "Tưởng phá hoại xe triệu đô vì tức giận.",
+            "verified_facts": [
+                {"id": "F1", "fact": "Nhiệt độ ngoài trời âm 15 độ C.", "source_evidence": "S01"},
+                {"id": "F2", "fact": "Màu sơn xe đổi sắc tức thì.", "source_evidence": "S04"},
+            ],
+            "real_truth_payoff": "Xe phủ sơn cảm nhiệt chuyên dụng đổi màu khi gặp nóng.",
+            "closing_punch": "Một pha thử nghiệm lớp sơn độc nhất vô nhị.",
+        },
+        "headline_text": "ĐỔ NƯỚC SÔI PHÁ SIÊU XE?",
+        "thumbnail_hook": "TƯỞNG PHÁ XE",
+        "hero_beat_id": "b04",
+        "beats": [
+            {
+                "id": "b01",
+                "slot_type": "hook_bait",
+                "beat_role": "hook",
+                "voice": "Hóa ra xe này dùng sơn cảm nhiệt đổi màu cực ảo.",
+                "visual_intent": "Đổ nước lên nắp capo.",
+            },
+            {
+                "id": "b02",
+                "slot_type": "setup_misdirect",
+                "beat_role": "setup",
+                "fact_ids": ["F1"],
+                "voice": "Giữa trời đông lạnh cóng, hành động này khiến ai cũng sững sờ.",
+                "visual_intent": "Cầm ấm nước sôi tiến lại gần xe.",
+            },
+            {
+                "id": "b03",
+                "slot_type": "tension_clue",
+                "beat_role": "tension",
+                "fact_ids": ["F1"],
+                "voice": "Thế nhưng bề mặt kim loại lại không hề bong tróc.",
+                "visual_intent": "Nước chảy xuống nắp capo.",
+            },
+            {
+                "id": "b04",
+                "slot_type": "twist_reveal",
+                "beat_role": "twist",
+                "fact_ids": ["F2"],
+                "voice": "Thực chất lớp sơn cảm nhiệt phản ứng tức thì dưới nước nóng.",
+                "visual_intent": "Mảng sơn đổi màu hiện rõ.",
+            },
+            {
+                "id": "b05",
+                "slot_type": "closing_payoff",
+                "beat_role": "payoff",
+                "fact_ids": ["F2"],
+                "voice": "Công nghệ phủ sơn đổi màu này hoàn toàn an toàn cho xe.",
+                "visual_intent": "Toàn cảnh xe sau khi đổi màu.",
+            },
+        ],
+    }
+    res_bad = validate_viral_blueprint(
+        bad_bp,
+        narrative_mode="plot_twist_misdirect",
+        target_duration_preset="short_30s",
+    )
+    assert res_bad["ok"] is False
+    assert res_bad["early_spoiler_violation"] >= 1
+
+    # Mock retries: call 1 bad spoiler -> call 2 fixed Pass 1 -> call 3 Pass 2 casting spoiler shot
+    clip = tmp_path / "build" / "source.mp4"
+    _make_synthetic_clip(clip, duration_s=15.0)
+    src_meta = SourceMeta(
+        url="https://youtube.com/watch?v=twist",
+        video_id="twist",
+        channel_name="Demo",
+        original_title="Clip bẻ lái",
+        duration_sec=15.0,
+        shots=[
+            ShotInfo(shot_id="S01", start=0.0, end=3.0, mid=1.5, visual_cluster_id="C01"),
+            ShotInfo(shot_id="S02", start=3.0, end=6.0, mid=4.5, visual_cluster_id="C02"),
+            ShotInfo(shot_id="S03", start=6.0, end=9.0, mid=7.5, visual_cluster_id="C03"),
+            ShotInfo(shot_id="S04", start=9.0, end=12.0, mid=10.5, visual_cluster_id="C04"),
+            ShotInfo(shot_id="S05", start=12.0, end=15.0, mid=13.5, visual_cluster_id="C05"),
+        ],
+    )
+    cs_path = tmp_path / "contact_sheet.jpg"
+    Image.new("RGB", (640, 360), (40, 50, 60)).save(cs_path)
+
+    good_p1 = json.loads(json.dumps(bad_bp))
+    good_p1["beats"][0]["voice"] = "Chứng kiến anh ta hắt cả ấm nước nóng lên siêu xe tỷ đồng."
+
+    call_idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        parts = body["contents"][0]["parts"]
+        is_vision = any("inlineData" in p for p in parts)
+        if not is_vision:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": json.dumps(bad_bp if call_idx == 1 else good_p1)}
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        p2 = {
+            "banned_shot_ids": [],
+            "burned_in_text_banned_ids": [],
+            "off_topic_meme_banned_ids": [],
+            "spoiler_shot_ids": ["S04"],
+            "hero_beat_id": "b04",
+            "beats": [
+                # Cố tình gán nhầm spoiler S04 vào hook_bait b01 -> phải bị chặn!
+                {"id": "b01", "visual_source": "source_video", "shot_ids": ["S04"]},
+                {"id": "b02", "visual_source": "source_video", "shot_ids": ["S02"]},
+                {"id": "b03", "visual_source": "source_video", "shot_ids": ["S03"]},
+                {"id": "b04", "visual_source": "source_video", "shot_ids": ["S04"]},
+                {"id": "b05", "visual_source": "source_video", "shot_ids": ["S05"]},
+            ],
+        }
+        return httpx.Response(
+            200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(p2)}]}}]}
+        )
+
+    out = generate_viralls_script(
+        clip,
+        src_meta,
+        tone="shock_twist",
+        narrative_mode="plot_twist_misdirect",
+        validate_blueprint_retry=True,
+        target_duration_preset="short_30s",
+        reuse_existing_contact_sheet=True,
+        contact_sheet_path=cs_path,
+        api_key="AIzaSyMockKey123456789012345678901234",
+        transport=httpx.MockTransport(handler),
+    )
+    assert call_idx == 3
+    assert "S04" not in out.beats[0].shot_ids
+    assert out.beats[0].slot_type == "hook_bait"
+    assert out.story_blueprint is not None
+    assert out.story_blueprint.narrative_mode == "plot_twist_misdirect"
+
+
+def test_v551_anaphora_moralizing_density_cap_and_hard_bans() -> None:
+    from hbt.viralls.vision_director import (
+        _enforce_shot_audit_and_zoom_lock,
+        compute_density_capped_preset,
+        detect_dangling_anaphora,
+        validate_viral_blueprint,
+    )
+
+    # 1. Dangling anaphora ("sự cố mất phanh này") + văn đạo lý rỗng + Data Density Cap
+    thin_script = {
+        "story_blueprint": {
+            "narrative_mode": "truth_decode",
+            "central_subject": "Vụ triệu hồi Ferrari lỗi nắp dầu phanh",
+            "false_expectation_setup": "Tưởng siêu xe triệu đô bất khả xâm phạm.",
+            "verified_facts": [
+                {"id": "F1", "fact": "Triệu hồi 23.555 xe tại Mỹ", "source_evidence": "S05"},
+                {"id": "F2", "fact": "Lỗi nắp bình dầu phanh hở áp suất", "source_evidence": "S06"},
+            ],
+            "real_truth_payoff": "Nắp bình dầu phanh rò khí làm mất áp suất phanh.",
+            "closing_punch": "Ferrari phải thay nắp bình dầu phanh miễn phí cho chủ xe.",
+        },
+        "beats": [
+            {
+                "id": "b01",
+                "slot_type": "hook_bait",
+                "voice": "Liệu Ferrari triệu đô có thật sự hoàn hảo không?",
+                "visual_intent": "Xe đỏ trên đường.",
+            },
+            {
+                "id": "b02",
+                "slot_type": "twist_reveal",
+                "fact_ids": ["F1"],
+                "voice": "Thực tế sự cố mất phanh này buộc hãng triệu hồi hơn 23.000 chiếc.",
+                "visual_intent": "Thông báo triệu hồi.",
+            },
+            {
+                "id": "b03",
+                "slot_type": "closing_payoff",
+                "fact_ids": ["F2"],
+                "voice": "Cú ngã đau đớn ấy chứng minh Ferrari không hề bất bại trên đường đua.",
+                "visual_intent": "Xe nằm gara.",
+            },
+        ],
+    }
+    anaphora = detect_dangling_anaphora(thin_script["beats"])
+    assert len(anaphora) == 1
+    assert "mất phanh" in anaphora[0]
+    v_res = validate_viral_blueprint(
+        thin_script,
+        narrative_mode="truth_decode",
+        transcript="[00:05] Ferrari trieu hoi hon 23000 xe vi loi phanh.",
+        target_duration_preset="standard_65s",
+    )
+    assert v_res["ok"] is False
+    assert v_res["dangling_anaphora_count"] == 1
+    assert len(v_res["empty_moralizing_hits"]) >= 1
+    assert v_res["density_capped"] is True
+
+    eff_p, eff_cfg, is_cap = compute_density_capped_preset(
+        "[00:05] Nguon chi co hai muoi tu thoi.", "standard_65s", verified_facts_count=2
+    )
+    assert is_cap is True
+    assert eff_p == "short_45s"
+    assert eff_cfg["max_beats"] == 7
+
+    # 2. Hard ban (burned_in_text + meme) không bị xả bởi Ban Cap & cấm sfx_evidence trên host
+    shots = [
+        ShotInfo(
+            shot_id="S01",
+            start=0.0,
+            end=3.0,
+            mid=1.5,
+            audio_tag="host_speech",
+            visual_cluster_id="C01",
+        ),
+        ShotInfo(
+            shot_id="S02",
+            start=3.0,
+            end=6.0,
+            mid=4.5,
+            audio_tag="host_speech",
+            visual_cluster_id="C02",
+        ),
+        ShotInfo(
+            shot_id="S03",
+            start=6.0,
+            end=9.0,
+            mid=7.5,
+            audio_tag="host_speech",
+            visual_cluster_id="C03",
+        ),
+        ShotInfo(
+            shot_id="S04",
+            start=9.0,
+            end=12.0,
+            mid=10.5,
+            audio_tag="host_speech",
+            visual_cluster_id="C04",
+        ),
+    ]
+    kept_bans = apply_banned_shot_cap(
+        shots,
+        ["S01", "S02", "S03"],  # vượt 55% để kích hoạt Ban Cap
+        hard_banned_shot_ids=["S02", "S03"],
+        duration_sec=12.0,
+    )
+    assert "S02" in kept_bans and "S03" in kept_bans
+
+    beats_in = [
+        VirallsBeat(
+            id="b01",
+            slot_type="hook_bait",
+            beat_role="hook",
+            src_start=0.0,
+            src_end=3.0,
+            voice="Mở bài sạch.",
+            shot_ids=["S01"],
+        ),
+        VirallsBeat(
+            id="b02",
+            slot_type="tension_clue",
+            beat_role="tension",
+            src_start=3.0,
+            src_end=6.0,
+            voice="",
+            evidence_mode="sfx_evidence",
+            shot_ids=["S02"],
+        ),
+        VirallsBeat(
+            id="b03",
+            slot_type="closing_payoff",
+            beat_role="payoff",
+            src_start=9.0,
+            src_end=12.0,
+            voice="Chốt sạch.",
+            shot_ids=["S04"],
+        ),
+    ]
+    audited = _enforce_shot_audit_and_zoom_lock(
+        beats_in, shots, kept_bans, hard_banned_shot_ids=["S02", "S03"]
+    )
+    # Beat câm sfx_evidence trên host_speech phải bị loại, hard ban S02/S03 không lọt
+    all_used = [sid for b in audited for sid in b.shot_ids]
+    assert "S02" not in all_used and "S03" not in all_used
+    assert all(b.voice.strip() != "" for b in audited)
+
+    # 3. Cụm từ lật bài sớm ("Thế nhưng thực tế...") ở Ô 2 setup_misdirect phải bị chặn
+    from hbt.viralls.vision_director import detect_early_spoiler
+
+    spoiled_o2 = detect_early_spoiler(
+        {
+            "narrative_mode": "plot_twist_misdirect",
+            "central_subject": "Chàng trai nhai cành cây",
+            "false_expectation_setup": "Tưởng hắn đang cố tình mài sắc răng.",
+            "real_truth_payoff": "Đây là cành cây miswak dùng vệ sinh răng.",
+        },
+        [
+            {
+                "id": "b01",
+                "slot_type": "hook_bait",
+                "voice": "Nhìn hắn gọt cây chắc bạn nghĩ hắn mài răng?",
+            },
+            {
+                "id": "b02",
+                "slot_type": "setup_misdirect",
+                "voice": "Thế nhưng thực tế anh ta lại dùng nó thay bàn chải nhựa.",
+            },
+        ],
+    )
+    assert spoiled_o2, "Cụm từ lật bài sớm tại Ô 2 setup_misdirect phải bị bắt lỗi"

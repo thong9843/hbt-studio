@@ -1832,6 +1832,94 @@ def _finalize_and_write_stage_frame(
     return stage_arr
 
 
+def _render_wikimedia_frames(
+    img_path: Path,
+    *,
+    seg_frames: int,
+    use_pan: bool,
+    emitted_start: int,
+    fps: int,
+    width: int,
+    height: int,
+    style: VirallsStyle,
+    bank: VirallsOverlayBank,
+    karaoke_phrases: Sequence[KaraokePhrase],
+    dissolve_max_frames: int,
+    prev_stage_rgb: np.ndarray | None,
+    last_shot_key: str | None,
+    enc_stdin: Any,
+) -> tuple[np.ndarray | None, str]:
+    """Dựng `seg_frames` 60fps Push-In/Pan cho 1 ảnh Wikimedia trong khung kính 16:9."""
+    w_card_w, w_card_h = bank.wikimedia_card_size
+    broll_rgb = _prepare_wikimedia_broll_rgb(img_path, w_card_w, w_card_h)
+    broll_shot_key = f"wiki:{img_path}"
+    do_dissolve = prev_stage_rgb is not None and broll_shot_key != last_shot_key
+    dissolve_len = min(seg_frames // 2, dissolve_max_frames) if do_dissolve else 0
+    last_stage: np.ndarray | None = None
+    try:
+        for f_idx in range(seg_frames):
+            u = f_idx / max(1.0, float(seg_frames - 1))
+            ease = 0.5 - 0.5 * math.cos(math.pi * u)
+            if use_pan:
+                scale_v = 1.07
+                broll_focus = (round(0.42 + 0.16 * ease, 4), 0.5)
+            else:
+                scale_v = round(1.0 + 0.07 * ease, 4)
+                broll_focus = (0.5, 0.5)
+
+            frame_img, _ = compose_frame_with_camera(
+                broll_rgb,
+                width=width,
+                height=height,
+                frame_layout=style.frame_layout,
+                headline_bar=bank.headline_bar,
+                headline_y=bank.headline_y,
+                focus_xy=broll_focus,
+                scale=scale_v,
+                dx=0,
+                dy=0,
+                bg_overlay_rgb=bank.bg_overlay_rgb,
+                bezel_overlay=bank.wikimedia_bezel_overlay or bank.bezel_overlay,
+            )
+            frame_img.paste(
+                bank.wikimedia_badge,
+                bank.wikimedia_badge_xy,
+                bank.wikimedia_badge,
+            )
+            global_t = (emitted_start + f_idx) / float(fps)
+            last_stage = _finalize_and_write_stage_frame(
+                frame_img,
+                bank=bank,
+                karaoke_phrases=karaoke_phrases,
+                global_t=global_t,
+                local_cf=f_idx,
+                dissolve_len=dissolve_len,
+                prev_stage_rgb=prev_stage_rgb,
+                enc_stdin=enc_stdin,
+            )
+    finally:
+        del broll_rgb
+    next_prev = last_stage.copy() if last_stage is not None else prev_stage_rgb
+    return next_prev, broll_shot_key
+
+
+def _allocate_segment_frame_counts(durations: Sequence[float], total_frames: int) -> list[int]:
+    if not durations:
+        return []
+    tot_t = max(0.05, sum(max(0.05, float(d)) for d in durations))
+    counts: list[int] = []
+    acc = 0
+    for idx, d in enumerate(durations):
+        if idx == len(durations) - 1:
+            cf = max(0, total_frames - acc)
+        else:
+            cf = max(1, int(round(total_frames * (max(0.05, float(d)) / tot_t))))
+            cf = min(cf, max(0, total_frames - acc))
+        counts.append(cf)
+        acc += cf
+    return counts
+
+
 def render_viralls_video_stream(
     plan: TimeLockPlan,
     source_path: Path,
@@ -1939,66 +2027,156 @@ def render_viralls_video_stream(
             if beat_frames <= 0:
                 continue
 
+            if beat.broll_segments:
+                seg_counts = _allocate_segment_frame_counts(
+                    [s.timeline_dur for s in beat.broll_segments], beat_frames
+                )
+                seg_emitted = emitted_frames
+                for s_i, (seg, seg_f) in enumerate(
+                    zip(beat.broll_segments, seg_counts, strict=True)
+                ):
+                    if seg_f <= 0:
+                        continue
+                    if (
+                        seg.visual_source == "wikimedia_photo"
+                        and seg.image_path
+                        and Path(seg.image_path).is_file()
+                    ):
+                        prev_stage_rgb, last_shot_key = _render_wikimedia_frames(
+                            Path(seg.image_path),
+                            seg_frames=seg_f,
+                            use_pan=((beat.beat_index + s_i) % 2) == 1,
+                            emitted_start=seg_emitted,
+                            fps=fps,
+                            width=width,
+                            height=height,
+                            style=style,
+                            bank=bank,
+                            karaoke_phrases=karaoke_phrases,
+                            dissolve_max_frames=dissolve_max_frames,
+                            prev_stage_rgb=prev_stage_rgb,
+                            last_shot_key=last_shot_key,
+                            enc_stdin=enc_proc.stdin,
+                        )
+                        seg_emitted += seg_f
+                    elif seg.shot_clip is not None:
+                        clip = seg.shot_clip
+                        shot_key = clip.shot_id or f"{beat.beat_id}_s{s_i}"
+                        do_dissolve = prev_stage_rgb is not None and shot_key != last_shot_key
+                        dissolve_len = min(seg_f // 2, dissolve_max_frames) if do_dissolve else 0
+                        clip_span = max(0.1, clip.src_end - clip.src_start)
+                        dec_cmd = [
+                            ffmpeg_exe(),
+                            "-hide_banner",
+                            "-v",
+                            "error",
+                            "-threads",
+                            "1",
+                            "-filter_threads",
+                            "1",
+                            "-ss",
+                            f"{clip.src_start:.3f}",
+                            "-t",
+                            f"{clip_span:.3f}",
+                            "-i",
+                            str(src),
+                            "-vf",
+                            (
+                                f"setpts=(PTS-STARTPTS)/{clip.speed_factor:.5f},"
+                                f"fps={fps},scale={dec_w}:{dec_h}:flags=bilinear"
+                            ),
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "rgb24",
+                            "-",
+                        ]
+                        dec_proc = subprocess.Popen(
+                            dec_cmd,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            bufsize=frame_bytes * 2,
+                            creationflags=WINDOWS_LOW_PRIO_FLAGS,
+                        )
+                        last_rgb = np.zeros((dec_h, dec_w, 3), dtype=np.uint8)
+                        eof = False
+                        last_seg_rgb: np.ndarray | None = None
+                        try:
+                            assert dec_proc.stdout is not None
+                            for local_cf in range(seg_f):
+                                if not eof:
+                                    chunk = dec_proc.stdout.read(frame_bytes)
+                                    if len(chunk) == frame_bytes:
+                                        last_rgb = np.frombuffer(chunk, dtype=np.uint8).reshape(
+                                            (dec_h, dec_w, 3)
+                                        )
+                                    else:
+                                        eof = True
+                                frame_img, _ = compose_frame_with_camera(
+                                    last_rgb,
+                                    width=width,
+                                    height=height,
+                                    frame_layout=style.frame_layout,
+                                    headline_bar=bank.headline_bar,
+                                    headline_y=bank.headline_y,
+                                    focus_xy=(0.5, 0.5),
+                                    scale=1.0,
+                                    dx=0,
+                                    dy=0,
+                                    bg_overlay_rgb=bank.bg_overlay_rgb,
+                                    bezel_overlay=bank.bezel_overlay,
+                                )
+                                frame_img = _apply_vignette_and_flash(
+                                    frame_img,
+                                    bank.vignette,
+                                    bank.vignette_soft,
+                                    vignette_strength=0.18,
+                                    flash_alpha=0.0,
+                                )
+                                last_seg_rgb = _finalize_and_write_stage_frame(
+                                    frame_img,
+                                    bank=bank,
+                                    karaoke_phrases=karaoke_phrases,
+                                    global_t=(seg_emitted + local_cf) / float(fps),
+                                    local_cf=local_cf,
+                                    dissolve_len=dissolve_len,
+                                    prev_stage_rgb=prev_stage_rgb,
+                                    enc_stdin=enc_proc.stdin,
+                                )
+                        finally:
+                            if dec_proc.stdout is not None:
+                                dec_proc.stdout.close()
+                            if dec_proc.poll() is None:
+                                dec_proc.kill()
+                            dec_proc.wait()
+                        if last_seg_rgb is not None:
+                            prev_stage_rgb = last_seg_rgb.copy()
+                        last_shot_key = shot_key
+                        seg_emitted += seg_f
+                emitted_frames += beat_frames
+                continue
+
             if (
                 beat.visual_source == "wikimedia_photo"
                 and beat.broll_image_path
                 and Path(beat.broll_image_path).is_file()
             ):
-                w_card_w, w_card_h = bank.wikimedia_card_size
-                broll_rgb = _prepare_wikimedia_broll_rgb(
-                    Path(beat.broll_image_path), w_card_w, w_card_h
+                prev_stage_rgb, last_shot_key = _render_wikimedia_frames(
+                    Path(beat.broll_image_path),
+                    seg_frames=beat_frames,
+                    use_pan=(beat.beat_index % 2) == 1,
+                    emitted_start=emitted_frames,
+                    fps=fps,
+                    width=width,
+                    height=height,
+                    style=style,
+                    bank=bank,
+                    karaoke_phrases=karaoke_phrases,
+                    dissolve_max_frames=dissolve_max_frames,
+                    prev_stage_rgb=prev_stage_rgb,
+                    last_shot_key=last_shot_key,
+                    enc_stdin=enc_proc.stdin,
                 )
-                broll_shot_key = f"wiki:{beat.broll_image_path}"
-                do_dissolve = prev_stage_rgb is not None and broll_shot_key != last_shot_key
-                dissolve_len = min(beat_frames // 2, dissolve_max_frames) if do_dissolve else 0
-                last_broll_stage_rgb: np.ndarray | None = None
-                use_pan = (beat.beat_index % 2) == 1
-
-                for f_idx in range(beat_frames):
-                    u = f_idx / max(1.0, float(beat_frames - 1))
-                    ease = 0.5 - 0.5 * math.cos(math.pi * u)
-                    if use_pan:
-                        scale_v = 1.07
-                        broll_focus = (round(0.42 + 0.16 * ease, 4), 0.5)
-                    else:
-                        scale_v = round(1.0 + 0.07 * ease, 4)
-                        broll_focus = (0.5, 0.5)
-
-                    frame_img, _ = compose_frame_with_camera(
-                        broll_rgb,
-                        width=width,
-                        height=height,
-                        frame_layout=style.frame_layout,
-                        headline_bar=bank.headline_bar,
-                        headline_y=bank.headline_y,
-                        focus_xy=broll_focus,
-                        scale=scale_v,
-                        dx=0,
-                        dy=0,
-                        bg_overlay_rgb=bank.bg_overlay_rgb,
-                        bezel_overlay=bank.wikimedia_bezel_overlay or bank.bezel_overlay,
-                    )
-                    frame_img.paste(
-                        bank.wikimedia_badge,
-                        bank.wikimedia_badge_xy,
-                        bank.wikimedia_badge,
-                    )
-                    global_t = (emitted_frames + f_idx) / float(fps)
-                    last_broll_stage_rgb = _finalize_and_write_stage_frame(
-                        frame_img,
-                        bank=bank,
-                        karaoke_phrases=karaoke_phrases,
-                        global_t=global_t,
-                        local_cf=f_idx,
-                        dissolve_len=dissolve_len,
-                        prev_stage_rgb=prev_stage_rgb,
-                        enc_stdin=enc_proc.stdin,
-                    )
-
-                del broll_rgb
-                if last_broll_stage_rgb is not None:
-                    prev_stage_rgb = last_broll_stage_rgb.copy()
-                last_shot_key = broll_shot_key
                 emitted_frames += beat_frames
                 continue
 

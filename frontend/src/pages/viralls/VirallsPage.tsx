@@ -8,6 +8,7 @@ import type {
   VirallsCandidate,
   VirallsDirectorModel,
   VirallsFrameLayout,
+  VirallsNarrativeMode,
   VirallsNarrativeTone,
   VirallsPreflightReport,
   VirallsProject,
@@ -125,6 +126,8 @@ export function VirallsPage() {
   const [sourceUrl, setSourceUrl] = useState('');
   const [createFrameLayout, setCreateFrameLayout] = useState<VirallsFrameLayout>('smart_blur');
   const [createTone, setCreateTone] = useState<VirallsNarrativeTone>('shock_twist');
+  const [createNarrativeMode, setCreateNarrativeMode] =
+    useState<VirallsNarrativeMode>('plot_twist_misdirect');
   const [createVoiceId, setCreateVoiceId] = useState('adam_bua');
   const [createDirectorModel, setCreateDirectorModel] =
     useState<VirallsDirectorModel>('gemini-3.6-flash');
@@ -302,6 +305,7 @@ export function VirallsPage() {
         url: sourceUrl.trim(),
         frame_layout: createFrameLayout,
         narrative_tone: createTone,
+        narrative_mode: createNarrativeMode,
         voice_id: createVoiceId,
         context_notes: createContextNotes.trim(),
         reference_urls: parseRefUrlsText(createRefUrlsText),
@@ -339,6 +343,9 @@ export function VirallsPage() {
       if (!draft) throw new Error('Chưa chọn dự án');
       return api.regenerateVirallsScript(draft.slug, {
         narrative_tone: draft.style.narrative_tone,
+        narrative_mode:
+          draft.style.narrative_mode ??
+          (draft.style.narrative_tone === 'myth_reveal' ? 'truth_decode' : 'plot_twist_misdirect'),
         context_notes: (draft.source.context_notes ?? '').trim(),
         reference_urls: parseRefUrlsText(editRefUrlsText),
         callout_reveal_mode: draft.style.callout_reveal_mode ?? 'tease_then_reveal',
@@ -710,11 +717,30 @@ export function VirallsPage() {
                     <StudioSelect
                       label={T.toneLabel}
                       value={createTone}
-                      onChange={(v) => setCreateTone(v as VirallsNarrativeTone)}
+                      onChange={(v) => {
+                        const nextTone = v as VirallsNarrativeTone;
+                        setCreateTone(nextTone);
+                        setCreateNarrativeMode(
+                          nextTone === 'myth_reveal' ? 'truth_decode' : 'plot_twist_misdirect',
+                        );
+                      }}
                       options={[
                         { value: 'shock_twist', label: T.tones.shock_twist },
                         { value: 'myth_reveal', label: T.tones.myth_reveal },
                         { value: 'dramatic_narration', label: T.tones.dramatic_narration },
+                      ]}
+                    />
+
+                    <StudioSelect
+                      label={T.narrativeModeLabel}
+                      value={createNarrativeMode}
+                      onChange={(v) => setCreateNarrativeMode(v as VirallsNarrativeMode)}
+                      options={[
+                        {
+                          value: 'plot_twist_misdirect',
+                          label: T.narrativeModes.plot_twist_misdirect,
+                        },
+                        { value: 'truth_decode', label: T.narrativeModes.truth_decode },
                       ]}
                     />
 
@@ -968,6 +994,29 @@ export function VirallsPage() {
                         value: 'gemini-3.1-flash-lite',
                         label: T.directorModels['gemini-3.1-flash-lite'],
                       },
+                    ]}
+                  />
+
+                  <StudioSelect
+                    label="Luồng kịch bản dự án"
+                    value={
+                      draft.style.narrative_mode ??
+                      (draft.style.narrative_tone === 'myth_reveal'
+                        ? 'truth_decode'
+                        : 'plot_twist_misdirect')
+                    }
+                    onChange={(v) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        style: { ...prev.style, narrative_mode: v as VirallsNarrativeMode },
+                      }))
+                    }
+                    options={[
+                      {
+                        value: 'plot_twist_misdirect',
+                        label: T.narrativeModes.plot_twist_misdirect,
+                      },
+                      { value: 'truth_decode', label: T.narrativeModes.truth_decode },
                     ]}
                   />
                 </div>

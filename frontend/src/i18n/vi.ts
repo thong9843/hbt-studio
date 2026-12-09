@@ -1564,6 +1564,11 @@ export const vi = {
       myth_reveal: 'Giải mã sự thật',
       dramatic_narration: 'Tường thuật kịch tính',
     },
+    narrativeModeLabel: 'Luồng kịch bản',
+    narrativeModes: {
+      plot_twist_misdirect: 'Bẻ lái bật ngửa',
+      truth_decode: 'Giải mã sự thật',
+    },
     voiceLabel: 'Giọng VieNeu',
     directorModelLabel: 'Mô hình AI đạo diễn',
     directorModels: {

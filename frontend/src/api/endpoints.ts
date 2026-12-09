@@ -640,6 +640,7 @@ export const api = {
     target_duration_preset?: VirallsTargetDurationPreset;
     bgm_track?: string;
     director_model?: import('./types').VirallsDirectorModel;
+    narrative_mode?: import('./types').VirallsNarrativeMode;
   }) => apiRequest<{ job_id: string; slug: string }>('POST', '/viralls/projects', { json: body }),
   getVirallsProject: (slug: string) =>
     apiGet<VirallsProjectDetail>(`/viralls/projects/${enc(slug)}`),
@@ -660,6 +661,7 @@ export const api = {
       target_duration_preset?: VirallsTargetDurationPreset;
       bgm_track?: string;
       director_model?: import('./types').VirallsDirectorModel;
+      narrative_mode?: import('./types').VirallsNarrativeMode;
     },
   ) =>
     apiRequest<VirallsProjectDetail>('POST', `/viralls/projects/${enc(slug)}/regenerate-script`, {

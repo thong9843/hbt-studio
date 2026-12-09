@@ -1196,6 +1196,9 @@ export interface CinemaRenderBeatResponse {
 }
 
 export type VirallsNarrativeTone = 'shock_twist' | 'myth_reveal' | 'dramatic_narration';
+export type VirallsNarrativeMode = 'plot_twist_misdirect' | 'truth_decode';
+export type VirallsSlotType =
+  'hook_bait' | 'setup_misdirect' | 'tension_clue' | 'twist_reveal' | 'closing_payoff';
 export type VirallsFrameLayout = 'smart_blur' | 'headline_frame';
 export type VirallsOrigAudioMode = 'mute' | 'low' | 'pause_listen';
 export type VirallsImpactFx =
@@ -1261,6 +1264,22 @@ export interface VirallsStyle {
   callout_reveal_mode?: VirallsCalloutRevealMode;
   target_duration_preset?: VirallsTargetDurationPreset;
   director_model?: VirallsDirectorModel;
+  narrative_mode?: VirallsNarrativeMode | null;
+}
+
+export interface VirallsVerifiedFact {
+  id: string;
+  fact: string;
+  source_evidence?: string;
+}
+
+export interface VirallsStoryBlueprint {
+  narrative_mode: VirallsNarrativeMode;
+  central_subject: string;
+  false_expectation_setup?: string;
+  verified_facts: VirallsVerifiedFact[];
+  real_truth_payoff: string;
+  closing_punch: string;
 }
 
 export interface VirallsScriptMeta {
@@ -1269,11 +1288,14 @@ export interface VirallsScriptMeta {
   director_model_requested?: string;
   director_model_used?: string;
   fallback_reason: string;
+  story_blueprint?: VirallsStoryBlueprint | null;
 }
 
 export interface VirallsBeat {
   id: string;
   beat_role: string;
+  slot_type?: VirallsSlotType | null;
+  fact_ids?: string[];
   intensity: number;
   src_start: number;
   src_end: number;

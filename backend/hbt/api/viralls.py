@@ -29,6 +29,7 @@ from hbt.viralls.models import (
     DEFAULT_VIRALLS_DIRECTOR_MODEL,
     CalloutRevealMode,
     FrameLayout,
+    NarrativeMode,
     NarrativeTone,
     ScriptMeta,
     SourceMeta,
@@ -79,6 +80,7 @@ class VirallsCreateBody(BaseModel):
     target_duration_preset: TargetDurationPreset = "standard_65s"
     bgm_track: str = "auto"
     director_model: VirallsDirectorModel = DEFAULT_VIRALLS_DIRECTOR_MODEL
+    narrative_mode: NarrativeMode | None = None
 
 
 class VirallsRegenerateScriptBody(BaseModel):
@@ -90,6 +92,7 @@ class VirallsRegenerateScriptBody(BaseModel):
     target_duration_preset: TargetDurationPreset | None = None
     bgm_track: str | None = None
     director_model: VirallsDirectorModel | None = None
+    narrative_mode: NarrativeMode | None = None
 
 
 class VirallsUpdateBody(BaseModel):
@@ -248,6 +251,7 @@ def create_viralls_project_job(body: VirallsCreateBody, state: State) -> dict[st
         target_duration_preset=body.target_duration_preset,
         bgm_track=body.bgm_track,
         director_model=body.director_model,
+        narrative_mode=body.narrative_mode,
     )
     return {"job_id": job.id, "slug": job.slug}
 
@@ -384,6 +388,8 @@ def regenerate_viralls_script(
         style_updates["bgm_track"] = body.bgm_track.strip() or "auto"
     if body.director_model is not None:
         style_updates["director_model"] = body.director_model
+    if body.narrative_mode is not None:
+        style_updates["narrative_mode"] = body.narrative_mode
     next_style = current.style.model_copy(update=style_updates) if style_updates else current.style
 
     script_res = generate_viralls_script(
@@ -391,6 +397,7 @@ def regenerate_viralls_script(
         next_source,
         tone=next_style.narrative_tone,
         transcript=next_source.transcript,
+        narrative_mode=next_style.narrative_mode,
         contact_sheet_path=cs_file,
         context_notes=next_source.context_notes,
         reference_urls=next_source.reference_urls,
@@ -446,6 +453,7 @@ def regenerate_viralls_script(
                 director_model_requested=next_style.director_model,
                 director_model_used=dir_used,
                 fallback_reason=script_res.fallback_reason,
+                story_blueprint=script_res.story_blueprint,
             ),
         }
     )

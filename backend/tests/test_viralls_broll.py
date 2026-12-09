@@ -8,7 +8,11 @@ from pathlib import Path
 import httpx
 from PIL import Image, ImageDraw
 
-from hbt.viralls.broll import resolve_viralls_wikimedia_broll
+from hbt.viralls.broll import (
+    _is_real_photo_candidate,
+    resolve_secondary_wikimedia_for_long_beats,
+    resolve_viralls_wikimedia_broll,
+)
 from hbt.viralls.models import SourceMeta, VirallsBeat, VirallsProject, VirallsStyle
 from hbt.viralls.packaging import generate_viralls_publish_kit
 
@@ -217,3 +221,194 @@ def test_v55_wikimedia_broll_real_photo_filter_dhash_dedupe_and_publish_credit(
     assert "Ảnh tư liệu:" in pub_txt
     assert "Bugatti Veyron 16.4 Red Black.jpg" in pub_txt
     assert "CC BY-SA 4.0" in pub_txt
+
+
+def test_v551_era_brand_filter_and_secondary_wikimedia_for_long_beat(tmp_path: Path) -> None:
+    modern_1 = _jpeg_bytes((240, 20, 30), (20, 20, 30))
+    # Tạo mẫu sọc dọc ngược hoàn toàn để dHash khác > 10 so với modern_1
+    im2 = Image.new("RGB", (800, 500), (20, 45, 160))
+    d2 = ImageDraw.Draw(im2)
+    d2.rectangle((400, 0, 800, 500), fill=(245, 245, 250))
+    d2.polygon([(50, 450), (400, 40), (750, 450)], fill=(250, 180, 40))
+    buf2 = BytesIO()
+    im2.save(buf2, format="JPEG", quality=90)
+    im2.close()
+    modern_2 = buf2.getvalue()
+    vintage_512 = _jpeg_bytes((180, 30, 30), (20, 20, 20))
+    toyota_sign = _jpeg_bytes((235, 235, 235), (180, 20, 20))
+
+    def wiki_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "w/api.php" in url:
+            pages = {
+                "1": {
+                    "pageid": 1,
+                    "title": "File:Ferrari 512BB Pedersen Automotive Museum DSC 0990.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://img.example.org/512bb.jpg",
+                            "mime": "image/jpeg",
+                            "width": 1000,
+                            "height": 660,
+                            "extmetadata": {
+                                "Artist": {"value": "Old"},
+                                "LicenseShortName": {"value": "CC BY 2.0"},
+                            },
+                        }
+                    ],
+                },
+                "2": {
+                    "pageid": 2,
+                    "title": "File:Toyota dealership Tokyo sign.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://img.example.org/toyota.jpg",
+                            "mime": "image/jpeg",
+                            "width": 1000,
+                            "height": 660,
+                            "extmetadata": {
+                                "Artist": {"value": "Rival"},
+                                "LicenseShortName": {"value": "CC BY 2.0"},
+                            },
+                        }
+                    ],
+                },
+                "3": {
+                    "pageid": 3,
+                    "title": "File:Ferrari 488 GTB Geneva 2015.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://img.example.org/488gtb.jpg",
+                            "mime": "image/jpeg",
+                            "width": 1000,
+                            "height": 660,
+                            "extmetadata": {
+                                "Artist": {"value": "ModernA"},
+                                "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                            },
+                        }
+                    ],
+                },
+                "4": {
+                    "pageid": 4,
+                    "title": "File:Ferrari 458 Italia Rosso Corsa.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://img.example.org/458italia.jpg",
+                            "mime": "image/jpeg",
+                            "width": 1000,
+                            "height": 660,
+                            "extmetadata": {
+                                "Artist": {"value": "ModernB"},
+                                "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                            },
+                        }
+                    ],
+                },
+            }
+            return httpx.Response(200, json={"query": {"pages": pages}})
+        if url.endswith("512bb.jpg"):
+            return httpx.Response(200, content=vintage_512)
+        if url.endswith("toyota.jpg"):
+            return httpx.Response(200, content=toyota_sign)
+        if url.endswith("488gtb.jpg"):
+            return httpx.Response(200, content=modern_1)
+        if url.endswith("458italia.jpg"):
+            return httpx.Response(200, content=modern_2)
+        return httpx.Response(404)
+
+    beats = [
+        VirallsBeat(
+            id="b01",
+            slot_type="hook_bait",
+            beat_role="hook",
+            src_start=0.0,
+            src_end=2.5,
+            voice="Mở.",
+        ),
+        VirallsBeat(
+            id="b02",
+            slot_type="closing_payoff",
+            beat_role="payoff",
+            src_start=2.5,
+            src_end=6.0,
+            voice="Vụ triệu hồi hiện đại buộc Ferrari kiểm tra hơn 23000 xe đời 2005 đến 2022.",
+            visual_source="wikimedia_photo",
+            broll_entity_en="Ferrari 488 GTB",
+            broll_query="Ferrari 488 GTB recall modern",
+        ),
+        VirallsBeat(id="b03", beat_role="build", src_start=6.0, src_end=8.0, voice="Thêm."),
+    ]
+    with httpx.Client(transport=httpx.MockTransport(wiki_handler)) as client:
+        resolved, credits = resolve_viralls_wikimedia_broll(
+            beats, tmp_path / "library", client=client
+        )
+
+    closing = resolved[1]
+    assert "512bb" not in closing.broll_credit.lower()
+    assert "toyota" not in closing.broll_credit.lower()
+    assert closing.broll_image_path and Path(closing.broll_image_path).is_file()
+    assert closing.broll_secondary_image_path and Path(closing.broll_secondary_image_path).is_file()
+    assert closing.broll_image_path != closing.broll_secondary_image_path
+    assert len(credits) == 2
+
+    # Beat source_video > 4.5s (closing_payoff) chưa có ảnh -> tải đủ cả 2 tấm
+    src_long_beats = [
+        VirallsBeat(
+            id="b99",
+            slot_type="closing_payoff",
+            beat_role="payoff",
+            src_start=0.0,
+            src_end=5.0,
+            voice="Chốt hạ dài gần năm giây.",
+            visual_source="source_video",
+            broll_entity_en="Ferrari 488 GTB",
+            broll_query="Ferrari 488 GTB",
+        )
+    ]
+    with httpx.Client(transport=httpx.MockTransport(wiki_handler)) as client:
+        sec_beats, sec_credits = resolve_secondary_wikimedia_for_long_beats(
+            src_long_beats,
+            {"b99": 4.6},
+            tmp_path / "library_sec",
+            client=client,
+        )
+    assert sec_beats[0].broll_image_path and Path(sec_beats[0].broll_image_path).is_file()
+    assert (
+        sec_beats[0].broll_secondary_image_path
+        and Path(sec_beats[0].broll_secondary_image_path).is_file()
+    )
+    assert sec_beats[0].broll_image_path != sec_beats[0].broll_secondary_image_path
+    assert len(sec_credits) == 2
+
+    # Chặn ảnh xe máy (Hayabusa), sông cầu Dublin và nhà thờ (wooden angels) không thuộc chủ thể
+    assert not _is_real_photo_candidate(
+        {
+            "source": "wikimedia",
+            "title": "File:Custom Hayabusa blue neon.jpg",
+            "width": 1000,
+            "height": 700,
+        },
+        "Ferrari 458 Liberty Walk neon blue",
+        entity="Ferrari 458 Liberty Walk",
+    )
+    assert not _is_real_photo_candidate(
+        {
+            "source": "wikimedia",
+            "title": "File:Bachelors Walk, River Liffey and Liberty Hall, Dublin.jpg",
+            "width": 1000,
+            "height": 700,
+        },
+        "Ferrari 458 Liberty Walk bodykit",
+        entity="Ferrari 458 Liberty Walk",
+    )
+    assert not _is_real_photo_candidate(
+        {
+            "source": "wikimedia",
+            "title": "File:St Andrew's Church, Chew Stoke wooden angels.JPG",
+            "width": 1000,
+            "height": 700,
+        },
+        "wooden chewing twig fibers",
+        entity="wooden chewing stick",
+    )

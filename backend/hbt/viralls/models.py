@@ -27,7 +27,43 @@ MAX_FREEZE_CALLOUT_BEATS = 1
 STRONG_IMPACT_FX: frozenset[str] = frozenset({"punch_zoom_shake", "freeze_red_callout"})
 
 NarrativeTone = Literal["shock_twist", "myth_reveal", "dramatic_narration"]
+NarrativeMode = Literal["plot_twist_misdirect", "truth_decode"]
+ViralSlotType = Literal[
+    "hook_bait",
+    "setup_misdirect",
+    "tension_clue",
+    "twist_reveal",
+    "closing_payoff",
+]
 FrameLayout = Literal["smart_blur", "headline_frame"]
+
+
+def default_narrative_mode_for_tone(tone: str) -> NarrativeMode:
+    """Ánh xạ mặc định giọng điệu kể -> luồng kịch bản (`truth_decode` / `plot_twist_misdirect`)."""
+    if str(tone or "").strip().lower() == "myth_reveal":
+        return "truth_decode"
+    return "plot_twist_misdirect"
+
+
+class VerifiedFact(BaseModel):
+    """Một dữ kiện thật đã kiểm chứng từ transcript/hình nguồn cho TruthAnchor."""
+
+    id: str
+    fact: str = ""
+    source_evidence: str = ""
+
+
+class StoryBlueprint(BaseModel):
+    """Khối Neo Sự Thật (TruthAnchor) khóa đích đến trước khi viết lời thoại."""
+
+    narrative_mode: NarrativeMode = "plot_twist_misdirect"
+    central_subject: str = ""
+    false_expectation_setup: str = ""
+    verified_facts: list[VerifiedFact] = Field(default_factory=list)
+    real_truth_payoff: str = ""
+    closing_punch: str = ""
+
+
 BeatRole = Literal[
     "hook",
     "setup",
@@ -184,6 +220,15 @@ class VirallsStyle(BaseModel):
     callout_reveal_mode: CalloutRevealMode = "off"
     target_duration_preset: TargetDurationPreset = "standard_65s"
     director_model: VirallsDirectorModel = DEFAULT_VIRALLS_DIRECTOR_MODEL
+    narrative_mode: NarrativeMode | None = None
+
+    @field_validator("narrative_mode", mode="before")
+    @classmethod
+    def _normalize_narrative_mode(cls, value: Any) -> NarrativeMode | None:
+        clean = str(value or "").strip().lower()
+        if clean in ("plot_twist_misdirect", "truth_decode"):
+            return clean  # type: ignore[return-value]
+        return None
 
     @field_validator("director_model", mode="before")
     @classmethod
@@ -226,11 +271,30 @@ class VirallsBeat(BaseModel):
     evidence_mode: EvidenceMode = "none"
     visual_source: VisualSource = "source_video"
     visual_intent: str = ""
+    slot_type: ViralSlotType | None = None
+    fact_ids: list[str] = Field(default_factory=list)
     broll_entity_en: str = ""
     broll_query: str = ""
     broll_image_path: str | None = None
     broll_credit: str = ""
     broll_url: str = ""
+    broll_secondary_image_path: str | None = None
+    broll_secondary_credit: str = ""
+    broll_secondary_url: str = ""
+
+    @field_validator("slot_type", mode="before")
+    @classmethod
+    def _normalize_slot_type(cls, value: Any) -> ViralSlotType | None:
+        clean = str(value or "").strip().lower()
+        if clean in (
+            "hook_bait",
+            "setup_misdirect",
+            "tension_clue",
+            "twist_reveal",
+            "closing_payoff",
+        ):
+            return clean  # type: ignore[return-value]
+        return None
 
     @field_validator("focus_xy", mode="before")
     @classmethod
@@ -260,6 +324,7 @@ class ScriptMeta(BaseModel):
     director_model_requested: str = DEFAULT_VIRALLS_DIRECTOR_MODEL
     director_model_used: str = ""
     fallback_reason: str = ""
+    story_blueprint: StoryBlueprint | None = None
 
 
 class VirallsProject(BaseModel):
@@ -336,6 +401,9 @@ class VirallsScriptResult(BaseModel):
     contact_sheet: ContactSheetMeta
     shots: list[ShotInfo] = Field(default_factory=list)
     banned_shot_ids: list[str] = Field(default_factory=list)
+    burned_in_text_banned_ids: list[str] = Field(default_factory=list)
+    off_topic_meme_banned_ids: list[str] = Field(default_factory=list)
+    story_blueprint: StoryBlueprint | None = None
     model: str = VIRALLS_AI_MODEL
     director_model_used: str = ""
     wikimedia_credits: list[WikimediaCredit] = Field(default_factory=list)

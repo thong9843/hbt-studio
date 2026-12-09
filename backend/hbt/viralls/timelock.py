@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import re
 import unicodedata
@@ -30,6 +31,7 @@ from hbt.viralls.models import (
     SelectedSegment,
     ShotInfo,
     VirallsBeat,
+    ViralSlotType,
     VisualSource,
 )
 from hbt.viralls.tts_pronunciation import normalize_viralls_tts_text
@@ -57,6 +59,15 @@ class ShotClip(BaseModel):
     src_start: float = Field(ge=0.0)
     src_end: float = Field(ge=0.0)
     speed_factor: float = Field(default=1.0, gt=0.0)
+    timeline_dur: float = Field(ge=0.0)
+
+
+class BrollSegment(BaseModel):
+    """Một lát cắt hình ảnh `<= 4.5s` bên trong 1 beat (Wikimedia hoặc clip nguồn)."""
+
+    visual_source: VisualSource = "wikimedia_photo"
+    image_path: str | None = None
+    shot_clip: ShotClip | None = None
     timeline_dur: float = Field(ge=0.0)
 
 
@@ -88,6 +99,8 @@ class LockedBeat(BaseModel):
     sfx_query: str | None = None
     shot_ids: list[str] = Field(default_factory=list)
     shot_clips: list[ShotClip] = Field(default_factory=list)
+    broll_segments: list[BrollSegment] = Field(default_factory=list)
+    slot_type: ViralSlotType | None = None
     focus_shot_id: str | None = None
     focus_subject: str = ""
     visual_match: str = ""
@@ -442,8 +455,10 @@ def _plan_clean_shot_clips_for_beat(
             and s.start < beat.src_end - 0.05
         ]
         if ov_cands:
+            unreserved_ov = [s for s in ov_cands if s.shot_id.upper() not in reserved_later_ids]
+            pick_ov = unreserved_ov or ov_cands
             best = max(
-                ov_cands,
+                pick_ov,
                 key=lambda s: min(beat.src_end, s.end) - max(beat.src_start, s.start),
             )
             seed_shots.append(best)
@@ -541,16 +556,45 @@ def _plan_clean_shot_clips_for_beat(
         spans[-1] = max(min(0.45, spans[-1]), spans[-1] - excess)
 
     total_u = max(0.1, sum(spans))
-    clips: list[ShotClip] = []
+    tl_durs: list[float] = []
     acc_tl = 0.0
-    for i, (sh, u_span) in enumerate(zip(chosen, spans, strict=True)):
-        used_counts[sh.shot_id.upper()] = used_counts.get(sh.shot_id.upper(), 0) + 1
-        used_clusters.add(_cluster_of_shot(sh))
+    for i, u_span in enumerate(spans):
         if i == len(chosen) - 1:
             tl_d = round(max(0.1, active_motion_dur - acc_tl), 3)
         else:
             tl_d = round(max(0.15, active_motion_dur * (u_span / total_u)), 3)
             acc_tl += tl_d
+        tl_durs.append(tl_d)
+
+    # Khóa cứng không để bất kỳ sub-clip nào > 4.35s khi đã tách đa clip
+    if len(tl_durs) >= 2 and active_motion_dur > MAX_VISUAL_HOLD_S:
+        cap_sub = 4.35
+        excess_tl = 0.0
+        capped: list[float] = []
+        for td in tl_durs:
+            if td > cap_sub:
+                excess_tl += td - cap_sub
+                capped.append(cap_sub)
+            else:
+                capped.append(td)
+        if excess_tl > 0.01:
+            under_idxs = [j for j, td in enumerate(capped) if td < cap_sub - 0.15]
+            if under_idxs:
+                room = sum(cap_sub - capped[j] for j in under_idxs)
+                for j in under_idxs:
+                    add_t = excess_tl * ((cap_sub - capped[j]) / max(0.05, room))
+                    capped[j] = round(min(cap_sub, capped[j] + add_t), 3)
+            # Điều chỉnh phần tử cuối cho khớp tổng `active_motion_dur` nếu cần
+            diff = round(active_motion_dur - sum(capped), 3)
+            if abs(diff) > 1e-3:
+                best_j = min(range(len(capped)), key=lambda j: capped[j])
+                capped[best_j] = round(max(0.15, capped[best_j] + diff), 3)
+        tl_durs = capped
+
+    clips: list[ShotClip] = []
+    for sh, u_span, tl_d in zip(chosen, spans, tl_durs, strict=True):
+        used_counts[sh.shot_id.upper()] = used_counts.get(sh.shot_id.upper(), 0) + 1
+        used_clusters.add(_cluster_of_shot(sh))
         c_spd = max(0.50, min(1.35, u_span / max(0.05, tl_d)))
         clips.append(
             ShotClip(
@@ -638,6 +682,7 @@ def build_timelock_plan(
         b_broll_path: str | None = None
         b_broll_credit = ""
         b_broll_url = ""
+        b_broll_segments: list[BrollSegment] = []
         if (
             beat.visual_source == "wikimedia_photo"
             and beat.broll_image_path
@@ -771,6 +816,88 @@ def build_timelock_plan(
                 target_dur = base_target_dur
                 freeze_at = None
 
+            def _build_wikimedia_split_segments(
+                total_d: float,
+                *,
+                primary_path: str | None = b_broll_path,
+                secondary_path: str | None = beat.broll_secondary_image_path,
+                shot_ids_ref: list[str] = b_shot_ids,
+            ) -> list[BrollSegment]:
+                if not primary_path or total_d <= MAX_VISUAL_HOLD_S:
+                    return []
+                n_parts = max(2, math.ceil(total_d / 4.2))
+                base_sub = round(total_d / n_parts, 3)
+                sub_durs = [base_sub] * (n_parts - 1)
+                sub_durs.append(round(max(0.4, total_d - sum(sub_durs)), 3))
+                segs: list[BrollSegment] = [
+                    BrollSegment(
+                        visual_source="wikimedia_photo",
+                        image_path=primary_path,
+                        timeline_dur=sub_durs[0],
+                    )
+                ]
+                has_sec = bool(
+                    secondary_path
+                    and Path(secondary_path).is_file()
+                    and str(secondary_path) != str(primary_path)
+                )
+                for p_i in range(1, n_parts):
+                    sd = sub_durs[p_i]
+                    if p_i == 1 and has_sec:
+                        segs.append(
+                            BrollSegment(
+                                visual_source="wikimedia_photo",
+                                image_path=str(secondary_path),
+                                timeline_dur=sd,
+                            )
+                        )
+                        continue
+                    extra_sh = next(
+                        (
+                            s
+                            for s in trimmed_clean_shots
+                            if used_counts.get(s.shot_id.upper(), 0) == 0
+                            and _cluster_of_shot(s) not in used_clusters
+                            and (s.end - s.start) >= 0.7
+                        ),
+                        None,
+                    )
+                    if extra_sh is not None:
+                        used_counts[extra_sh.shot_id.upper()] = 1
+                        used_clusters.add(_cluster_of_shot(extra_sh))
+                        c_end = min(extra_sh.end, extra_sh.start + sd * STANDARD_SPEED_MAX)
+                        take_s = max(0.2, c_end - extra_sh.start)
+                        spd_s = round(max(0.50, min(1.35, take_s / max(0.1, sd))), 4)
+                        clip_s = ShotClip(
+                            shot_id=extra_sh.shot_id,
+                            src_start=round(extra_sh.start, 3),
+                            src_end=round(c_end, 3),
+                            speed_factor=spd_s,
+                            timeline_dur=sd,
+                        )
+                        shot_ids_ref.append(extra_sh.shot_id)
+                        segs.append(
+                            BrollSegment(
+                                visual_source="source_video",
+                                shot_clip=clip_s,
+                                timeline_dur=sd,
+                            )
+                        )
+                    else:
+                        alt_img = (
+                            str(secondary_path)
+                            if (has_sec and segs[-1].image_path == primary_path)
+                            else primary_path
+                        )
+                        segs.append(
+                            BrollSegment(
+                                visual_source="wikimedia_photo",
+                                image_path=alt_img,
+                                timeline_dur=sd,
+                            )
+                        )
+                return segs
+
             if b_visual_source == "wikimedia_photo":
                 b_shot_ids = []
                 b_clips = []
@@ -783,6 +910,9 @@ def build_timelock_plan(
                 target_dur = base_target_dur
                 eff_s, eff_e, speed = round(orig_s, 3), round(orig_e, 3), 1.0
                 is_single = True
+                b_broll_segments = _build_wikimedia_split_segments(target_dur)
+                if b_broll_segments:
+                    is_single = False
             elif has_clean_shot_mode:
                 reserved_later = {
                     str(sid).strip().upper()
@@ -830,26 +960,19 @@ def build_timelock_plan(
                         remaining_unused_clusters > remaining_beats_after + 1
                         or (
                             base_target_dur > MAX_VISUAL_HOLD_S
-                            and remaining_unused_clusters > remaining_beats_after
+                            and remaining_unused_clusters >= remaining_beats_after + 1
                         )
                     ),
                 )
-                if b_clips:
-                    b_shot_ids = [c.shot_id for c in b_clips]
-                    eff_s = b_clips[0].src_start
-                    eff_e = b_clips[-1].src_end if len(b_clips) == 1 else b_clips[0].src_end
-                    speed = b_clips[0].speed_factor
-                    is_single = len(b_clips) == 1
-                    target_dur = round(sum(c.timeline_dur for c in b_clips) + freeze_dur, 3)
-                else:
-                    # Thử nốt các shot sạch < 1.4s còn chưa dùng trước khi từ bỏ
+                if not b_clips:
+                    # Thử nốt các shot sạch < 1.4s còn chưa dùng trước khi rơi về Wikimedia
                     (
-                        fallback_clips,
-                        fallback_fx,
-                        fallback_fd,
-                        fallback_fa,
-                        fallback_co,
-                        fallback_fs,
+                        b_clips,
+                        b_fx,
+                        freeze_dur,
+                        freeze_at,
+                        b_callout,
+                        b_focus_shot,
                     ) = _plan_clean_shot_clips_for_beat(
                         beat,
                         motion_dur=motion_dur,
@@ -862,24 +985,77 @@ def build_timelock_plan(
                         reserved_later_ids=reserved_later,
                         selected_segments=selected_segments,
                         in_first_15s=False,
-                        allow_multi_clip=False,
+                        allow_multi_clip=(base_target_dur > MAX_VISUAL_HOLD_S),
                     )
-                    if fallback_clips:
-                        b_clips = fallback_clips
-                        b_fx = fallback_fx
-                        freeze_dur = fallback_fd
-                        freeze_at = fallback_fa
-                        b_callout = fallback_co
-                        b_focus_shot = fallback_fs
-                        b_shot_ids = [c.shot_id for c in b_clips]
-                        eff_s = b_clips[0].src_start
-                        eff_e = b_clips[0].src_end
-                        speed = b_clips[0].speed_factor
-                        is_single = len(b_clips) == 1
-                        target_dur = round(sum(c.timeline_dur for c in b_clips) + freeze_dur, 3)
-                    else:
-                        # Hết sạch mọi cụm cảnh độc nhất -> không lặp lại shot cũ!
-                        continue
+                if b_clips:
+                    b_shot_ids = [c.shot_id for c in b_clips]
+                    eff_s = b_clips[0].src_start
+                    eff_e = b_clips[-1].src_end if len(b_clips) == 1 else b_clips[0].src_end
+                    speed = b_clips[0].speed_factor
+                    is_single = len(b_clips) == 1
+                    target_dur = round(sum(c.timeline_dur for c in b_clips) + freeze_dur, 3)
+                    # Nếu vẫn giữ 1 shot > 4.5s mà có ảnh Wikimedia dự phòng -> tách 2 lát <= 4.2s
+                    if (
+                        len(b_clips) == 1
+                        and (
+                            b_clips[0].timeline_dur > MAX_VISUAL_HOLD_S
+                            or target_dur > MAX_VISUAL_HOLD_S
+                        )
+                        and beat.broll_image_path
+                        and Path(beat.broll_image_path).is_file()
+                    ):
+                        raw_c = b_clips[0]
+                        d_first = round(min(4.1, target_dur * 0.52), 3)
+                        d_second = round(max(0.4, target_dur - d_first), 3)
+                        src_take = min(
+                            max(0.2, raw_c.src_end - raw_c.src_start),
+                            d_first * STANDARD_SPEED_MAX,
+                        )
+                        spd_first = round(max(0.50, min(1.35, src_take / max(0.1, d_first))), 4)
+                        clip_first = ShotClip(
+                            shot_id=raw_c.shot_id,
+                            src_start=raw_c.src_start,
+                            src_end=round(raw_c.src_start + src_take, 3),
+                            speed_factor=spd_first,
+                            timeline_dur=d_first,
+                        )
+                        b_clips = [clip_first]
+                        b_fx = "none"
+                        freeze_dur = 0.0
+                        freeze_at = None
+                        b_callout = None
+                        b_focus_shot = None
+                        is_single = False
+                        b_broll_segments = [
+                            BrollSegment(
+                                visual_source="source_video",
+                                shot_clip=clip_first,
+                                timeline_dur=d_first,
+                            ),
+                            BrollSegment(
+                                visual_source="wikimedia_photo",
+                                image_path=str(beat.broll_image_path),
+                                timeline_dur=d_second,
+                            ),
+                        ]
+                        b_broll_credit = beat.broll_credit
+                        b_broll_url = beat.broll_url
+                elif beat.broll_image_path and Path(beat.broll_image_path).is_file():
+                    b_visual_source = "wikimedia_photo"
+                    b_broll_path = str(beat.broll_image_path)
+                    b_broll_credit = beat.broll_credit
+                    b_broll_url = beat.broll_url
+                    b_shot_ids = []
+                    b_clips = []
+                    b_focus_shot = None
+                    freeze_dur = 0.0
+                    freeze_at = None
+                    target_dur = base_target_dur
+                    b_broll_segments = _build_wikimedia_split_segments(target_dur)
+                    is_single = not bool(b_broll_segments)
+                else:
+                    # Hết sạch mọi cụm cảnh độc nhất -> không lặp lại shot cũ!
+                    continue
             else:
                 eff_s, eff_e, speed = _fit_motion_window(beat, motion_dur, src_dur)
                 if beat.impact_fx != "none" and not b_focus_subj:
@@ -921,6 +1097,8 @@ def build_timelock_plan(
                 sfx_query=beat.sfx_query,
                 shot_ids=b_shot_ids,
                 shot_clips=b_clips,
+                broll_segments=b_broll_segments,
+                slot_type=beat.slot_type,
                 focus_shot_id=b_focus_shot,
                 focus_subject=b_focus_subj,
                 visual_match=beat.visual_match,
@@ -954,10 +1132,18 @@ def compute_max_visual_cluster_hold_s(
     max_hold = 0.0
 
     for beat in plan.beats:
-        if beat.visual_source == "wikimedia_photo" and beat.broll_image_path:
-            units: list[tuple[str, float]] = [
-                (f"wiki:{beat.broll_image_path}", float(beat.duration_sec))
-            ]
+        if beat.broll_segments:
+            units = []
+            for seg in beat.broll_segments:
+                if seg.visual_source == "wikimedia_photo" and seg.image_path:
+                    units.append((f"wiki:{seg.image_path}", float(seg.timeline_dur)))
+                elif seg.shot_clip is not None:
+                    sid = (seg.shot_clip.shot_id or "").upper()
+                    sh = shot_map.get(sid)
+                    cid = (sh.visual_cluster_id or sid) if sh is not None else (sid or beat.beat_id)
+                    units.append((f"cluster:{cid}", float(seg.timeline_dur)))
+        elif beat.visual_source == "wikimedia_photo" and beat.broll_image_path:
+            units = [(f"wiki:{beat.broll_image_path}", float(beat.duration_sec))]
         elif beat.shot_clips:
             units = []
             for clip in beat.shot_clips:

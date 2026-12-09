@@ -42,7 +42,10 @@ from hbt.shared.ffmpeg_utils import (
     probe_media_info,
     run_ffmpeg_low_prio,
 )
-from hbt.viralls.broll import resolve_viralls_wikimedia_broll
+from hbt.viralls.broll import (
+    resolve_secondary_wikimedia_for_long_beats,
+    resolve_viralls_wikimedia_broll,
+)
 from hbt.viralls.effects import (
     KaraokePhrase,
     KaraokeWord,
@@ -1562,6 +1565,30 @@ def render_viralls(
     _notify(18.0, "Time-Lock", "Đang khóa nhịp Audio-Video Time Lock...")
     voice_durations = {bid: dur for bid, (_p, dur) in tts_res.items()}
     voice_wavs = {bid: p for bid, (p, _d) in tts_res.items()}
+    if allow_online_assets and any(
+        b.orig_audio_mode != "pause_listen" and (b.voice or "").strip() for b in project.beats
+    ):
+        try:
+            b_updated, extra_credits = resolve_secondary_wikimedia_for_long_beats(
+                project.beats,
+                voice_durations,
+                lib,
+                source_path=src_path,
+                shots=project.source.shots,
+                banned_shot_ids=project.source.banned_shot_ids,
+            )
+            if extra_credits:
+                merged_credits = list(project.wikimedia_credits or [])
+                seen_cr_urls = {(c.beat_id, c.url) for c in merged_credits}
+                for ec in extra_credits:
+                    if (ec.beat_id, ec.url) not in seen_cr_urls:
+                        merged_credits.append(ec)
+                        seen_cr_urls.add((ec.beat_id, ec.url))
+                project = project.model_copy(
+                    update={"beats": b_updated, "wikimedia_credits": merged_credits}
+                )
+        except Exception as exc:
+            logger.warning("Bổ sung ảnh Wikimedia cho beat dài thất bại (%s)", exc)
     plan = build_timelock_plan(
         project.beats,
         src_dur,

@@ -2094,6 +2094,7 @@ class JobManager:
         target_duration_preset: str = "standard_65s",
         bgm_track: str = "auto",
         director_model: str = "gemini-3.6-flash",
+        narrative_mode: str | None = None,
     ) -> Job:
         """Đưa job tạo dự án Viralls (Ingest + Vision Director) vào hàng đợi chung."""
         clean_url = (url or "").strip()
@@ -2131,6 +2132,7 @@ class JobManager:
             "target_duration_preset": target_duration_preset or "standard_65s",
             "bgm_track": (bgm_track or "auto").strip() or "auto",
             "director_model": (director_model or "gemini-3.6-flash").strip() or "gemini-3.6-flash",
+            "narrative_mode": (narrative_mode or "").strip() or None,
         }
         job._progress(
             3.0,
@@ -2154,6 +2156,7 @@ class JobManager:
             ScriptMeta,
             VirallsProject,
             VirallsStyle,
+            default_narrative_mode_for_tone,
         )
         from hbt.viralls.storage import save_viralls_project, viralls_project_dir
         from hbt.viralls.vision_director import generate_viralls_script
@@ -2174,6 +2177,12 @@ class JobManager:
         director_model = (
             str(opts.get("director_model") or DEFAULT_VIRALLS_DIRECTOR_MODEL).strip()
             or DEFAULT_VIRALLS_DIRECTOR_MODEL
+        )
+        raw_nmode = str(opts.get("narrative_mode") or "").strip().lower()
+        narrative_mode = (
+            raw_nmode
+            if raw_nmode in ("plot_twist_misdirect", "truth_decode")
+            else default_narrative_mode_for_tone(tone)
         )
         ws = self.storage.workspace_dir
         pdir = viralls_project_dir(ws, job.slug)
@@ -2211,6 +2220,7 @@ class JobManager:
                     eff_source,
                     tone=tone,
                     transcript=eff_transcript,
+                    narrative_mode=narrative_mode,  # type: ignore[arg-type]
                     contact_sheet_path=pdir / "contact_sheet.jpg",
                     context_notes=context_notes,
                     reference_urls=reference_urls,
@@ -2257,6 +2267,7 @@ class JobManager:
                         target_duration_preset=target_duration_preset,  # type: ignore[arg-type]
                         bgm_track=bgm_track,
                         director_model=director_model,  # type: ignore[arg-type]
+                        narrative_mode=narrative_mode,  # type: ignore[arg-type]
                     ),
                     beats=final_beats,
                     thumbnail=script_res.thumbnail,
@@ -2267,6 +2278,7 @@ class JobManager:
                         director_model_requested=director_model,
                         director_model_used=dir_used,
                         fallback_reason=script_res.fallback_reason,
+                        story_blueprint=script_res.story_blueprint,
                     ),
                 )
                 saved = save_viralls_project(ws, proj)

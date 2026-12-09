@@ -611,5 +611,12 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     expect((regenPayload as Record<string, unknown> | null)?.director_model).toBe(
       'gemini-3.5-flash-lite',
     );
+
+    const createNarrativeSel = screen.getByRole('combobox', { name: 'Luồng kịch bản' });
+    expect(createNarrativeSel).toHaveTextContent('Bẻ lái bật ngửa');
+    await user.click(createNarrativeSel);
+    await user.click(screen.getByRole('option', { name: 'Giải mã sự thật' }));
+    await user.click(screen.getByRole('button', { name: 'Phân tích & Tạo kịch bản' }));
+    expect((createPayload as Record<string, unknown> | null)?.narrative_mode).toBe('truth_decode');
   });
 });
