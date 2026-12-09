@@ -528,3 +528,61 @@ def test_v541_timelock_global_unique_cluster_lock_and_drops_silent_dead_beats() 
     used_cids = [c_map[sid] for sid in used_sids]
     assert len(used_sids) == len(set(used_sids))
     assert len(used_cids) == len(set(used_cids))
+
+
+def test_v55_timelock_hold_cap_and_wikimedia_bypass(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from hbt.viralls.timelock import MAX_VISUAL_HOLD_S, compute_max_visual_cluster_hold_s
+
+    wiki_img = tmp_path / "veyron_white.jpg"
+    Image.new("RGB", (800, 450), (220, 225, 235)).save(wiki_img)
+
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=3.2, mid=1.6, visual_cluster_id="C01"),
+        ShotInfo(shot_id="S02", start=3.2, end=6.4, mid=4.8, visual_cluster_id="C02"),
+        ShotInfo(shot_id="S03", start=6.4, end=10.0, mid=8.2, visual_cluster_id="C03"),
+    ]
+    beats = [
+        VirallsBeat(
+            id="b01",
+            beat_role="hook",
+            intensity=4,
+            shot_ids=["S01"],
+            src_start=0.0,
+            src_end=3.2,
+            voice="Lời thoại beat đầu rất dài hơn bốn giây rưỡi cần chia hai cảnh.",
+        ),
+        VirallsBeat(
+            id="b02",
+            beat_role="setup",
+            intensity=2,
+            src_start=3.2,
+            src_end=6.4,
+            voice="Ảnh tư liệu Wikimedia minh họa xe trắng.",
+            visual_source="wikimedia_photo",
+            broll_image_path=str(wiki_img),
+            broll_credit="Wikimedia",
+        ),
+        VirallsBeat(
+            id="b03",
+            beat_role="payoff",
+            intensity=3,
+            shot_ids=["S03"],
+            src_start=6.4,
+            src_end=10.0,
+            voice="Chốt lại.",
+        ),
+    ]
+    plan = build_timelock_plan(
+        beats,
+        source_duration_sec=10.0,
+        voice_durations={"b01": 5.6, "b02": 3.0, "b03": 2.0},
+        shots=shots,
+    )
+    assert plan.beats[0].shot_clips and len(plan.beats[0].shot_clips) >= 2
+    assert plan.beats[1].visual_source == "wikimedia_photo"
+    assert plan.beats[1].shot_ids == []
+    assert plan.beats[1].shot_clips == []
+    assert plan.beats[2].shot_ids == ["S03"]
+    assert compute_max_visual_cluster_hold_s(plan, shots) <= MAX_VISUAL_HOLD_S

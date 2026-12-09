@@ -1,4 +1,4 @@
-"""AI Vision Director: Contact Sheet có mốc giây, Gemini 3.1 Flash Lite & PacingGovernor."""
+"""AI Vision Director: 2-Pass Director (Gemini 3.6/3.5/3.1 fallback) & PacingGovernor."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import subprocess
 import tempfile
@@ -45,8 +46,9 @@ from hbt.viralls.ingest import (
     fetch_reference_snippets,
 )
 from hbt.viralls.models import (
+    DEFAULT_VIRALLS_DIRECTOR_MODEL,
     STRONG_IMPACT_FX,
-    VIRALLS_AI_MODEL,
+    VIRALLS_DIRECTOR_MODELS,
     BeatRole,
     CalloutRevealMode,
     ContactSheetMeta,
@@ -58,7 +60,9 @@ from hbt.viralls.models import (
     TargetDurationPreset,
     ThumbnailConfig,
     VirallsBeat,
+    VirallsDirectorModel,
     VirallsScriptResult,
+    VisualSource,
     pacing_budget_for_beats,
 )
 
@@ -947,6 +951,30 @@ def _enforce_shot_audit_and_zoom_lock(
         if not has_voice and audio_mode == "mute" and ev_mode != "sfx_evidence":
             continue
 
+        # Beat dùng ảnh thật Wikimedia Commons không chiếm dụng shot/cluster nguồn
+        if (
+            b.visual_source == "wikimedia_photo"
+            and (b.broll_query or b.broll_entity_en or b.broll_image_path)
+            and audio_mode != "pause_listen"
+        ):
+            fx_w: ImpactFx = b.impact_fx
+            if fx_w == "freeze_red_callout":
+                fx_w = "slow_push_in"
+            elif fx_w == "none":
+                fx_w = "slow_push_in"
+            out.append(
+                b.model_copy(
+                    update={
+                        "shot_ids": [],
+                        "focus_shot_id": None,
+                        "impact_fx": fx_w,
+                        "callout_text": None,
+                        "visual_source": "wikimedia_photo",
+                    }
+                )
+            )
+            continue
+
         def _is_shot_ok(sh_id: str, *, for_pause: bool = want_pause) -> bool:
             if sh_id not in shot_map or sh_id in banned_set or sh_id in used_ids:
                 return False
@@ -1018,6 +1046,28 @@ def _enforce_shot_audit_and_zoom_lock(
                     s for s in clean_shots if _is_shot_ok(s.shot_id.upper(), for_pause=want_pause)
                 ]
             if not avail:
+                max_wiki_slots = max(1, int(math.floor(len(beats) * 0.45)))
+                cur_wiki_slots = sum(1 for x in out if x.visual_source == "wikimedia_photo")
+                if (
+                    (b.broll_query or b.broll_entity_en)
+                    and cur_wiki_slots < max_wiki_slots
+                    and not want_pause
+                    and has_voice
+                ):
+                    out.append(
+                        b.model_copy(
+                            update={
+                                "shot_ids": [],
+                                "focus_shot_id": None,
+                                "impact_fx": "slow_push_in"
+                                if b.impact_fx in ("none", "freeze_red_callout")
+                                else b.impact_fx,
+                                "callout_text": None,
+                                "visual_source": "wikimedia_photo",
+                            }
+                        )
+                    )
+                    continue
                 # Hết shot/cluster độc nhất -> gộp lời vào beat trước, CẤM tái sử dụng cảnh cũ!
                 txt_add = (b.voice or "").strip()
                 if txt_add and out:
@@ -1182,6 +1232,16 @@ def sanitize_viralls_beats(
         raw_focus_shot = str(data.get("focus_shot_id") or "").strip().upper() or None
         focus_subject = " ".join(str(data.get("focus_subject") or "").split()).strip()
         visual_match = " ".join(str(data.get("visual_match") or "").split()).strip()
+        vsrc_raw = str(data.get("visual_source") or "source_video").strip().lower()
+        visual_source: VisualSource = (
+            "wikimedia_photo" if vsrc_raw == "wikimedia_photo" else "source_video"
+        )
+        visual_intent = " ".join(str(data.get("visual_intent") or "").split()).strip()
+        broll_entity_en = " ".join(str(data.get("broll_entity_en") or "").split()).strip()
+        broll_query = " ".join(str(data.get("broll_query") or "").split()).strip()
+        broll_image_path = str(data.get("broll_image_path") or "").strip() or None
+        broll_credit = " ".join(str(data.get("broll_credit") or "").split()).strip()
+        broll_url = str(data.get("broll_url") or "").strip()
         ev_raw = str(data.get("evidence_mode") or "none").strip().lower()
         ev_mode: EvidenceMode = (
             ev_raw if ev_raw in _VALID_EVIDENCE_MODES else "none"  # type: ignore[assignment]
@@ -1219,6 +1279,13 @@ def sanitize_viralls_beats(
                 focus_subject=focus_subject,
                 visual_match=visual_match,
                 evidence_mode=ev_mode,
+                visual_source=visual_source,
+                visual_intent=visual_intent,
+                broll_entity_en=broll_entity_en,
+                broll_query=broll_query,
+                broll_image_path=broll_image_path,
+                broll_credit=broll_credit,
+                broll_url=broll_url,
             )
         )
 
@@ -1478,15 +1545,76 @@ def _offline_fallback_script(
     }
 
 
-def _resolve_viralls_gemini_key(api_key: str | None = None) -> str:
+def resolve_viralls_director_model(requested: str | None = None) -> list[str]:
+    """Trả về chuỗi model Viralls Director (3.6 -> 3.5 -> 3.1, cấm hạ về Gemini 2.x)."""
+    clean = str(requested or "").strip()
+    while clean.startswith("models/"):
+        clean = clean[len("models/") :].strip()
+    if clean not in VIRALLS_DIRECTOR_MODELS:
+        clean = DEFAULT_VIRALLS_DIRECTOR_MODEL
+    idx = VIRALLS_DIRECTOR_MODELS.index(clean)
+    return list(VIRALLS_DIRECTOR_MODELS[idx:])
+
+
+def _split_api_key_items(raw: Any) -> list[str]:
+    if isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw]
+    else:
+        items = re.split(r"[\s,;]+", str(raw or "").strip())
+    return [item for item in items if item]
+
+
+def _resolve_viralls_gemini_key_pool(
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+) -> list[str]:
+    """Gom pool GEMINI API key hợp lệ từ tham số, env, `.env` và `settings/app.json`."""
+    candidates: list[str] = []
+    if api_key is not None:
+        candidates.extend(_split_api_key_items(api_key))
+        # Khi test/caller truyền tường minh 1 chuỗi key không hợp lệ -> không rò rỉ sang .env thật
+        if not any(is_valid_gemini_api_key(c) for c in candidates):
+            return []
+    else:
+        loaded = load_gemini_api_key()
+        if loaded:
+            candidates.append(loaded)
+        env_map = _read_env_file(REPO_ROOT / ".env")
+        for source_map in (os.environ, env_map):
+            for k_name in ("GEMINI_API_KEYS", "GEMINI_API_KEY"):
+                candidates.extend(_split_api_key_items(source_map.get(k_name, "")))
+            for idx in range(1, 10):
+                candidates.extend(_split_api_key_items(source_map.get(f"GEMINI_API_KEY_{idx}", "")))
+        if workspace_dir is not None:
+            app_json = Path(workspace_dir) / "settings" / "app.json"
+            if app_json.is_file():
+                try:
+                    raw_cfg = json.loads(app_json.read_text(encoding="utf-8"))
+                    if isinstance(raw_cfg, dict):
+                        candidates.extend(_split_api_key_items(raw_cfg.get("gemini_api_keys")))
+                        candidates.extend(_split_api_key_items(raw_cfg.get("gemini_api_key")))
+                except Exception:
+                    pass
+
+    seen: set[str] = set()
+    pool: list[str] = []
+    for cand in candidates:
+        clean = cand.strip().strip('"').strip("'")
+        if clean and clean not in seen and is_valid_gemini_api_key(clean):
+            seen.add(clean)
+            pool.append(clean)
+    return pool
+
+
+def _resolve_viralls_gemini_key(
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+) -> str:
+    pool = _resolve_viralls_gemini_key_pool(api_key=api_key, workspace_dir=workspace_dir)
+    if pool:
+        return pool[0]
     direct = (api_key or "").strip()
-    if direct:
-        return direct
-    loaded = load_gemini_api_key()
-    if is_valid_gemini_api_key(loaded):
-        return loaded
-    env_fallback = _read_env_file(REPO_ROOT / ".env").get("GEMINI_API_KEY", "").strip()
-    return env_fallback or loaded
+    return direct
 
 
 def _encode_contact_sheet_b64(contact_sheet_path: Path) -> str:
@@ -1508,45 +1636,295 @@ def _encode_contact_sheet_b64(contact_sheet_path: Path) -> str:
         return base64.b64encode(raw).decode("ascii")
 
 
-def _call_gemini_vision_director(
-    contact_sheet_path: Path,
-    source_meta: SourceMeta,
-    duration_sec: float,
-    tone: str,
-    transcript: str,
+def _post_gemini_with_fallback(
+    payload: dict[str, Any],
     *,
-    extra_sheet_paths: Sequence[Path] = (),
-    shots: Sequence[ShotInfo] = (),
-    context_notes: str = "",
-    reference_snippets: str = "",
-    callout_reveal_mode: CalloutRevealMode = "off",
-    target_duration_preset: TargetDurationPreset = "standard_65s",
-    extra_feedback: str = "",
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
     api_key: str | None = None,
+    workspace_dir: Path | None = None,
     transport: httpx.BaseTransport | None = None,
-) -> dict[str, Any]:
-    """Gửi Multimodal Vision lên `gemini-3.1-flash-lite` (kèm audit từng shot & Zoom Lock)."""
-    key = _resolve_viralls_gemini_key(api_key)
-    if not is_valid_gemini_api_key(key):
+    timeout: float = 60.0,
+) -> tuple[dict[str, Any], str]:
+    """Xoay vòng hết pool API key trên từng model trước khi trượt bậc 3.6 -> 3.5 -> 3.1."""
+    key_pool = _resolve_viralls_gemini_key_pool(api_key=api_key, workspace_dir=workspace_dir)
+    if not key_pool:
         raise GeminiClientError(
             "Chưa cấu hình hoặc GEMINI_API_KEY không hợp lệ trong .env.",
             status_code=401,
             reason="invalid_or_missing_api_key",
         )
 
-    sheet_paths = [contact_sheet_path, *[p for p in extra_sheet_paths if Path(p).is_file()]]
-    sheet_b64_list = [_encode_contact_sheet_b64(Path(p)) for p in sheet_paths]
+    models_ladder = resolve_viralls_director_model(director_model)
+    last_exc: Exception | None = None
+
+    with httpx.Client(timeout=timeout, transport=transport) as client:
+        for model_id in models_ladder:
+            url = build_gemini_url(model_id)
+            for key_idx, key in enumerate(key_pool):
+                headers = build_gemini_headers(key)
+                for attempt in range(2):
+                    try:
+                        resp = client.post(url, json=payload, headers=headers)
+                    except (httpx.TimeoutException, httpx.RequestError) as exc:
+                        last_exc = GeminiClientError(
+                            f"Lỗi kết nối/timeout Gemini ({model_id}, "
+                            f"{exc.__class__.__name__}: {exc})",
+                            reason="network_error",
+                        )
+                        if attempt == 0:
+                            time.sleep(0.5)
+                            continue
+                        break
+
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        last_exc = GeminiClientError(
+                            f"Gemini ({model_id}) trả HTTP {resp.status_code}: {resp.text[:200]}",
+                            status_code=resp.status_code,
+                            reason="rate_limited" if resp.status_code == 429 else "http_error",
+                        )
+                        if resp.status_code != 429 and attempt == 0:
+                            time.sleep(0.5)
+                            continue
+                        # 429 hoặc lỗi server lặp lại -> xoay sang key kế tiếp trong pool
+                        logger.warning(
+                            "Gemini %s HTTP %s ở key #%d/%d — chuyển key/bậc kế",
+                            model_id,
+                            resp.status_code,
+                            key_idx + 1,
+                            len(key_pool),
+                        )
+                        break
+
+                    if resp.status_code in (400, 401, 403, 404):
+                        last_exc = GeminiClientError(
+                            f"Gemini ({model_id}) từ chối HTTP {resp.status_code}: "
+                            f"{resp.text[:220]}",
+                            status_code=resp.status_code,
+                            reason="model_or_key_unavailable",
+                        )
+                        logger.warning(
+                            "Gemini %s HTTP %s ở key #%d/%d — chuyển key/bậc kế",
+                            model_id,
+                            resp.status_code,
+                            key_idx + 1,
+                            len(key_pool),
+                        )
+                        break
+
+                    if resp.status_code >= 400:
+                        last_exc = GeminiClientError(
+                            f"Gemini ({model_id}) trả HTTP {resp.status_code}: {resp.text[:240]}",
+                            status_code=resp.status_code,
+                            reason="http_error",
+                        )
+                        break
+
+                    try:
+                        data = resp.json()
+                        candidates = data.get("candidates") or []
+                        parts = (
+                            candidates[0].get("content", {}).get("parts", []) if candidates else []
+                        )
+                        raw_text = "".join(str(p.get("text", "")) for p in parts).strip()
+                        if not raw_text:
+                            raise GeminiClientError(
+                                f"Gemini ({model_id}) không trả nội dung văn bản",
+                                reason="invalid_response",
+                            )
+                        parsed = json.loads(_extract_json_text(raw_text))
+                        if (
+                            isinstance(parsed, list)
+                            and len(parsed) == 1
+                            and isinstance(parsed[0], dict)
+                        ):
+                            parsed = parsed[0]
+                        if not isinstance(parsed, dict):
+                            raise GeminiClientError(
+                                f"Gemini ({model_id}) không trả JSON object",
+                                reason="invalid_response",
+                            )
+                        return parsed, model_id
+                    except (GeminiClientError, json.JSONDecodeError, ValueError) as exc:
+                        last_exc = (
+                            exc
+                            if isinstance(exc, GeminiClientError)
+                            else GeminiClientError(
+                                f"Gemini ({model_id}) trả JSON lỗi ({exc})",
+                                reason="invalid_response",
+                            )
+                        )
+                        if attempt == 0:
+                            time.sleep(0.5)
+                            continue
+                        break
+
+    assert last_exc is not None
+    raise last_exc
+
+
+def _filter_chapter_transcript(transcript: str) -> str:
+    """Lọc bỏ dòng B-ROLL chương lạ để Pha 1 chỉ kể sâu đúng 1 câu chuyện."""
+    if not transcript.strip():
+        return ""
+    kept = [ln for ln in transcript.splitlines() if "[B-ROLL" not in ln.upper()]
+    return "\n".join(kept).strip()
+
+
+def _pass1_write_narrative_script(
+    source_meta: SourceMeta,
+    duration_sec: float,
+    tone: str,
+    transcript: str,
+    *,
+    context_notes: str = "",
+    reference_snippets: str = "",
+    callout_reveal_mode: CalloutRevealMode = "off",
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    extra_feedback: str = "",
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Pha 1 (Text-only): Biên kịch kể chuyện liền mạch 3 hồi kèm cầu nối & ý định hình ảnh."""
     tone_guide = _TONE_GUIDES.get(tone, _TONE_GUIDES["shock_twist"])
     preset_cfg = DURATION_PRESET_CONFIG.get(
         target_duration_preset, DURATION_PRESET_CONFIG["standard_65s"]
     )
+    story_chapter = (source_meta.selected_story_chapter or "").strip()
+    clean_transcript = _filter_chapter_transcript(transcript) or transcript
     seg_lines = [
         f"- [{s.local_start:.1f}s..{s.local_end:.1f}s] "
         f"(gốc {_fmt_orig_mmss(s.orig_start)}–{_fmt_orig_mmss(s.orig_end)}) "
         f"{s.chapter_title or s.reason}".strip()
         for s in (source_meta.selected_segments or [])
+        if not s.is_broll_supplement
     ]
     seg_map_txt = "\n".join(seg_lines) if seg_lines else "(video nguồn đơn 1 khúc)"
+    climax_txt = (
+        "\n".join(f"- {f}" for f in (source_meta.climax_facts or []))
+        if source_meta.climax_facts
+        else "(đọc kỹ đoạn cuối transcript để lấy con số & sự kiện kết cục thật)"
+    )
+
+    prompt = (
+        "Bạn là Biên kịch trưởng (Pha 1/2) cho kênh YouTube Shorts / Reels tiếng Việt "
+        "Hay Biết Tuốt (HBT).\n"
+        "Nhiệm vụ: CHỈ tập trung viết kịch bản kể chuyện **tự nhiên, liền mạch như YouTuber thật** "
+        "— chưa cần chọn mã shot.\n\n"
+        f"- Tiêu đề video gốc: {source_meta.original_title or 'Không rõ'}\n"
+        f"- Chương trọng tâm duy nhất: `{story_chapter or 'Toàn clip'}`\n"
+        f"- Thời lượng nguồn cục bộ: {duration_sec:.2f}s\n"
+        f"- Gói thời lượng `{target_duration_preset}`: **{preset_cfg['min_beats']}–"
+        f"{preset_cfg['max_beats']} beats**, mục tiêu **{preset_cfg['target_words']} từ** "
+        f"(**{preset_cfg['target_sec']}s**).\n"
+        f"- Giọng điệu ({tone}): {tone_guide}\n"
+        f"- Phân đoạn chương đã trích:\n{seg_map_txt}\n"
+        f"- Chi tiết đắt giá (`CLIMAX_FACTS`):\n{climax_txt}\n"
+        f"- Transcript gốc của đúng chương này:\n"
+        f"{clean_transcript[:6500] if clean_transcript else '(không có)'}\n"
+        f"- Ghi chú sự thật:\n"
+        f"{context_notes.strip()[:1200] if context_notes.strip() else '(không có)'}\n"
+        f"- Tham khảo bổ sung:\n"
+        f"{reference_snippets.strip()[:1200] if reference_snippets.strip() else '(không có)'}\n\n"
+        "LUẬT BIÊN KỊCH PHA 1 (BẮT BUỘC):\n"
+        + (
+            f"1. **KHÓA 1 CÂU CHUYỆN DUY NHẤT (`{story_chapter}`):** Toàn bộ beat CHỈ kể sâu "
+            f"câu chuyện trong chương `{story_chapter}`, tuyệt đối không nhảy sang chương khác.\n"
+            if story_chapter
+            else "1. **KHÓA 1 CÂU CHUYỆN DUY NHẤT:** Toàn bộ beat CHỈ kể sâu 1 câu chuyện "
+            "thống nhất, tuyệt đối không nhảy sang chủ đề khác.\n"
+        )
+        + "2. **MẠCH NỐI LIỀN LẠC (CẤM CỤT Ý / GẠCH ĐẦU DÒNG):**\n"
+        "   - Từ beat thứ 2 trở đi, BẮT BUỘC mở câu bằng **cầu nối ngữ nghĩa trực tiếp** nối từ "
+        "beat ngay trước đó (ví dụ: *'Chưa dừng lại ở đó...'*, "
+        "*'Thế nhưng bất ngờ nằm ở...'*, *'Trái ngược hoàn toàn...'*, "
+        "*'Mãi đến năm...'*, *'Để biến ý tưởng điên rồ ấy thành thật...'*).\n"
+        "   - Mỗi beat là **1 câu kể trọn ý 11–16 từ** (~2.6–4.0s khi đọc), tự nhiên như người "
+        "thật đang trò chuyện, CẤM văn mẫu sáo rỗng, CẤM từ khóa kỹ thuật (`myth_reveal`...).\n"
+        "3. **BỐ CỤC 3 HỒI CHUẨN:**\n"
+        "   - **Hồi 1 (`hook`, `setup`, 12–18%):** 2 beat — mở câu hỏi/nghịch lý "
+        "khớp thẳng `headline_text`.\n"
+        "   - **Hồi 2 (`build`, `tension`, `evidence`, 42–50%):** diễn tiến nhân quả mượt mà "
+        "(chủ nhân, biến cố đổi màu/sở hữu, bối cảnh so sánh).\n"
+        f"   - **Hồi 3 (`twist`, `impact`, `payoff`, `outro`, 30–38%):** tối thiểu "
+        f"**{preset_cfg['min_act3_beats']} beat** nêu thẳng cú lật/thành quả từ `CLIMAX_FACTS` "
+        "và **chốt thẳng câu trả lời cho câu hỏi ở `headline_text`**.\n"
+        "4. **Ý ĐỊNH HÌNH ẢNH (`visual_intent` + `broll_entity_en` + `broll_query`):**\n"
+        "   - Với MỖI beat, ghi rõ `visual_intent` (ngoài đời thật khán giả cần thấy cảnh/vật gì "
+        "ngay lúc câu này vang lên).\n"
+        "   - Luôn điền sẵn `broll_entity_en` (tên thực thể chính tiếng Anh, "
+        "vd `'Bugatti Veyron'`) và `broll_query` (truy vấn ảnh chụp thật Wikimedia cụ thể bằng "
+        "tiếng Anh, vd `'Bugatti Veyron red black'`, `'Bugatti Veyron white'`, "
+        "`'Bugatti Chiron'`) để Pha 2 dùng nếu video gốc thiếu hình khớp.\n"
+        f"5. PacingGovernor (chế độ `{callout_reveal_mode}`): tối đa "
+        f"{preset_cfg['max_intensity_5']} beat `intensity == 5`, "
+        + (
+            "tối đa 1 beat `freeze_red_callout` (chỉ đặt nếu thật sự có vật chứng cụ thể)."
+            if callout_reveal_mode != "off"
+            else "KHÔNG dùng `freeze_red_callout` "
+            "(chỉ dùng `none`, `slow_push_in`, `punch_zoom_shake`, `slow_mo_twist`)."
+        )
+        + "\n6. Trả về đúng JSON object:\n"
+        "{\n"
+        '  "headline_text": "TIÊU ĐỀ IN HOA NGẮN GỌN <= 55 KÝ TỰ",\n'
+        '  "thumbnail_hook": "2-5 TỪ CLICKBAIT SẠCH",\n'
+        '  "hero_beat_id": "b04",\n'
+        '  "beats": [\n'
+        "    {\n"
+        '      "id": "b01",\n'
+        '      "beat_role": '
+        '"hook|setup|build|tension|evidence|impact|twist|payoff|reaction|outro",\n'
+        '      "intensity": 1..5,\n'
+        '      "voice": "Câu kể tiếng Việt liền mạch có cầu nối từ beat trước",\n'
+        '      "visual_intent": "Cảnh cần thấy ngoài đời thật cho beat này",\n'
+        '      "broll_entity_en": "Bugatti Veyron",\n'
+        '      "broll_query": "Bugatti Veyron white",\n'
+        '      "impact_fx": '
+        '"none|slow_push_in|punch_zoom_shake|freeze_red_callout|slow_mo_twist",\n'
+        '      "sfx_query": null\n'
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
+    prompt_text = (
+        prompt if not extra_feedback else f"{prompt}\n\nLƯU Ý SỬA LẠI NGAY:\n{extra_feedback}"
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+        "generationConfig": {
+            "temperature": 0.4,
+            "responseMimeType": "application/json",
+        },
+    }
+    return _post_gemini_with_fallback(
+        payload,
+        director_model=director_model,
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+        timeout=55.0,
+    )
+
+
+def _pass2_cast_visuals_to_beats(
+    pass1_script: dict[str, Any],
+    contact_sheet_path: Path,
+    source_meta: SourceMeta,
+    duration_sec: float,
+    *,
+    extra_sheet_paths: Sequence[Path] = (),
+    shots: Sequence[ShotInfo] = (),
+    callout_reveal_mode: CalloutRevealMode = "off",
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Pha 2 (Vision + Shot Transcript): Khớp từng beat vào shot nguồn 100% hoặc Wikimedia photo."""
+    sheet_paths = [contact_sheet_path, *[p for p in extra_sheet_paths if Path(p).is_file()]]
+    sheet_b64_list = [_encode_contact_sheet_b64(Path(p)) for p in sheet_paths]
+
     shot_lines = []
     for s in shots:
         audio_part = (
@@ -1562,241 +1940,262 @@ def _call_gemini_vision_director(
             f"(dài {s.end - s.start:.2f}s){cluster_part}{tr_part}{audio_part}]"
         )
     shot_manifest = "\n".join(shot_lines) if shot_lines else "(không tách shot)"
-    story_chapter = (source_meta.selected_story_chapter or "").strip()
-    story_lock_rule = (
-        f"0. **KHÓA 1 CÂU CHUYỆN DUY NHẤT (`{story_chapter}`):** Toàn bộ kịch bản CHỈ kể sâu "
-        f"1 câu chuyện thống nhất thuộc chương `{story_chapter}` — CẤM nhảy cóc sang các chủ đề "
-        "khác nhau thành nồi lẩu Listicle!\n"
-        if story_chapter
-        else ""
-    )
-    climax_txt = (
-        "\n".join(f"- {f}" for f in (source_meta.climax_facts or []))
-        if source_meta.climax_facts
-        else "(chưa trích trước — hãy đọc kỹ cuối transcript)"
-    )
 
-    if callout_reveal_mode == "tease_then_reveal":
-        callout_guide = (
-            "CHIẾN LƯỢC VÒNG KHOANH ĐỎ (`tease_then_reveal`):\n"
-            "- Ở nửa đầu/giữa video (beat `hook` hoặc `build`): chỉ đặt TỐI ĐA 1–2 beat "
-            '`impact_fx: "freeze_red_callout"` với `"callout_text": ""` (VÒNG TRÒN ĐỎ TRƠN) '
-            "CHỈ KHI trong ĐÚNG 1 `shot_ids` đó thấy rõ vật chứng khớp lời đọc "
-            "(vết dầu tràn, bảng lỗi phanh, thông số, logo...) và ghi rõ `focus_shot_id`, "
-            "`focus_subject`, `focus_xy` ĐÚNG tọa độ `[x, y]`.\n"
-            "- Ở 2 beat CUỐI (`twist` / `payoff`): BẮT BUỘC nêu thẳng tối thiểu 2 sự cố "
-            "và con số cụ thể từ `CLIMAX_FACTS` — CẤM kết bài chung chung!"
-        )
-    elif callout_reveal_mode == "direct_highlight":
-        callout_guide = (
-            "CHIẾN LƯỢC VÒNG KHOANH ĐỎ (`direct_highlight`):\n"
-            '- Đặt `impact_fx: "freeze_red_callout"` với `"callout_text": ""` '
-            "tại đúng 1 `shot_id` bằng chứng rõ nhất, "
-            "ghi rõ `focus_shot_id`, `focus_subject`, `focus_xy`."
-        )
-    else:
-        callout_guide = (
-            "CHIẾN LƯỢC KHUNG HÌNH (`off`): "
-            "KHÔNG dùng `freeze_red_callout`; chỉ dùng `slow_push_in`, `punch_zoom_shake` "
-            "hoặc `slow_mo_twist` khi thỏa mãn Single-Shot Zoom Lock."
-        )
+    pass1_beats = pass1_script.get("beats") or []
+    compact_beats = [
+        {
+            "id": str(b.get("id") or f"b{i + 1:02d}"),
+            "beat_role": b.get("beat_role", "build"),
+            "voice": b.get("voice", ""),
+            "visual_intent": b.get("visual_intent", ""),
+            "broll_entity_en": b.get("broll_entity_en", ""),
+            "broll_query": b.get("broll_query", ""),
+        }
+        for i, b in enumerate(pass1_beats)
+        if isinstance(b, dict)
+    ]
+    n_beats = len(compact_beats)
+    max_wiki = max(1, int(math.floor(n_beats * 0.45))) if n_beats else 0
 
     prompt = (
-        "Bạn là AI Vision Director cho kênh video ngắn tiếng Việt Hay Biết Tuốt (HBT).\n"
-        "Ảnh đính kèm là danh sách KHUNG GIỮA CỦA TỪNG SHOT thực tế trong `source.mp4` "
-        "(mỗi ô có nhãn `[Sxx · start-end]` màu vàng góc trên-trái).\n"
-        f"- Tiêu đề gốc: {source_meta.original_title or 'Không rõ'}\n"
-        f"- Kênh gốc: {source_meta.channel_name or source_meta.channel_handle or 'Không rõ'}\n"
-        f"- Thời lượng file `source.mp4` cục bộ: {duration_sec:.2f} giây.\n"
-        f"- Gói thời lượng mục tiêu (`{target_duration_preset}`): **{preset_cfg['min_beats']}–"
-        f"{preset_cfg['max_beats']} beats**, tổng độ dài video xuất **{preset_cfg['target_sec']} "
-        f"giây** (~**{preset_cfg['target_words']} từ tiếng Việt**).\n"
-        f"- Giọng điệu ({tone}): {tone_guide}\n"
-        f"- Danh sách toàn bộ SHOT trong `source.mp4`:\n{shot_manifest}\n"
-        f"- Bản đồ phân đoạn ghép từ gốc:\n{seg_map_txt}\n"
-        f"- SỰ CỐ CAO TRÀO THỰC TẾ (`CLIMAX_FACTS`):\n{climax_txt}\n"
-        f"- Lời thoại / Transcript nguồn:\n{transcript[:5500] if transcript else '(không có)'}\n"
-        f"- Ghi chú sự thật / Ngữ cảnh:\n"
-        f"{context_notes.strip()[:1200] if context_notes.strip() else '(không có)'}\n"
-        f"- Thông tin link tham khảo:\n"
-        f"{reference_snippets.strip()[:1200] if reference_snippets.strip() else '(không có)'}\n\n"
-        f"{callout_guide}\n\n"
-        "LUẬT CỨNG BẮT BUỘC (VI PHẠM SẼ BỊ TỪ CHỐI):\n"
-        + story_lock_rule
-        + "1. AUDIT SHOT CẤM (`banned_shot_ids`): Soi TẤT CẢ các ô `[Sxx]` trên MỌI trang ảnh!\n"
-        "   - CHỈ gắn cờ cấm (`banned_shot_ids`) cho: (a) TẤT CẢ các ô quay host / YouTuber "
-        "phòng thu ngồi bình luận trước micro hoặc kệ đồ trên video tổng hợp dài (kể cả nếu nhãn "
-        "`AUDIO:` ghi `clean_quote` — vẫn CẤM tuyệt đối nếu thấy mặt host ngồi phòng thu!), HOẶC "
-        "(b) khung chuyển cảnh đen/trắng/đơn sắc rác không có nội dung.\n"
-        "   - CẤM TUYỆT ĐỐI gắn cờ cấm cho nhân vật chính đang diễn ra câu chuyện trong clip "
-        "(người tham gia thử thách, nhân vật phỏng vấn, người đang ăn uống/nói chuyện/"
-        "tương tác trên clip ngắn TikTok/Shorts/Reels).\n"
-        "   - Nếu clip ngắn chỉ có nhân vật câu chuyện và không có host phòng thu -> đặt "
-        '`"banned_shot_ids": []` (tuyệt đối không cấm quá 50% tổng số shot).\n'
-        "2. PHÂN BỔ ĐỀU & CHỐNG LẶP CẢNH (GLOBAL UNIQUE SHOT & CLUSTER): Rải đều beat đi qua "
-        "ĐỦ MỌI phân đoạn sạch (gồm cả phân đoạn B-roll nếu có), CẤM dồn hết vào 15s đầu! "
-        "Mỗi `shot_id` VÀ mỗi `CLUSTER:Cxx` CHỈ ĐƯỢC DÙNG TỐI ĐA 1 LẦN trong cả kịch bản; "
-        "TUYỆT ĐỐI KHÔNG chọn nhiều shot cùng `CLUSTER:Cxx` và KHÔNG dùng `shot_ids` trong "
-        "`banned_shot_ids`.\n"
-        "3. KHÓA ZOOM 1 SHOT (`Single-Shot Zoom Lock`):\n"
-        "   - Chỉ đặt `impact_fx != 'none'` (`slow_push_in`, `punch_zoom_shake`, "
-        "`freeze_red_callout`, `slow_mo_twist`) khi beat dùng **1 shot duy nhất** "
-        "(`len(shot_ids) == 1`) có độ dài **(dài >= 2.80s)** (`end - start >= 2.8s`, "
-        "HOẶC >= 2.2s với `freeze_red_callout`), `focus_shot_id == shot_ids[0]`, "
-        "`focus_subject` mô tả VẬT THỂ BẰNG CHỨNG CỤ THỂ nhìn thấy rõ kèm `focus_xy` chính xác, "
-        "VÀ lời đọc beat đó viết THẬT GỌN **8–12 từ** (KHÔNG gộp 2 sự cố hay nhiều số km/h "
-        "vào cùng 1 beat zoom để lời đọc ~3.2–4.2s vừa khít trong 1 shot)!\n"
-        "   - Nếu beat dùng >= 2 shot HOẶC chọn shot ngắn < 2.2s -> BẮT BUỘC `impact_fx: 'none'`.\n"
-        f"4. KHÓA BỐ CỤC 3 HỒI & KẾT CỤC THẬT (TỶ LỆ BẮT BUỘC):\n"
-        f"   - **Hồi 1 (`hook`, `setup`, 12%–20%):** 1–2 beat, đặt đúng 1 câu hỏi/xung đột "
-        f"khớp trực tiếp `headline_text`.\n"
-        f"   - **Hồi 2 (`build`, `tension`, `evidence`, 42%–52%):** đi đúng mạch nhân quả/"
-        f"thời gian, KHÔNG liệt kê lan man.\n"
-        f"   - **Hồi 3 (`twist`, `impact`, `payoff`, 28%–38%):** BẮT BUỘC tối thiểu "
-        f"**{preset_cfg['min_act3_beats']} beat riêng biệt**\n"
-        f"     (nguyên nhân cụ thể → bằng chứng/hậu quả thật từ `CLIMAX_FACTS` → câu chốt "
-        f"trả lời thẳng tiêu đề),\n"
-        f"     CẤM nén kết bài thành 1–2 câu cụt ngủn ở 10 giây cuối!\n"
-        + (
-            "   - **LUẬT `short_30s` 1 TRỌNG TÂM CỨNG:** CHỈ khai thác đúng 1 lát cắt/"
-            "sự kiện đắt giá nhất\n"
-            "     (không kể lịch sử nhiều năm), mỗi beat tối đa 14–18 từ để tổng <= 35s!\n"
-            if target_duration_preset == "short_30s"
-            else ""
-        )
-        + "5. NHỊP DẪN CHỨNG ÂM THANH (`evidence` / `pause_listen`):\n"
-        + "   - CHỈ được đặt `orig_audio_mode: 'pause_listen'` lên shot mang nhãn "
-        "`[AUDIO: clean_action ...]` (âm thanh cơ khí/động cơ/hành động sạch 100%, "
-        "tuyệt đối KHÔNG có lời người nói).\n"
-        + "   - **CẤM TUYỆT ĐỐI** bật `pause_listen` lên shot `host_speech` hoặc `clean_quote`.\n"
-        + "   - Nếu 0 có shot `clean_action`, có thể đặt 1 beat `beat_role: 'evidence'`, "
-        "`evidence_mode: 'sfx_evidence'`, `orig_audio_mode: 'mute'`, `voice: ''`.\n"
-        + f"6. **LUẬT KHỚP HÌNH 1-1 THEO TRANSCRIPT & SHOT (>= 2.2s/shot):** Chia thành "
-        f"**{preset_cfg['min_beats']}–{preset_cfg['max_beats']} beats**, mỗi beat 1 câu ngắn "
-        f"11–16 từ để đạt **{preset_cfg['target_words']} từ** (**{preset_cfg['target_sec']}s**).\n"
-        "   - ĐỌC KỸ cả ảnh ô `[Sxx]` lẫn dòng `GỐC ĐANG NÓI:` của từng shot!\n"
-        "   - CẤM TUYỆT ĐỐI dùng shot quay chủ thể A (vd cầu thủ Ronaldo, robot hàn nhà máy, "
-        "người đi bộ sa mạc) để minh họa cho lời thoại về chủ thể B (vd chủ xe Việt Nam, "
-        "bản chế thủ công, chìa khóa tốc độ). Nếu không có shot khớp chủ thể -> chọn shot "
-        "cận cảnh xe/động cơ sạch đúng mạch!\n"
-        "   - Ưu tiên shot dài `>= 2.2s`, tránh cắt nháy `< 1.4s`; điền `visual_match` "
-        "mô tả đúng hình nhìn thấy trong `shot_ids`.\n"
-        + '7. Beat có lời đọc đặt `orig_audio_mode: "mute"`. SFX chỉ đặt trên beat '
-        "`intensity >= 4`\n"
-        '   và `impact_fx != "none"` (hoặc beat `sfx_evidence`), CHỈ dùng `"deep bass drop"`, '
-        '"whoosh",\n'
-        '   "cinematic hit", "riser", "engine rev" (CẤM comedy/cartoon/laugh/horn).\n'
-        "8. CẤM văn mẫu sáo rỗng & CẤM enum (`myth_reveal`...).\n"
-        f"9. PacingGovernor: tối đa {preset_cfg['max_intensity_5']} beat `intensity == 5`, "
-        f'tối đa {preset_cfg["max_freeze"]} beat `freeze_red_callout`, `callout_text` để `""`.\n'
-        "10. Trả về đúng JSON object:\n"
+        "Bạn là Đạo diễn Hình ảnh (Pha 2/2) cho kênh Hay Biết Tuốt.\n"
+        "Ảnh đính kèm là Contact Sheet các khung giữa `[Sxx · start-end]` của từng shot trong "
+        f"`source.mp4` (thời lượng {duration_sec:.2f}s).\n\n"
+        f"- Danh sách SHOT trong `source.mp4`:\n{shot_manifest}\n\n"
+        f"- Danh sách BEAT đã viết mượt từ Pha 1 (GIỮ NGUYÊN THỨ TỰ & LỜI THOẠI):\n"
+        f"{json.dumps(compact_beats, ensure_ascii=False, indent=2)}\n\n"
+        "LUẬT KHỚP CẢNH & HYBRID B-ROLL WIKIMEDIA (BẮT BUỘC):\n"
+        "1. AUDIT SHOT CẤM (`banned_shot_ids`): Gắn cờ cấm MỌI shot quay host phòng thu ngồi "
+        "trước micro hoặc slide nền trắng logo / chuyển cảnh đen rỗng "
+        "(tuyệt đối không cấm quá 50% tổng số shot).\n"
+        "2. QUYẾT ĐỊNH `visual_source` CHO TỪNG BEAT "
+        "(`source_video` vs `wikimedia_photo`):\n"
+        "   - **Chọn `'source_video'` + 1 `shot_ids` sạch chưa dùng** KHI VÀ CHỈ KHI ảnh "
+        "trong `[Sxx]` VÀ dòng `GỐC ĐANG NÓI:` KHỚP **100% ĐÚNG CHỦ THỂ** với `voice` & "
+        "`visual_intent` của beat (vd đang kể Nhết TV đắp đất sét/làm khung thép/chạy xe chế -> "
+        "phải chọn đúng shot đất sét/khung thép/xe chế).\n"
+        "   - **Chọn `'wikimedia_photo'` + `broll_entity_en` + `broll_query` tiếng Anh** KHI:\n"
+        "     (a) Video gốc KHÔNG có cảnh quay đúng chủ thể đó (vd nhắc xe Veyron đen-đỏ, "
+        "sơn trắng 2018, Bugatti Chiron tại Campuchia mà nguồn chỉ quay 1 cảnh lặp lại "
+        "hoặc cảnh khác), HOẶC\n"
+        "     (b) Để chống đứng lì 1 cảnh/cùng 1 góc xe quá 4.5s ở các beat đầu (`b01..b03`).\n"
+        f"   - Giới hạn: giữ tổng số beat `wikimedia_photo` từ **2 đến {max_wiki} beat** "
+        "(tối đa 45% tổng số beat) để footage thật từ video gốc vẫn là xương sống (>= 55%).\n"
+        "3. **CẤM TUYỆT ĐỐI LẤY NHẦM CHỦ THỂ B ĐẮP CHO CHỦ THỂ A:**\n"
+        "   - Cấm lấy cảnh xưởng Nhết TV đắp cho đoạn nói xe Minh Nhựa / ông Vũ.\n"
+        "   - Cấm lấy cảnh nhà máy Pháp / logo chung đắp cho thành phẩm xe chế Việt Nam.\n"
+        "4. **CHỐNG LẶP SHOT & CLUSTER:** Mỗi `shot_id` và mỗi `CLUSTER:Cxx` CHỈ ĐƯỢC DÙNG "
+        "TỐI ĐA 1 LẦN trên toàn bộ các beat `source_video`.\n"
+        "5. Giữ `callout_text: ''`."
+        + (" KHÔNG dùng `freeze_red_callout`." if callout_reveal_mode == "off" else "")
+        + "\n6. Trả về đúng JSON object:\n"
         "{\n"
-        '  "banned_shot_ids": ["S02", "S07"],\n'
-        '  "headline_text": "TIÊU ĐỀ IN HOA NGẮN GỌN <= 55 KÝ TỰ",\n'
-        '  "thumbnail_hook": "2-5 TỪ CLICKBAIT SẠCH",\n'
+        '  "banned_shot_ids": ["S02"],\n'
         '  "hero_beat_id": "b04",\n'
         '  "beats": [\n'
         "    {\n"
         '      "id": "b01",\n'
-        '      "beat_role": "hook|setup|build|tension|evidence|'
-        'impact|twist|payoff|reaction|outro",\n'
-        '      "intensity": 1..5,\n'
+        '      "visual_source": "source_video|wikimedia_photo",\n'
         '      "shot_ids": ["S01"],\n'
         '      "src_start": 0.0,\n'
-        '      "src_end": 2.4,\n'
-        '      "visual_match": "Mô tả hình ảnh thực tế trong shot S01",\n'
-        '      "voice": "Lời thuyết minh tiếng Việt cụ thể bám sát hình & sự thật",\n'
+        '      "src_end": 3.2,\n'
+        '      "broll_entity_en": "Bugatti Veyron",\n'
+        '      "broll_query": "Bugatti Veyron red black",\n'
+        '      "visual_match": "Mô tả hình ảnh thực tế khớp beat",\n'
         '      "orig_audio_mode": "mute|pause_listen",\n'
         '      "evidence_mode": "none|source_audio|sfx_evidence",\n'
-        '      "impact_fx": "none|slow_push_in|punch_zoom_shake|'
-        'freeze_red_callout|slow_mo_twist",\n'
+        '      "impact_fx": '
+        '"none|slow_push_in|punch_zoom_shake|freeze_red_callout|slow_mo_twist",\n'
         '      "focus_shot_id": "S01",\n'
-        '      "focus_subject": "Vật chứng nhìn thấy trong shot nếu impact_fx != none",\n'
-        '      "impact_offset_ratio": 0.65,\n'
-        '      "focus_xy": [0.5, 0.5],\n'
-        '      "callout_text": "",\n'
-        '      "sfx_query": null\n'
+        '      "focus_subject": "Chủ thể nổi bật",\n'
+        '      "focus_xy": [0.5, 0.5]\n'
         "    }\n"
         "  ]\n"
         "}"
     )
-
-    prompt_text = (
-        prompt if not extra_feedback else f"{prompt}\n\nLƯU Ý SỬA LẠI NGAY:\n{extra_feedback}"
-    )
-    msg_parts: list[dict[str, Any]] = [{"text": prompt_text}]
+    msg_parts: list[dict[str, Any]] = [{"text": prompt}]
     for b64 in sheet_b64_list:
         msg_parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
 
     payload = {
         "contents": [{"role": "user", "parts": msg_parts}],
         "generationConfig": {
-            "temperature": 0.35,
+            "temperature": 0.25,
             "responseMimeType": "application/json",
         },
     }
+    return _post_gemini_with_fallback(
+        payload,
+        director_model=director_model,
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+        timeout=60.0,
+    )
 
-    url = build_gemini_url(VIRALLS_AI_MODEL)
-    headers = build_gemini_headers(key)
-    last_exc: Exception | None = None
 
-    with httpx.Client(timeout=60.0, transport=transport) as client:
-        for attempt in range(2):
-            try:
-                resp = client.post(url, json=payload, headers=headers)
-            except (httpx.TimeoutException, httpx.RequestError) as exc:
-                last_exc = GeminiClientError(
-                    f"Lỗi kết nối/timeout Gemini Vision ({exc.__class__.__name__}: {exc})",
-                    reason="network_error",
-                )
-                if attempt == 0:
-                    time.sleep(1.0)
-                    continue
-                raise last_exc from exc
+def _merge_two_pass_director(
+    pass1_script: dict[str, Any],
+    pass2_casting: dict[str, Any],
+    shots: Sequence[ShotInfo],
+    duration_sec: float,
+) -> dict[str, Any]:
+    """Gộp kịch bản mượt Pha 1 với phân cảnh + Hybrid B-Roll Pha 2."""
+    p1_beats = [b for b in (pass1_script.get("beats") or []) if isinstance(b, dict)]
+    p2_beats = [b for b in (pass2_casting.get("beats") or []) if isinstance(b, dict)]
+    p2_by_id = {str(b.get("id") or "").strip(): b for b in p2_beats if b.get("id")}
+    shot_map = {s.shot_id.upper(): s for s in shots}
+    n_total = max(1, len(p1_beats))
+    seg = max(1.0, float(duration_sec) / float(n_total))
 
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                time.sleep(1.0)
-                continue
+    merged_beats: list[dict[str, Any]] = []
+    for idx, b1 in enumerate(p1_beats):
+        bid = str(b1.get("id") or f"b{idx + 1:02d}").strip()
+        b2 = p2_by_id.get(bid) or (p2_beats[idx] if idx < len(p2_beats) else {})
+        raw_v_src = b2.get("visual_source") or b1.get("visual_source") or "source_video"
+        v_src = str(raw_v_src).strip().lower()
+        if v_src not in ("source_video", "wikimedia_photo"):
+            v_src = "source_video"
+        raw_sids = [
+            str(x).strip().upper()
+            for x in (b2.get("shot_ids") or b1.get("shot_ids") or [])
+            if str(x).strip()
+        ]
+        s_start = b2.get("src_start", b1.get("src_start"))
+        s_end = b2.get("src_end", b1.get("src_end"))
+        if raw_sids and raw_sids[0] in shot_map:
+            sh0 = shot_map[raw_sids[0]]
+            sh_last = shot_map.get(raw_sids[-1], sh0)
+            s_start = sh0.start if s_start is None else s_start
+            s_end = sh_last.end if s_end is None else s_end
+        if s_start is None or s_end is None:
+            s_start = round(idx * seg, 2)
+            s_end = round(min(duration_sec, (idx + 1) * seg), 2)
 
-            if resp.status_code >= 400:
-                raise GeminiClientError(
-                    f"Gemini Vision trả HTTP {resp.status_code}: {resp.text[:240]}",
-                    status_code=resp.status_code,
-                    reason="http_error",
-                )
+        b_entity = str(b2.get("broll_entity_en") or b1.get("broll_entity_en") or "").strip()
+        b_query = str(b2.get("broll_query") or b1.get("broll_query") or "").strip()
+        if v_src == "wikimedia_photo" and not (b_query or b_entity):
+            v_src = "source_video"
 
-            try:
-                data = resp.json()
-                candidates = data.get("candidates") or []
-                parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-                raw_text = "".join(str(p.get("text", "")) for p in parts).strip()
-                if not raw_text:
-                    raise GeminiClientError(
-                        "Gemini Vision không trả nội dung văn bản", reason="invalid_response"
-                    )
-                parsed = json.loads(_extract_json_text(raw_text))
-                if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
-                    parsed = parsed[0]
-                if not isinstance(parsed, dict):
-                    raise GeminiClientError(
-                        "Gemini Vision không trả JSON object", reason="invalid_response"
-                    )
-                return parsed
-            except (GeminiClientError, json.JSONDecodeError, ValueError) as exc:
-                last_exc = (
-                    exc
-                    if isinstance(exc, GeminiClientError)
-                    else GeminiClientError(
-                        f"Gemini Vision trả JSON lỗi ({exc})", reason="invalid_response"
-                    )
-                )
-                if attempt == 0:
-                    time.sleep(1.0)
-                    continue
-                raise last_exc from exc
+        merged_beats.append(
+            {
+                "id": bid,
+                "beat_role": b1.get("beat_role") or b2.get("beat_role") or "build",
+                "intensity": b1.get("intensity", b2.get("intensity", 2)),
+                "src_start": float(s_start),
+                "src_end": float(s_end),
+                "voice": b1.get("voice") or b2.get("voice") or "",
+                "orig_audio_mode": b2.get("orig_audio_mode") or b1.get("orig_audio_mode") or "mute",
+                "evidence_mode": b2.get("evidence_mode") or b1.get("evidence_mode") or "none",
+                "impact_fx": b2.get("impact_fx") or b1.get("impact_fx") or "none",
+                "impact_offset_ratio": b2.get("impact_offset_ratio", 0.65),
+                "focus_xy": b2.get("focus_xy") or b1.get("focus_xy") or [0.5, 0.5],
+                "callout_text": "",
+                "sfx_query": b1.get("sfx_query") or b2.get("sfx_query"),
+                "shot_ids": [] if v_src == "wikimedia_photo" else raw_sids,
+                "focus_shot_id": None if v_src == "wikimedia_photo" else b2.get("focus_shot_id"),
+                "focus_subject": b2.get("focus_subject") or "",
+                "visual_match": b2.get("visual_match") or b1.get("visual_intent") or "",
+                "visual_source": v_src,
+                "visual_intent": b1.get("visual_intent") or "",
+                "broll_entity_en": b_entity,
+                "broll_query": b_query,
+            }
+        )
 
-    assert last_exc is not None
-    raise last_exc
+    return {
+        "banned_shot_ids": pass2_casting.get("banned_shot_ids") or [],
+        "headline_text": pass1_script.get("headline_text")
+        or pass2_casting.get("headline_text")
+        or "",
+        "thumbnail_hook": pass1_script.get("thumbnail_hook")
+        or pass2_casting.get("thumbnail_hook")
+        or "",
+        "hero_beat_id": pass2_casting.get("hero_beat_id") or pass1_script.get("hero_beat_id") or "",
+        "beats": merged_beats,
+    }
+
+
+def _cap_wikimedia_beats_ratio(
+    beats: list[VirallsBeat],
+    *,
+    max_ratio: float = 0.45,
+) -> list[VirallsBeat]:
+    """Giữ tỷ lệ beat ảnh Wikimedia <= 45% tổng số beat (ưu tiên giữ footage thật)."""
+    if not beats:
+        return beats
+    wiki_indices = [i for i, b in enumerate(beats) if b.visual_source == "wikimedia_photo"]
+    max_allowed = max(1, int(math.floor(len(beats) * max_ratio)))
+    if len(wiki_indices) <= max_allowed:
+        return beats
+    keep_set = set(wiki_indices[:max_allowed])
+    out: list[VirallsBeat] = []
+    for i, b in enumerate(beats):
+        if i in wiki_indices and i not in keep_set:
+            out.append(b.model_copy(update={"visual_source": "source_video"}))
+        else:
+            out.append(b)
+    return out
+
+
+def _call_gemini_vision_director(
+    contact_sheet_path: Path,
+    source_meta: SourceMeta,
+    duration_sec: float,
+    tone: str,
+    transcript: str,
+    *,
+    extra_sheet_paths: Sequence[Path] = (),
+    shots: Sequence[ShotInfo] = (),
+    context_notes: str = "",
+    reference_snippets: str = "",
+    callout_reveal_mode: CalloutRevealMode = "off",
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    extra_feedback: str = "",
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Chạy Đạo diễn 2 Pha (Pha 1 Text Narrative -> Pha 2 Vision Cast + Hybrid B-Roll)."""
+    p1_raw, model_p1 = _pass1_write_narrative_script(
+        source_meta,
+        duration_sec,
+        tone,
+        transcript,
+        context_notes=context_notes,
+        reference_snippets=reference_snippets,
+        callout_reveal_mode=callout_reveal_mode,
+        target_duration_preset=target_duration_preset,
+        director_model=director_model,
+        extra_feedback=extra_feedback,
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+    )
+    try:
+        p2_raw, model_p2 = _pass2_cast_visuals_to_beats(
+            p1_raw,
+            contact_sheet_path,
+            source_meta,
+            duration_sec,
+            extra_sheet_paths=extra_sheet_paths,
+            shots=shots,
+            callout_reveal_mode=callout_reveal_mode,
+            director_model=model_p1,
+            api_key=api_key,
+            workspace_dir=workspace_dir,
+            transport=transport,
+        )
+        merged = _merge_two_pass_director(p1_raw, p2_raw, shots, duration_sec)
+        return merged, model_p2
+    except Exception as exc:
+        logger.warning(
+            "Pha 2 Vision Cast gặp lỗi (%s) — giữ kịch bản Pha 1 + khớp shot tất định",
+            exc,
+        )
+        merged = _merge_two_pass_director(p1_raw, {}, shots, duration_sec)
+        return merged, model_p1
 
 
 def generate_viralls_script(
@@ -1811,13 +2210,15 @@ def generate_viralls_script(
     callout_reveal_mode: CalloutRevealMode = "off",
     mute_source_on_vo: bool = True,
     target_duration_preset: TargetDurationPreset = "standard_65s",
+    director_model: VirallsDirectorModel | str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
     reuse_existing_contact_sheet: bool = False,
     api_key: str | None = None,
+    workspace_dir: Path | None = None,
     transport: httpx.BaseTransport | None = None,
     reference_transport: httpx.BaseTransport | None = None,
     allow_offline_fallback: bool = False,
 ) -> VirallsScriptResult:
-    """Trích/dùng lại Contact Sheet -> Gemini 3.1 Flash Lite Vision -> `sanitize_viralls_beats`."""
+    """Trích/dùng lại Contact Sheet -> Đạo diễn 2 Pha (3.6/3.5/3.1) -> `sanitize_viralls_beats`."""
     src = Path(source_path)
     default_cs = (
         src.parent.parent / "contact_sheet.jpg"
@@ -1880,6 +2281,8 @@ def generate_viralls_script(
 
     used_fallback = False
     fallback_reason = ""
+    eff_ladder = resolve_viralls_director_model(director_model)
+    model_used = eff_ladder[0]
     preset_cfg = DURATION_PRESET_CONFIG.get(
         target_duration_preset, DURATION_PRESET_CONFIG["standard_65s"]
     )
@@ -1892,7 +2295,7 @@ def generate_viralls_script(
         "deep_180s": 390,
     }.get(target_duration_preset, 195)
     try:
-        raw_script = _call_gemini_vision_director(
+        raw_script, model_used = _call_gemini_vision_director(
             cs_meta.image_path,
             source_meta,
             duration_sec,
@@ -1904,7 +2307,9 @@ def generate_viralls_script(
             reference_snippets=ref_snippets,
             callout_reveal_mode=callout_reveal_mode,
             target_duration_preset=target_duration_preset,
+            director_model=director_model,
             api_key=api_key,
+            workspace_dir=workspace_dir,
             transport=transport,
         )
         raw_b = raw_script.get("beats") or []
@@ -1940,7 +2345,7 @@ def generate_viralls_script(
                 raw_words,
                 raw_act3_count,
             )
-            expanded = _call_gemini_vision_director(
+            expanded, model_used_exp = _call_gemini_vision_director(
                 cs_meta.image_path,
                 source_meta,
                 duration_sec,
@@ -1952,8 +2357,10 @@ def generate_viralls_script(
                 reference_snippets=ref_snippets,
                 callout_reveal_mode=callout_reveal_mode,
                 target_duration_preset=target_duration_preset,
+                director_model=model_used,
                 extra_feedback=retry_note,
                 api_key=api_key,
+                workspace_dir=workspace_dir,
                 transport=transport,
             )
             exp_b = expanded.get("beats") or []
@@ -1967,6 +2374,7 @@ def generate_viralls_script(
             )
             if (len(exp_b) >= len(raw_b) and exp_words >= raw_words) or exp_act3 > raw_act3_count:
                 raw_script = expanded
+                model_used = model_used_exp
     except Exception as exc:
         if not allow_offline_fallback:
             raise
@@ -2002,6 +2410,8 @@ def generate_viralls_script(
         banned_shot_ids=banned_ids,
         original_duration_sec=source_meta.original_duration_sec,
     )
+    sanitized = _cap_wikimedia_beats_ratio(sanitized, max_ratio=0.45)
+    wiki_count = sum(1 for b in sanitized if b.visual_source == "wikimedia_photo")
     unique_clean_clusters = (
         len(
             {
@@ -2010,6 +2420,7 @@ def generate_viralls_script(
                 if s.shot_id.upper() not in {x.upper() for x in banned_ids}
             }
         )
+        + wiki_count
         if len(shots) >= 2
         else None
     )
@@ -2071,7 +2482,8 @@ def generate_viralls_script(
         contact_sheet=cs_meta,
         shots=shots,
         banned_shot_ids=banned_ids,
-        model=VIRALLS_AI_MODEL,
+        model=model_used,
+        director_model_used=model_used,
         used_fallback=used_fallback,
         fallback_reason=fallback_reason,
     )

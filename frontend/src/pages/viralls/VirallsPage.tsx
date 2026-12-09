@@ -6,6 +6,7 @@ import type {
   VirallsBeat,
   VirallsCalloutRevealMode,
   VirallsCandidate,
+  VirallsDirectorModel,
   VirallsFrameLayout,
   VirallsNarrativeTone,
   VirallsPreflightReport,
@@ -125,6 +126,8 @@ export function VirallsPage() {
   const [createFrameLayout, setCreateFrameLayout] = useState<VirallsFrameLayout>('smart_blur');
   const [createTone, setCreateTone] = useState<VirallsNarrativeTone>('shock_twist');
   const [createVoiceId, setCreateVoiceId] = useState('adam_bua');
+  const [createDirectorModel, setCreateDirectorModel] =
+    useState<VirallsDirectorModel>('gemini-3.6-flash');
   const [createDurationPreset, setCreateDurationPreset] =
     useState<VirallsTargetDurationPreset>('standard_65s');
   const [createContextOpen, setCreateContextOpen] = useState(false);
@@ -305,6 +308,7 @@ export function VirallsPage() {
         callout_reveal_mode: 'off',
         mute_source_on_vo: true,
         target_duration_preset: createDurationPreset,
+        director_model: createDirectorModel,
       }),
     onSuccess: (res) => {
       renderStatus.attachJob({
@@ -340,6 +344,7 @@ export function VirallsPage() {
         callout_reveal_mode: draft.style.callout_reveal_mode ?? 'tease_then_reveal',
         mute_source_on_vo: draft.style.mute_source_on_vo ?? true,
         target_duration_preset: draft.style.target_duration_preset ?? 'standard_65s',
+        director_model: draft.style.director_model ?? 'gemini-3.6-flash',
       });
     },
     onSuccess: (res) => {
@@ -685,7 +690,7 @@ export function VirallsPage() {
                     onChange={(e) => setSourceUrl(e.target.value)}
                   />
 
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
                     <div className="space-y-1">
                       <span className="block text-tiny font-bold text-muted">
                         {T.frameLayoutLabel}
@@ -718,6 +723,23 @@ export function VirallsPage() {
                       value={createVoiceId}
                       onChange={setCreateVoiceId}
                       options={voiceOptions}
+                    />
+
+                    <StudioSelect
+                      label={T.directorModelLabel}
+                      value={createDirectorModel}
+                      onChange={(v) => setCreateDirectorModel(v as VirallsDirectorModel)}
+                      options={[
+                        { value: 'gemini-3.6-flash', label: T.directorModels['gemini-3.6-flash'] },
+                        {
+                          value: 'gemini-3.5-flash-lite',
+                          label: T.directorModels['gemini-3.5-flash-lite'],
+                        },
+                        {
+                          value: 'gemini-3.1-flash-lite',
+                          label: T.directorModels['gemini-3.1-flash-lite'],
+                        },
+                      ]}
                     />
                   </div>
 
@@ -893,7 +915,7 @@ export function VirallsPage() {
                   />
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                   <div className="space-y-1">
                     <span className="block text-tiny font-bold text-muted">
                       {T.frameLayoutLabel}
@@ -925,6 +947,28 @@ export function VirallsPage() {
                       }))
                     }
                     options={voiceOptions}
+                  />
+
+                  <StudioSelect
+                    label="Mô hình AI đạo diễn dự án"
+                    value={draft.style.director_model ?? 'gemini-3.6-flash'}
+                    onChange={(v) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        style: { ...prev.style, director_model: v as VirallsDirectorModel },
+                      }))
+                    }
+                    options={[
+                      { value: 'gemini-3.6-flash', label: T.directorModels['gemini-3.6-flash'] },
+                      {
+                        value: 'gemini-3.5-flash-lite',
+                        label: T.directorModels['gemini-3.5-flash-lite'],
+                      },
+                      {
+                        value: 'gemini-3.1-flash-lite',
+                        label: T.directorModels['gemini-3.1-flash-lite'],
+                      },
+                    ]}
                   />
                 </div>
 

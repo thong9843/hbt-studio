@@ -820,3 +820,66 @@ def test_v54_bgm_metadata_block_and_explicit_track_plus_vo_leak_mute(tmp_path: P
         audit_out=audit_none,
     )
     assert audit_none["bgm"] == []
+
+
+def test_v55_karaoke_last_beat_rebalance_guarantees_100_percent_coverage() -> None:
+    from hbt.viralls.effects import compute_karaoke_word_coverage, group_karaoke_phrases
+    from hbt.viralls.render import _sanitize_beat_karaoke_words
+
+    beat1 = LockedBeat(
+        beat_id="b01",
+        beat_index=0,
+        timeline_start=0.0,
+        timeline_end=2.5,
+        duration_sec=2.5,
+        orig_src_start=0.0,
+        orig_src_end=2.5,
+        eff_src_start=0.0,
+        eff_src_end=2.5,
+        voice="Siêu xe về Việt Nam.",
+        voice_dur_sec=2.0,
+    )
+    beat2 = LockedBeat(
+        beat_id="b02",
+        beat_index=1,
+        timeline_start=2.5,
+        timeline_end=5.5,
+        duration_sec=3.0,
+        orig_src_start=2.5,
+        orig_src_end=5.5,
+        eff_src_start=2.5,
+        eff_src_end=5.5,
+        voice="Đam mê là không giới hạn nhé!",
+        voice_dur_sec=2.2,
+    )
+    plan = TimeLockPlan(source_duration_sec=5.5, total_duration_sec=5.5, beats=[beat1, beat2])
+
+    # Giả lập Whisper dồn/chồng 4 từ đầu câu cuối vào sát mép beat_end
+    w1 = _sanitize_beat_karaoke_words(
+        beat1,
+        [
+            ("Siêu", 0.1, 0.5, 1.0, True),
+            ("xe", 0.5, 0.9, 1.0, False),
+            ("về", 0.9, 1.2, 1.0, False),
+            ("Việt", 1.2, 1.6, 1.0, False),
+            ("Nam.", 1.6, 2.0, 1.0, False),
+        ],
+    )
+    w2 = _sanitize_beat_karaoke_words(
+        beat2,
+        [
+            ("Đam", 5.45, 5.46, 1.0, True),
+            ("mê", 5.44, 5.46, 1.0, False),
+            ("là", 5.45, 5.47, 1.0, False),
+            ("không", 5.46, 5.48, 1.0, False),
+            ("giới", 4.10, 4.35, 1.0, False),
+            ("hạn", 4.35, 4.60, 1.0, False),
+            ("nhé!", 4.60, 4.90, 1.0, False),
+        ],
+        min_start_floor=w1[-1].end_s,
+    )
+    assert len(w2) == 7
+    assert all((w.end_s - w.start_s) >= 0.145 for w in w2)
+    assert all(w2[i].start_s >= w2[i - 1].end_s - 0.002 for i in range(1, len(w2)))
+    phrases = group_karaoke_phrases([*w1, *w2])
+    assert compute_karaoke_word_coverage(plan, phrases) == 1.0

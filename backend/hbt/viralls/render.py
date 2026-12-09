@@ -9,7 +9,7 @@ import os
 import shutil
 import subprocess
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -42,6 +42,7 @@ from hbt.shared.ffmpeg_utils import (
     probe_media_info,
     run_ffmpeg_low_prio,
 )
+from hbt.viralls.broll import resolve_viralls_wikimedia_broll
 from hbt.viralls.effects import (
     KaraokePhrase,
     KaraokeWord,
@@ -216,6 +217,8 @@ class VirallsRenderResult(BaseModel):
     selected_bgm_files: list[str] = Field(default_factory=list)
     selected_sfx_files: list[str] = Field(default_factory=list)
     overlays_used: list[str] = Field(default_factory=list)
+    wikimedia_broll_beats: int = 0
+    wikimedia_credits: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -1147,8 +1150,86 @@ def build_viralls_master_audio(
     return voice_full_wav, master_wav, lufs_val
 
 
+MIN_KARAOKE_WORD_DUR_S = 0.15
+
+
+def _sanitize_beat_karaoke_words(
+    beat: Any,
+    items: Sequence[tuple[str, float, float, float, bool]],
+    *,
+    min_start_floor: float = 0.0,
+) -> list[KaraokeWord]:
+    """Khóa mọi từ của 1 beat nằm gọn trong `[beat_start, beat_end]` với `dur >= 0.15s`."""
+    if not items:
+        return []
+    b_start = max(float(beat.timeline_start), float(min_start_floor))
+    b_end = max(b_start + 0.10, float(beat.timeline_end) - 0.02)
+    avail = max(0.08, b_end - b_start)
+    n = len(items)
+    target_min_dur = min(MIN_KARAOKE_WORD_DUR_S, avail / max(1, n))
+
+    weights = [max(0.2, float(it[3])) for it in items]
+    total_w = sum(weights) or 1.0
+
+    # Nếu Whisper dồn/rớt chữ (< target_min_dur hoặc đảo thứ tự) -> trải theo trọng số
+    clamped: list[tuple[float, float]] = []
+    needs_rebalance = False
+    prev_e = b_start
+    for _disp, st, et, _w, _brk in items:
+        c_st = max(b_start, min(b_end - target_min_dur, float(st)))
+        if c_st < prev_e - 0.02:
+            needs_rebalance = True
+            break
+        c_st = max(prev_e, c_st)
+        c_et = max(c_st + target_min_dur, min(b_end, float(et)))
+        if (c_et - c_st) < target_min_dur - 1e-4 or c_et > b_end + 1e-4:
+            needs_rebalance = True
+            break
+        clamped.append((c_st, c_et))
+        prev_e = c_et
+
+    if not needs_rebalance and len(clamped) == n:
+        return [
+            KaraokeWord(
+                text=disp,
+                start_s=round(st_i, 3),
+                end_s=round(et_i, 3),
+                chunk_break=brk,
+            )
+            for (disp, _s, _e, _w, brk), (st_i, et_i) in zip(items, clamped, strict=True)
+        ]
+
+    # Trải mượt toàn bộ từ của beat trong vùng thoại bảo đảm >= 0.15s/từ
+    desired_span = max(
+        n * target_min_dur,
+        min(avail, max(float(getattr(beat, "voice_dur_sec", 0.0) or 0.0), avail * 0.90)),
+    )
+    extra = max(0.0, desired_span - n * target_min_dur)
+    t_cur = b_start
+    out: list[KaraokeWord] = []
+    for idx, (disp, _s, _e, w_val, brk) in enumerate(items):
+        dur = target_min_dur + extra * (max(0.2, float(w_val)) / total_w)
+        if idx == n - 1:
+            end_t = min(b_end, max(t_cur + target_min_dur, t_cur + dur))
+        else:
+            rem_min = (n - idx - 1) * target_min_dur
+            end_t = min(b_end - rem_min, t_cur + dur)
+            end_t = max(t_cur + target_min_dur, end_t)
+        out.append(
+            KaraokeWord(
+                text=disp,
+                start_s=round(t_cur, 3),
+                end_s=round(end_t, 3),
+                chunk_break=brk,
+            )
+        )
+        t_cur = end_t
+    return out
+
+
 def _fallback_syllable_karaoke(plan: TimeLockPlan) -> list[KaraokeWord]:
     words: list[KaraokeWord] = []
+    prev_end = 0.0
     for beat in plan.beats:
         if beat.orig_audio_mode == "pause_listen" or not beat.voice.strip():
             continue
@@ -1158,21 +1239,19 @@ def _fallback_syllable_karaoke(plan: TimeLockPlan) -> list[KaraokeWord]:
             continue
         weights = [max(0.2, token_weight(t)) for t in toks]
         total_w = sum(weights) or 1.0
-        span = max(0.35, min(beat.duration_sec - 0.06, beat.voice_dur_sec or beat.duration_sec))
+        span = max(0.35, min(beat.duration_sec - 0.04, beat.voice_dur_sec or beat.duration_sec))
         t_cur = beat.timeline_start
+        raw_items: list[tuple[str, float, float, float, bool]] = []
         for tok, w in zip(toks, weights, strict=True):
             dur = span * (w / total_w)
             disp = clean_display_token(tok["disp"]).strip()
             if disp:
-                words.append(
-                    KaraokeWord(
-                        text=disp,
-                        start_s=round(t_cur, 3),
-                        end_s=round(min(beat.timeline_end - 0.02, t_cur + dur), 3),
-                        chunk_break=bool(tok.get("chunk_start")),
-                    )
-                )
+                raw_items.append((disp, t_cur, t_cur + dur, w, bool(tok.get("chunk_start"))))
             t_cur += dur
+        beat_words = _sanitize_beat_karaoke_words(beat, raw_items, min_start_floor=prev_end)
+        if beat_words:
+            prev_end = beat_words[-1].end_s
+            words.extend(beat_words)
     return words
 
 
@@ -1210,6 +1289,7 @@ def align_viralls_karaoke(
     if voice_full_wav.is_file():
         h.update(voice_full_wav.read_bytes())
     h.update("|".join(b.voice for _, b, _ in speaking_beats).encode("utf-8"))
+    h.update(b"|v55_karaoke_cov1")
     cache_key = h.hexdigest()
 
     if cache_file.is_file():
@@ -1249,22 +1329,22 @@ def align_viralls_karaoke(
         if len(aligned.times) != len(all_tokens):
             raise WhisperFailed("Số mốc Whisper không khớp số token")
 
-        beat_by_dense = {s_idx: beat for s_idx, beat, _ in speaking_beats}
+        grouped_raw: dict[int, list[tuple[str, float, float, float, bool]]] = {}
         for tok, s_idx, (st, et) in zip(all_tokens, dense_scene_of, aligned.times, strict=True):
-            beat = beat_by_dense[s_idx]
             disp = clean_display_token(tok["disp"]).strip()
             if not disp:
                 continue
-            c_st = max(beat.timeline_start, min(beat.timeline_end - 0.08, float(st)))
-            c_et = max(c_st + 0.04, min(beat.timeline_end - 0.04, float(et)))
-            words_out.append(
-                KaraokeWord(
-                    text=disp,
-                    start_s=round(c_st, 3),
-                    end_s=round(c_et, 3),
-                    chunk_break=bool(tok.get("chunk_start")),
-                )
+            wt = max(0.2, token_weight(tok))
+            is_brk = bool(tok.get("chunk_start"))
+            grouped_raw.setdefault(s_idx, []).append((disp, float(st), float(et), wt, is_brk))
+        prev_end = 0.0
+        for s_idx, beat, _ in speaking_beats:
+            beat_words = _sanitize_beat_karaoke_words(
+                beat, grouped_raw.get(s_idx, ()), min_start_floor=prev_end
             )
+            if beat_words:
+                prev_end = beat_words[-1].end_s
+                words_out.extend(beat_words)
         method = "whisper"
     except (WhisperFailed, RuntimeError, ImportError, OSError) as exc:
         if require_whisper:
@@ -1435,6 +1515,35 @@ def render_viralls(
 
     src_info = probe_media_info(src_path)
     src_dur = src_info.duration_s if src_info.duration_s > 0.0 else project.source.duration_sec
+
+    # 0.5 Giải quyết Hybrid B-Roll Wikimedia Commons nếu có beat yêu cầu mà chưa có ảnh cục bộ
+    if any(
+        b.visual_source == "wikimedia_photo"
+        and not (b.broll_image_path and Path(b.broll_image_path).is_file())
+        for b in project.beats
+    ):
+        if allow_online_assets:
+            try:
+                resolved_beats, resolved_credits = resolve_viralls_wikimedia_broll(
+                    project.beats,
+                    lib,
+                    source_path=src_path,
+                    shots=project.source.shots,
+                )
+                project = project.model_copy(
+                    update={"beats": resolved_beats, "wikimedia_credits": resolved_credits}
+                )
+            except Exception as exc:
+                logger.warning("Tải Hybrid B-Roll Wikimedia thất bại (%s) — giữ cảnh gốc", exc)
+        else:
+            fallback_beats = [
+                b.model_copy(update={"visual_source": "source_video"})
+                if b.visual_source == "wikimedia_photo"
+                and not (b.broll_image_path and Path(b.broll_image_path).is_file())
+                else b
+                for b in project.beats
+            ]
+            project = project.model_copy(update={"beats": fallback_beats})
 
     # 1. VieNeu-TTS từng beat + Audio-Video Time Lock
     _check_cancel()
@@ -1669,6 +1778,13 @@ def render_viralls(
         save_viralls_project(pdir.parent.parent, project)
 
     _notify(100.0, "Hoàn tất", "Hoàn tất xuất video Viralls")
+    wiki_broll_count = sum(
+        1
+        for b in plan.beats
+        if b.visual_source == "wikimedia_photo"
+        and b.broll_image_path
+        and Path(b.broll_image_path).is_file()
+    )
     return VirallsRenderResult(
         mode=mode,
         output_path=final_out,
@@ -1691,5 +1807,7 @@ def render_viralls(
         selected_bgm_files=list(audio_audit.get("bgm") or []),
         selected_sfx_files=list(audio_audit.get("sfx") or []),
         overlays_used=overlays_used,
+        wikimedia_broll_beats=wiki_broll_count,
+        wikimedia_credits=[wc.model_dump(mode="json") for wc in (project.wikimedia_credits or ())],
         warnings=extra_warnings,
     )

@@ -30,6 +30,7 @@ from hbt.viralls.models import (
     SelectedSegment,
     ShotInfo,
     VirallsBeat,
+    VisualSource,
 )
 from hbt.viralls.tts_pronunciation import normalize_viralls_tts_text
 
@@ -41,6 +42,7 @@ LAST_BEAT_TAIL_PAD_S = 0.42
 MIN_BEAT_DURATION_S = 1.0
 MIN_PAUSE_LISTEN_S = 0.80
 MIN_MOTION_DURATION_S = 0.50
+MAX_VISUAL_HOLD_S = 4.5
 STANDARD_SPEED_MIN = 0.85
 STANDARD_SPEED_MAX = 1.25
 EXTENDED_SPEED_FLOOR = 0.65
@@ -91,6 +93,10 @@ class LockedBeat(BaseModel):
     visual_match: str = ""
     evidence_mode: EvidenceMode = "none"
     is_single_shot: bool = True
+    visual_source: VisualSource = "source_video"
+    broll_image_path: str | None = None
+    broll_credit: str = ""
+    broll_url: str = ""
 
 
 class TimeLockPlan(BaseModel):
@@ -462,7 +468,8 @@ def _plan_clean_shot_clips_for_beat(
 
     eff_motion_dur = motion_dur
     single_shot_ok = False
-    if fx != "none" and len(seed_shots) == 1 and len(f_subj) >= 2:
+    exceeds_hold_cap = target_dur_no_freeze > MAX_VISUAL_HOLD_S and allow_multi_clip
+    if fx != "none" and len(seed_shots) == 1 and len(f_subj) >= 2 and not exceeds_hold_cap:
         s0 = seed_shots[0]
         sid0 = s0.shot_id.upper()
         if f_shot in ("", sid0) and sid0 not in banned_set:
@@ -513,7 +520,10 @@ def _plan_clean_shot_clips_for_beat(
 
     chosen = list(seed_shots)
     total_avail = sum(max(0.1, s.end - s.start) for s in chosen)
-    while allow_multi_clip and total_avail < active_motion_dur * 0.80:
+    while allow_multi_clip and (
+        total_avail < active_motion_dur * 0.80
+        or (active_motion_dur / max(1, len(chosen))) > MAX_VISUAL_HOLD_S
+    ):
         nxt = _pick_next(seen_local, seen_local_clusters, after_t=chosen[-1].end)
         if nxt is None:
             break
@@ -624,6 +634,19 @@ def build_timelock_plan(
         b_orig_audio_mode: OrigAudioMode = beat.orig_audio_mode
         b_evidence_mode: EvidenceMode = beat.evidence_mode
         is_single = True
+        b_visual_source: VisualSource = "source_video"
+        b_broll_path: str | None = None
+        b_broll_credit = ""
+        b_broll_url = ""
+        if (
+            beat.visual_source == "wikimedia_photo"
+            and beat.broll_image_path
+            and Path(beat.broll_image_path).is_file()
+        ):
+            b_visual_source = "wikimedia_photo"
+            b_broll_path = str(beat.broll_image_path)
+            b_broll_credit = beat.broll_credit
+            b_broll_url = beat.broll_url
 
         if (
             b_orig_audio_mode == "pause_listen"
@@ -748,12 +771,24 @@ def build_timelock_plan(
                 target_dur = base_target_dur
                 freeze_at = None
 
-            if has_clean_shot_mode:
+            if b_visual_source == "wikimedia_photo":
+                b_shot_ids = []
+                b_clips = []
+                b_focus_shot = None
+                if b_fx == "freeze_red_callout":
+                    b_fx = "slow_push_in"
+                    b_callout = None
+                freeze_dur = 0.0
+                freeze_at = None
+                target_dur = base_target_dur
+                eff_s, eff_e, speed = round(orig_s, 3), round(orig_e, 3), 1.0
+                is_single = True
+            elif has_clean_shot_mode:
                 reserved_later = {
                     str(sid).strip().upper()
                     for b_later in beats[idx + 1 :]
                     for sid in (b_later.shot_ids or ())
-                    if str(sid).strip()
+                    if str(sid).strip() and b_later.visual_source != "wikimedia_photo"
                 }
                 remaining_unused_clusters = len(
                     {
@@ -763,7 +798,15 @@ def build_timelock_plan(
                         and _cluster_of_shot(s) not in used_clusters
                     }
                 )
-                remaining_beats_after = max(0, len(beats) - idx - 1)
+                remaining_beats_after = sum(
+                    1
+                    for b_later in beats[idx + 1 :]
+                    if not (
+                        b_later.visual_source == "wikimedia_photo"
+                        and b_later.broll_image_path
+                        and Path(b_later.broll_image_path).is_file()
+                    )
+                )
                 (
                     b_clips,
                     b_fx,
@@ -783,7 +826,13 @@ def build_timelock_plan(
                     reserved_later_ids=reserved_later,
                     selected_segments=selected_segments,
                     in_first_15s=(cursor < 15.0),
-                    allow_multi_clip=(remaining_unused_clusters > remaining_beats_after + 1),
+                    allow_multi_clip=(
+                        remaining_unused_clusters > remaining_beats_after + 1
+                        or (
+                            base_target_dur > MAX_VISUAL_HOLD_S
+                            and remaining_unused_clusters > remaining_beats_after
+                        )
+                    ),
                 )
                 if b_clips:
                     b_shot_ids = [c.shot_id for c in b_clips]
@@ -877,6 +926,10 @@ def build_timelock_plan(
                 visual_match=beat.visual_match,
                 evidence_mode=b_evidence_mode,
                 is_single_shot=is_single,
+                visual_source=b_visual_source,
+                broll_image_path=b_broll_path,
+                broll_credit=b_broll_credit,
+                broll_url=b_broll_url,
             )
         )
 
@@ -888,3 +941,43 @@ def build_timelock_plan(
         voice_id=voice_id,
         used_fallback_tts=used_fallback_tts,
     )
+
+
+def compute_max_visual_cluster_hold_s(
+    plan: TimeLockPlan,
+    shots: Sequence[ShotInfo] = (),
+) -> float:
+    """Đo thời gian đứng lì liên tiếp lâu nhất của 1 `visual_cluster_id` / ảnh tĩnh."""
+    shot_map = {s.shot_id.upper(): s for s in shots}
+    prev_key: str | None = None
+    run_dur = 0.0
+    max_hold = 0.0
+
+    for beat in plan.beats:
+        if beat.visual_source == "wikimedia_photo" and beat.broll_image_path:
+            units: list[tuple[str, float]] = [
+                (f"wiki:{beat.broll_image_path}", float(beat.duration_sec))
+            ]
+        elif beat.shot_clips:
+            units = []
+            for clip in beat.shot_clips:
+                sid = (clip.shot_id or "").upper()
+                sh = shot_map.get(sid)
+                cid = (sh.visual_cluster_id or sid) if sh is not None else (sid or beat.beat_id)
+                units.append((f"cluster:{cid}", float(clip.timeline_dur)))
+        else:
+            sid = (beat.shot_ids[0] if beat.shot_ids else beat.beat_id).upper()
+            sh = shot_map.get(sid)
+            cid = (sh.visual_cluster_id or sid) if sh is not None else sid
+            units = [(f"cluster:{cid}", float(beat.duration_sec))]
+
+        for key, dur in units:
+            if key == prev_key:
+                run_dur += dur
+            else:
+                prev_key = key
+                run_dur = dur
+            if run_dur > max_hold:
+                max_hold = run_dur
+
+    return round(max_hold, 3)

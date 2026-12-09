@@ -145,6 +145,23 @@ def extract_sharpest_hero_frame(
 ) -> tuple[Path, list[dict[str, float]]]:
     """Lấy mẫu 5–7 khung quanh điểm nhấn của `hero_beat` và lưu khung nét nhất (Laplacian)."""
     vpath = Path(video_path)
+    if (
+        isinstance(hero_beat, VirallsBeat)
+        and hero_beat.visual_source == "wikimedia_photo"
+        and hero_beat.broll_image_path
+        and Path(hero_beat.broll_image_path).is_file()
+        and vpath.name not in ("final.mp4", "preview_10s.mp4")
+    ):
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with Image.open(hero_beat.broll_image_path) as im:
+            rgb = im.convert("RGB")
+            try:
+                rgb.save(dest, format="JPEG", quality=94, optimize=True)
+            finally:
+                rgb.close()
+        return dest, [{"t_sec": 0.0, "sharpness": 100.0}]
+
     if not vpath.is_file():
         raise FileNotFoundError(f"Không tìm thấy video trích khung bìa: {vpath}")
 
@@ -261,6 +278,27 @@ def generate_viralls_publish_kit(
     topic = "mystery" if project.style.narrative_tone == "myth_reveal" else "fun"
     extra_refs = [f"Tham khảo: {u.strip()}" for u in project.source.reference_urls if u.strip()]
 
+    wiki_credits: list[str] = []
+    seen_wc: set[str] = set()
+    for wc in project.wikimedia_credits or ():
+        parts = [p for p in (wc.title.strip(), wc.artist.strip()) if p]
+        head = " — ".join(parts)
+        if wc.license.strip():
+            head = f"{head} ({wc.license.strip()})" if head else wc.license.strip()
+        url_s = wc.url.strip()
+        line = f"{head} | {url_s}" if (head and url_s) else (head or url_s)
+        if line and line not in seen_wc:
+            seen_wc.add(line)
+            wiki_credits.append(line)
+    if not wiki_credits:
+        for b in project.beats:
+            if b.visual_source == "wikimedia_photo" and (b.broll_credit or b.broll_url):
+                label = b.broll_entity_en or b.broll_query or "Wikimedia"
+                line = b.broll_credit.strip() or f"{label} | {b.broll_url.strip()}"
+                if line and line not in seen_wc:
+                    seen_wc.add(line)
+                    wiki_credits.append(line)
+
     kit = build_publish_kit(
         title,
         seg_texts,
@@ -275,6 +313,7 @@ def generate_viralls_publish_kit(
         source_title=project.source.original_title,
         source_platform=project.source.platform,
         references=extra_refs,
+        wikimedia_credits=wiki_credits,
     )
     hook_lines = [project.thumbnail.hook_text] if project.thumbnail.hook_text.strip() else None
     txt_path, json_path = write_publish_kit(

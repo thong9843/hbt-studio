@@ -639,6 +639,7 @@ export const api = {
     mute_source_on_vo?: boolean;
     target_duration_preset?: VirallsTargetDurationPreset;
     bgm_track?: string;
+    director_model?: import('./types').VirallsDirectorModel;
   }) => apiRequest<{ job_id: string; slug: string }>('POST', '/viralls/projects', { json: body }),
   getVirallsProject: (slug: string) =>
     apiGet<VirallsProjectDetail>(`/viralls/projects/${enc(slug)}`),
@@ -658,6 +659,7 @@ export const api = {
       mute_source_on_vo?: boolean;
       target_duration_preset?: VirallsTargetDurationPreset;
       bgm_track?: string;
+      director_model?: import('./types').VirallsDirectorModel;
     },
   ) =>
     apiRequest<VirallsProjectDetail>('POST', `/viralls/projects/${enc(slug)}/regenerate-script`, {

@@ -17,6 +17,7 @@ from hbt.config import BRAND_DIR
 from hbt.shared.thumbnail_pro import VIRALLS_3X2_SIZE, generate_thumbnail_pro
 from hbt.storage import BadRequest, Conflict, NotFound, Unprocessable
 from hbt.viralls.audio_evidence import analyze_shot_audio_highlights
+from hbt.viralls.broll import resolve_viralls_wikimedia_broll
 from hbt.viralls.ingest import (
     _count_transcript_words,
     attach_shot_transcripts,
@@ -25,6 +26,7 @@ from hbt.viralls.ingest import (
     scan_channel_or_search,
 )
 from hbt.viralls.models import (
+    DEFAULT_VIRALLS_DIRECTOR_MODEL,
     CalloutRevealMode,
     FrameLayout,
     NarrativeTone,
@@ -34,6 +36,7 @@ from hbt.viralls.models import (
     ThumbnailConfig,
     ThumbnailPreset,
     VirallsBeat,
+    VirallsDirectorModel,
     VirallsProject,
     VirallsStyle,
 )
@@ -75,6 +78,7 @@ class VirallsCreateBody(BaseModel):
     mute_source_on_vo: bool = True
     target_duration_preset: TargetDurationPreset = "standard_65s"
     bgm_track: str = "auto"
+    director_model: VirallsDirectorModel = DEFAULT_VIRALLS_DIRECTOR_MODEL
 
 
 class VirallsRegenerateScriptBody(BaseModel):
@@ -85,6 +89,7 @@ class VirallsRegenerateScriptBody(BaseModel):
     mute_source_on_vo: bool | None = None
     target_duration_preset: TargetDurationPreset | None = None
     bgm_track: str | None = None
+    director_model: VirallsDirectorModel | None = None
 
 
 class VirallsUpdateBody(BaseModel):
@@ -242,6 +247,7 @@ def create_viralls_project_job(body: VirallsCreateBody, state: State) -> dict[st
         mute_source_on_vo=body.mute_source_on_vo,
         target_duration_preset=body.target_duration_preset,
         bgm_track=body.bgm_track,
+        director_model=body.director_model,
     )
     return {"job_id": job.id, "slug": job.slug}
 
@@ -376,6 +382,8 @@ def regenerate_viralls_script(
         style_updates["target_duration_preset"] = body.target_duration_preset
     if body.bgm_track is not None:
         style_updates["bgm_track"] = body.bgm_track.strip() or "auto"
+    if body.director_model is not None:
+        style_updates["director_model"] = body.director_model
     next_style = current.style.model_copy(update=style_updates) if style_updates else current.style
 
     script_res = generate_viralls_script(
@@ -389,9 +397,24 @@ def regenerate_viralls_script(
         callout_reveal_mode=next_style.callout_reveal_mode,
         mute_source_on_vo=next_style.mute_source_on_vo,
         target_duration_preset=next_style.target_duration_preset,
+        director_model=next_style.director_model,
         reuse_existing_contact_sheet=cs_file.is_file(),
+        workspace_dir=ws,
         allow_offline_fallback=True,
     )
+
+    final_beats = list(script_res.beats)
+    final_wiki_credits = list(script_res.wikimedia_credits)
+    if any(b.visual_source == "wikimedia_photo" for b in final_beats):
+        try:
+            final_beats, final_wiki_credits = resolve_viralls_wikimedia_broll(
+                final_beats,
+                state.settings.library_dir,
+                source_path=src_video,
+                shots=script_res.shots or next_source.shots,
+            )
+        except Exception:
+            pass
 
     final_style = next_style.model_copy(
         update={"headline_text": script_res.headline_text or next_style.headline_text}
@@ -409,15 +432,19 @@ def regenerate_viralls_script(
             "shots": script_res.shots or next_source.shots,
         }
     )
+    dir_used = script_res.director_model_used or script_res.model
     updated = current.model_copy(
         update={
             "source": final_source,
             "style": final_style,
-            "beats": script_res.beats,
+            "beats": final_beats,
             "thumbnail": final_thumb,
+            "wikimedia_credits": final_wiki_credits,
             "script_meta": ScriptMeta(
                 used_fallback=script_res.used_fallback,
                 model_used=script_res.model,
+                director_model_requested=next_style.director_model,
+                director_model_used=dir_used,
                 fallback_reason=script_res.fallback_reason,
             ),
         }
@@ -547,6 +574,17 @@ def get_viralls_beat_frame(slug: str, beat_id: str, state: State) -> Response:
     beat = next((b for b in proj.beats if b.id == beat_id), None)
     if beat is None:
         raise NotFound(f"Không tìm thấy beat '{beat_id}'")
+
+    if (
+        beat.visual_source == "wikimedia_photo"
+        and beat.broll_image_path
+        and Path(beat.broll_image_path).is_file()
+    ):
+        return FileResponse(
+            Path(beat.broll_image_path),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     pdir = viralls_project_dir(ws, slug)
     src_video = _find_source_video(pdir)

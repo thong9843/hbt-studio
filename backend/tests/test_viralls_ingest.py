@@ -510,3 +510,36 @@ def test_v54_listicle_single_story_chapter_lock_and_shot_transcripts() -> None:
     )
     assert "B-ROLL" in broll_attached[0].source_transcript
     assert "Nhết TV" in broll_attached[1].source_transcript
+
+
+def test_v55_short_chapter_continuous_ingest_no_mid_hole() -> None:
+    from hbt.viralls.ingest import select_story_segments_detailed
+
+    chapters = [
+        {"start_time": 0.0, "end_time": 40.0, "title": "Intro"},
+        {"start_time": 40.0, "end_time": 320.0, "title": "Thiết kế sang trọng"},
+        {"start_time": 320.0, "end_time": 720.0, "title": "Động cơ W16"},
+        {"start_time": 720.0, "end_time": 1061.0, "title": "Siêu xe đắt nhất"},
+        {"start_time": 1061.0, "end_time": 1196.0, "title": "Bugatti tại Việt Nam"},
+    ]
+    meta = {"title": "15 SỰ THẬT THÚ VỊ - BUGATTI", "chapters": chapters}
+    entries = [
+        (1070.0, "Bugatti Veyron giá 40 tỷ của Minh Nhựa rồi về tay ông Vũ"),
+        (1142.0, "Nhết TV hoàn thiện xe Chiron tự chế và lăn bánh ngoài phố"),
+    ]
+    segs, _facts, chosen_ch = select_story_segments_detailed(
+        meta,
+        1196.0,
+        entries,
+        target_duration_preset="standard_65s",
+        context_notes="Bugatti tại Việt Nam",
+        api_key="",
+    )
+    assert chosen_ch == "Bugatti tại Việt Nam"
+    primary = [s for s in segs if not s.is_broll_supplement]
+    assert len(primary) == 1
+    seg = primary[0]
+    assert 1064.0 <= seg.orig_start <= 1066.0
+    assert 1185.0 <= seg.orig_end <= 1189.0
+    # Cảnh xe chế hoàn thiện lăn bánh tại 1142s nằm trọn bên trong, 0 lỗ hổng giữa!
+    assert seg.orig_start <= 1142.0 <= seg.orig_end

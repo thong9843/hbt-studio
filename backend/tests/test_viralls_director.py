@@ -246,13 +246,17 @@ def test_generate_viralls_script_calls_gemini_3_1_flash_lite_vision(tmp_path: Pa
         allow_offline_fallback=False,
     )
 
-    assert len(captured_requests) == 1
-    req_url, req_body = captured_requests[0]
-    assert "gemini-3.1-flash-lite:generateContent" in req_url
-    parts = req_body["contents"][0]["parts"]
-    assert any("inlineData" in p and p["inlineData"]["mimeType"] == "image/jpeg" for p in parts)
+    assert len(captured_requests) == 2
+    p1_url, p1_body = captured_requests[0]
+    p2_url, p2_body = captured_requests[1]
+    assert "gemini-3.6-flash:generateContent" in p1_url
+    assert "gemini-3.6-flash:generateContent" in p2_url
+    assert all("inlineData" not in p for p in p1_body["contents"][0]["parts"])
+    p2_parts = p2_body["contents"][0]["parts"]
+    assert any("inlineData" in p and p["inlineData"]["mimeType"] == "image/jpeg" for p in p2_parts)
 
     assert res.used_fallback is False
+    assert res.director_model_used == "gemini-3.6-flash"
     assert 5 <= len(res.beats) <= 10
     assert res.hero_beat_id == "b03"
     assert res.thumbnail.focus_xy == (0.6, 0.4)
@@ -475,7 +479,7 @@ def test_v5_duration_presets_antiduplicate_and_prompt_rules(tmp_path: Path) -> N
     )
     assert len(res_story.beats) == 12
     assert "260–340" in prompts[0]
-    assert "banned_shot_ids" in prompts[0]
+    assert any("banned_shot_ids" in p for p in prompts)
 
 
 def test_v51_shot_contact_sheet_banned_exclusion_and_single_shot_zoom_lock(
@@ -962,7 +966,7 @@ def test_v54_prompt_shot_transcripts_single_story_lock_and_default_off(tmp_path:
         allow_offline_fallback=False,
     )
     assert "KHÓA 1 CÂU CHUYỆN DUY NHẤT (`Bugatti tại Việt Nam`)" in captured_prompts[0]
-    assert 'GỐC ĐANG NÓI: "Ông Vũ sở hữu Veyron 40 tỷ"' in captured_prompts[0]
+    assert any('GỐC ĐANG NÓI: "Ông Vũ sở hữu Veyron 40 tỷ"' in p for p in captured_prompts)
     # Mặc định callout_reveal_mode = "off" -> hạ freeze_red_callout về slow_push_in
     assert all(b.impact_fx != "freeze_red_callout" for b in res.beats)
 
@@ -1077,3 +1081,214 @@ def test_v541_visual_dhash_dedupe_white_logo_ban_and_drop_silent_dead_beats(
         )
         == []
     )
+
+
+def test_v55_model_ladder_key_pool_rotation_and_two_pass_hybrid_broll(tmp_path: Path) -> None:
+    from hbt.viralls.vision_director import resolve_viralls_director_model
+
+    # 1. Phân tầng model: tuyệt đối không hạ về Gemini 2.x
+    assert resolve_viralls_director_model("gemini-3.6-flash") == [
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    assert resolve_viralls_director_model("gemini-3.5-flash-lite") == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    assert resolve_viralls_director_model("gemini-3.1-flash-lite") == ["gemini-3.1-flash-lite"]
+    assert resolve_viralls_director_model("gemini-2.5-flash") == [
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+
+    # 2. Xoay hết pool API key trên model 3.6 trước khi trượt sang 3.5-flash-lite
+    clip = tmp_path / "hybrid.mp4"
+    _make_synthetic_clip(clip, duration_s=10.0)
+    cs_path = tmp_path / "contact_sheet.jpg"
+    Image.new("RGB", (640, 360), (20, 20, 20)).save(cs_path)
+    shots = [
+        ShotInfo(
+            shot_id="S01",
+            start=0.0,
+            end=2.5,
+            mid=1.25,
+            visual_cluster_id="C01",
+            source_transcript="Bugatti Veyron tại Việt Nam",
+        ),
+        ShotInfo(
+            shot_id="S02",
+            start=2.5,
+            end=5.0,
+            mid=3.75,
+            visual_cluster_id="C02",
+            source_transcript="Xưởng Nhết TV chế tạo xe",
+        ),
+        ShotInfo(
+            shot_id="S03",
+            start=5.0,
+            end=7.5,
+            mid=6.25,
+            visual_cluster_id="C03",
+            source_transcript="Xe lăn bánh hoàn thiện",
+        ),
+        ShotInfo(
+            shot_id="S04",
+            start=7.5,
+            end=10.0,
+            mid=8.75,
+            visual_cluster_id="C04",
+            source_transcript="Kết thúc hành trình",
+        ),
+    ]
+    src_meta = SourceMeta(
+        url="https://youtube.com/watch?v=hybrid",
+        original_title="Bugatti tại Việt Nam",
+        selected_story_chapter="Bugatti tại Việt Nam",
+        duration_sec=10.0,
+        shots=shots,
+    )
+
+    attempts: list[tuple[str, str]] = []
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        key_used = request.headers.get("x-goog-api-key", "")
+        url_str = str(request.url)
+        model_id = url_str.split("/models/")[1].split(":")[0]
+        attempts.append((model_id, key_used))
+
+        # 3.6-flash hết quota (429) trên cả 2 key -> mới rơi xuống 3.5-flash-lite
+        if model_id == "gemini-3.6-flash":
+            return httpx.Response(429, json={"error": {"message": "Quota exceeded"}})
+
+        body = json.loads(request.content.decode("utf-8"))
+        has_img = any("inlineData" in p for p in body["contents"][0]["parts"])
+        if not has_img:
+            p1 = {
+                "headline_text": "SỰ THẬT BUGATTI TẠI VIỆT NAM",
+                "thumbnail_hook": "XE TỰ CHẾ VIỆT",
+                "hero_beat_id": "b04",
+                "beats": [
+                    {
+                        "id": "b01",
+                        "beat_role": "hook",
+                        "intensity": 5,
+                        "voice": "Bạn nghĩ Việt Nam không có Bugatti thật sao?",
+                        "visual_intent": "Siêu xe Bugatti Veyron tại Việt Nam",
+                        "broll_entity_en": "Bugatti Veyron",
+                        "broll_query": "Bugatti Veyron",
+                    },
+                    {
+                        "id": "b02",
+                        "beat_role": "setup",
+                        "intensity": 2,
+                        "voice": "Ban đầu chiếc Veyron này mang hai tông đen đỏ nổi bật.",
+                        "visual_intent": "Bugatti Veyron hai tông màu đen đỏ",
+                        "broll_entity_en": "Bugatti Veyron",
+                        "broll_query": "Bugatti Veyron red black",
+                    },
+                    {
+                        "id": "b03",
+                        "beat_role": "build",
+                        "intensity": 3,
+                        "voice": "Chưa dừng lại ở đó, đến 2018 xe đổi sang màu trắng.",
+                        "visual_intent": "Bugatti Veyron màu trắng tinh khôi",
+                        "broll_entity_en": "Bugatti Veyron",
+                        "broll_query": "Bugatti Veyron white",
+                    },
+                    {
+                        "id": "b04",
+                        "beat_role": "twist",
+                        "intensity": 4,
+                        "voice": "Thế nhưng bất ngờ nằm ở nhóm bạn trẻ tự chế Chiron.",
+                        "visual_intent": "Xưởng Nhết TV chế khung xe",
+                        "broll_entity_en": "Bugatti Chiron",
+                        "broll_query": "Bugatti Chiron",
+                    },
+                    {
+                        "id": "b05",
+                        "beat_role": "payoff",
+                        "intensity": 4,
+                        "voice": "Và thành phẩm lăn bánh ngoài phố khiến cả thế giới nể phục.",
+                        "visual_intent": "Xe tự chế lăn bánh hoàn thiện",
+                        "broll_entity_en": "Bugatti Chiron",
+                        "broll_query": "Bugatti Chiron",
+                    },
+                ],
+            }
+            return httpx.Response(
+                200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(p1)}]}}]}
+            )
+
+        p2 = {
+            "banned_shot_ids": [],
+            "hero_beat_id": "b04",
+            "beats": [
+                {
+                    "id": "b01",
+                    "visual_source": "source_video",
+                    "shot_ids": ["S01"],
+                    "src_start": 0.0,
+                    "src_end": 2.5,
+                    "visual_match": "Bugatti Veyron tại Việt Nam",
+                },
+                {
+                    "id": "b02",
+                    "visual_source": "wikimedia_photo",
+                    "broll_entity_en": "Bugatti Veyron",
+                    "broll_query": "Bugatti Veyron red black",
+                    "visual_match": "Ảnh Wikimedia Veyron đen đỏ",
+                },
+                {
+                    "id": "b03",
+                    "visual_source": "wikimedia_photo",
+                    "broll_entity_en": "Bugatti Veyron",
+                    "broll_query": "Bugatti Veyron white",
+                    "visual_match": "Ảnh Wikimedia Veyron trắng",
+                },
+                {
+                    "id": "b04",
+                    "visual_source": "source_video",
+                    "shot_ids": ["S02"],
+                    "src_start": 2.5,
+                    "src_end": 5.0,
+                    "visual_match": "Xưởng Nhết TV",
+                },
+                {
+                    "id": "b05",
+                    "visual_source": "source_video",
+                    "shot_ids": ["S03"],
+                    "src_start": 5.0,
+                    "src_end": 7.5,
+                    "visual_match": "Thành phẩm xe lăn bánh",
+                },
+            ],
+        }
+        return httpx.Response(
+            200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(p2)}]}}]}
+        )
+
+    k1 = "AIzaSyPoolKeyOne123456789012345678901234"
+    k2 = "AIzaSyPoolKeyTwo123456789012345678901234"
+    res = generate_viralls_script(
+        clip,
+        src_meta,
+        director_model="gemini-3.6-flash",
+        reuse_existing_contact_sheet=True,
+        contact_sheet_path=cs_path,
+        api_key=f"{k1},{k2}",
+        transport=httpx.MockTransport(fallback_handler),
+        allow_offline_fallback=False,
+    )
+
+    assert attempts[0] == ("gemini-3.6-flash", k1)
+    assert attempts[1] == ("gemini-3.6-flash", k2)
+    assert attempts[2] == ("gemini-3.5-flash-lite", k1)
+    assert res.director_model_used == "gemini-3.5-flash-lite"
+    assert res.model == "gemini-3.5-flash-lite"
+    wiki_beats = [b for b in res.beats if b.visual_source == "wikimedia_photo"]
+    assert len(wiki_beats) == 2
+    assert wiki_beats[0].broll_query == "Bugatti Veyron red black"
+    assert wiki_beats[1].broll_query == "Bugatti Veyron white"
+    assert all(b.shot_ids == [] for b in wiki_beats)

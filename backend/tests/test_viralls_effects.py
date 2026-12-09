@@ -510,3 +510,95 @@ def test_v541_google_flow_png_overlays_and_screen_blend(tmp_path) -> None:
         src_aspect=16.0 / 9.0,
     )
     assert "viralls_overlays/bg_drama_crimson.png" in bank_drama.overlays_used
+
+
+def test_v55_wikimedia_broll_60fps_render_and_karaoke_shadow_fix(tmp_path) -> None:
+    from hbt.viralls.effects import KaraokePhrase, KaraokeWord, compute_karaoke_word_coverage
+
+    src = tmp_path / "src_16x9.mp4"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:size=640x360:rate=30:duration=2.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(src),
+        ],
+        timeout=20.0,
+    )
+    wiki_jpg = tmp_path / "wiki_car.jpg"
+    wiki_im = Image.new("RGB", (960, 540), (210, 45, 55))
+    ImageDraw.Draw(wiki_im).rectangle((180, 120, 780, 420), fill=(245, 245, 250))
+    wiki_im.save(wiki_jpg, format="JPEG")
+    wiki_im.close()
+
+    w1 = KaraokeWord(text="Bạn", start_s=0.0, end_s=0.35, phrase_idx=0)
+    w2 = KaraokeWord(text="thấy", start_s=0.35, end_s=0.70, phrase_idx=0)
+    w3 = KaraokeWord(text="Đam", start_s=1.0, end_s=1.25, phrase_idx=1)
+    w4 = KaraokeWord(text="mê", start_s=1.25, end_s=1.50, phrase_idx=1)
+    w5 = KaraokeWord(text="lớn", start_s=1.50, end_s=1.80, phrase_idx=1)
+    phrases = [
+        KaraokePhrase(phrase_idx=0, start_s=0.0, end_s=0.70, words=(w1, w2)),
+        KaraokePhrase(phrase_idx=1, start_s=1.0, end_s=1.80, words=(w3, w4, w5)),
+    ]
+    # Kiểm tra select_active_phrase không để đuôi cụm trước nuốt cụm sau dù sát nhau
+    tight_p0 = KaraokePhrase(phrase_idx=0, start_s=0.0, end_s=0.99, words=(w1, w2))
+    tight_p1 = KaraokePhrase(phrase_idx=1, start_s=1.0, end_s=1.80, words=(w3, w4, w5))
+    picked = VirallsOverlayBank.select_active_phrase([tight_p0, tight_p1], 1.02)
+    assert picked is not None and picked.phrase_idx == 1
+
+    plan = TimeLockPlan(
+        source_duration_sec=2.0,
+        total_duration_sec=2.0,
+        beats=[
+            LockedBeat(
+                beat_id="b01",
+                beat_index=0,
+                timeline_start=0.0,
+                timeline_end=1.0,
+                duration_sec=1.0,
+                orig_src_start=0.0,
+                orig_src_end=1.0,
+                eff_src_start=0.0,
+                eff_src_end=1.0,
+                voice="Bạn thấy",
+                shot_ids=["S01"],
+                shot_clips=[ShotClip(shot_id="S01", src_start=0.0, src_end=1.0, timeline_dur=1.0)],
+            ),
+            LockedBeat(
+                beat_id="b02",
+                beat_index=1,
+                timeline_start=1.0,
+                timeline_end=2.0,
+                duration_sec=1.0,
+                orig_src_start=1.0,
+                orig_src_end=2.0,
+                eff_src_start=1.0,
+                eff_src_end=2.0,
+                voice="Đam mê lớn",
+                visual_source="wikimedia_photo",
+                broll_image_path=str(wiki_jpg),
+            ),
+        ],
+    )
+    assert compute_karaoke_word_coverage(plan, phrases) == 1.0
+
+    out_mp4 = tmp_path / "wiki_render.mp4"
+    render_viralls_video_stream(
+        plan,
+        src,
+        VirallsStyle(headline_text="BUGATTI", credit_label="Credit: @demo"),
+        out_mp4,
+        width=360,
+        height=640,
+        fps=30,
+        karaoke_phrases=phrases,
+    )
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 1024

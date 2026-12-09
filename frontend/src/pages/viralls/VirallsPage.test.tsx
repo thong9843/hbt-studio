@@ -546,4 +546,70 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     await user.click(shortBtns[0]);
     expect(shortBtns[0]).toHaveAttribute('aria-pressed', 'true');
   });
+
+  it('renders director model selector and passes director_model on create and regenerate', async () => {
+    const user = userEvent.setup();
+    let createPayload: Record<string, unknown> | null = null;
+    let regenPayload: Record<string, unknown> | null = null;
+
+    stubFetch(
+      baseRoutes({
+        'POST /api/viralls/projects': (_url: string, init?: RequestInit) => {
+          createPayload = JSON.parse(String(init?.body ?? '{}'));
+          return jsonResp({ job_id: 'job-dir-1', slug: 'demo-viralls' }, 202);
+        },
+        'POST /api/viralls/projects/demo-viralls/regenerate-script': (
+          _url: string,
+          init?: RequestInit,
+        ) => {
+          regenPayload = JSON.parse(String(init?.body ?? '{}'));
+          return jsonResp(demoDetail);
+        },
+      }),
+    );
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/viralls" element={<VirallsPage />} />
+      </Routes>,
+      '/viralls?slug=demo-viralls',
+    );
+
+    const createModelSel = await screen.findByRole('combobox', { name: 'Mô hình AI đạo diễn' });
+    expect(createModelSel).toHaveTextContent('Gemini 3.6 Flash · Kịch bản sâu');
+    await user.click(createModelSel);
+    expect(
+      screen.getByRole('option', { name: 'Gemini 3.6 Flash · Kịch bản sâu' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('option', { name: 'Gemini 3.5 Flash Lite · 500 lượt/ngày' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('option', { name: 'Gemini 3.1 Flash Lite · Siêu nhẹ' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('option', { name: 'Gemini 3.5 Flash Lite · 500 lượt/ngày' }));
+    await user.type(
+      screen.getByPlaceholderText('https://youtube.com/shorts/... hoặc link video dài < 90s/clip'),
+      'https://youtube.com/watch?v=NBXXv3YL9Zk',
+    );
+    await user.click(screen.getByRole('button', { name: 'Phân tích & Tạo kịch bản' }));
+    expect(createPayload).not.toBeNull();
+    expect((createPayload as Record<string, unknown> | null)?.director_model).toBe(
+      'gemini-3.5-flash-lite',
+    );
+
+    const editModelSel = screen.getByRole('combobox', { name: 'Mô hình AI đạo diễn dự án' });
+    await user.click(editModelSel);
+    await user.click(screen.getByRole('option', { name: 'Gemini 3.5 Flash Lite · 500 lượt/ngày' }));
+    const ctxToggles = screen.getAllByRole('button', {
+      name: /Ghi chú sự thật & Link tham khảo/,
+    });
+    await user.click(ctxToggles[ctxToggles.length - 1]);
+    await user.click(screen.getByRole('button', { name: 'Viết lại kịch bản AI' }));
+    expect(regenPayload).not.toBeNull();
+    expect((regenPayload as Record<string, unknown> | null)?.director_model).toBe(
+      'gemini-3.5-flash-lite',
+    );
+  });
 });

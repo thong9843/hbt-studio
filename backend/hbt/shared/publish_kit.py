@@ -151,6 +151,7 @@ class PublishKit:
     source_title: str = ""
     source_platform: str = ""
     references: list[str] = field(default_factory=list)
+    wikimedia_credits: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -170,6 +171,9 @@ class PublishKit:
             source_title=str(data.get("source_title") or "").strip(),
             source_platform=str(data.get("source_platform") or "").strip(),
             references=[str(r).strip() for r in (data.get("references") or []) if str(r).strip()],
+            wikimedia_credits=[
+                str(w).strip() for w in (data.get("wikimedia_credits") or []) if str(w).strip()
+            ],
         )
 
 
@@ -327,6 +331,7 @@ def _build_offline_publish_kit(
     source_title: str = "",
     source_platform: str = "",
     references: Sequence[str] | None = None,
+    wikimedia_credits: Sequence[str] | None = None,
 ) -> PublishKit:
     clean_title = _clean_no_clickbait(title) or "Kiến thức thú vị mỗi ngày"
     clean_segs = [_clean_no_clickbait(s) for s in segments_text if _clean_no_clickbait(s)]
@@ -428,6 +433,7 @@ def _build_offline_publish_kit(
         source_title=s_title,
         source_platform=platform,
         references=refs,
+        wikimedia_credits=[str(w).strip() for w in (wikimedia_credits or ()) if str(w).strip()],
     )
 
 
@@ -499,6 +505,7 @@ def build_publish_kit(
     source_title: str = "",
     source_platform: str = "",
     references: Sequence[str] | None = None,
+    wikimedia_credits: Sequence[str] | None = None,
 ) -> PublishKit:
     """Tạo Publish Kit Pro: thử nâng chất bằng `gemini-3.1-flash-lite` (timeout 10s),
     luôn rơi về bộ sinh tất định Offline Fallback sạch 100% khi thiếu key hoặc mất mạng.
@@ -515,6 +522,7 @@ def build_publish_kit(
         source_title=source_title,
         source_platform=source_platform,
         references=references,
+        wikimedia_credits=wikimedia_credits,
     )
 
     # Trong pytest không gọi mạng thật trừ khi test truyền mock transport hoặc api_key tường minh
@@ -613,6 +621,7 @@ def build_publish_kit(
         source_title=offline_kit.source_title,
         source_platform=offline_kit.source_platform,
         references=offline_kit.references,
+        wikimedia_credits=offline_kit.wikimedia_credits,
     )
 
 
@@ -683,7 +692,7 @@ def format_publish_txt(
                 ]
             )
         )
-    if kit.source_credit or kit.source_url or kit.references:
+    if kit.source_credit or kit.source_url or kit.references or kit.wikimedia_credits:
         ref_lines = ["[Nguồn & Bản quyền]"]
         credit_clean = kit.source_credit.removeprefix("Credit:").strip() or "@source"
         ref_lines.append(f"Credit: {credit_clean}")
@@ -693,6 +702,10 @@ def format_publish_txt(
             ref_lines.append("References:")
             for ref in kit.references:
                 ref_lines.append(f"- {ref}")
+        if kit.wikimedia_credits:
+            ref_lines.append("Ảnh tư liệu:")
+            for wc in kit.wikimedia_credits:
+                ref_lines.append(f"- {wc}")
         ref_lines.append(
             "Lưu ý: Nội dung được biên tập, cắt dựng và thuyết minh lại nhằm mục đích "
             "giải trí / chia sẻ thông tin."

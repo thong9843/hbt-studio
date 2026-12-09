@@ -1078,30 +1078,37 @@ def _build_single_story_segments_for_chapter(
     *,
     max_total_s: float,
 ) -> list[SelectedSegment]:
-    """Trích 2–3 đoạn trong 1 chương trọng tâm + 2–3 lát B-roll sạch cùng chủ thể."""
+    """Trích liền mạch chương ngắn <=150s (không đục lỗ giữa) hoặc 2–3 đoạn cho chương dài."""
     dur = max(1.0, float(duration_sec))
     ch_title = str(chosen_ch.get("title") or "").strip()
     raw_st = max(0.0, float(chosen_ch.get("start_time") or 0.0))
     raw_en = min(dur, max(raw_st + 8.0, float(chosen_ch.get("end_time") or (raw_st + 40.0))))
     raw_span = raw_en - raw_st
-    # Né bumper tiêu đề chương đầu/cuối (~3s đen đặc) khi chương đủ dài
-    ch_st = round(raw_st + (3.2 if raw_span >= 35.0 else 0.0), 2)
-    ch_en = round(raw_en - (4.0 if raw_span >= 45.0 else 0.0), 2)
-    if ch_en - ch_st < 10.0:
-        ch_st, ch_en = raw_st, raw_en
-    ch_span = ch_en - ch_st
+    at_video_tail = raw_en >= dur - 8.0
 
-    raw: list[dict[str, Any]] = []
-    if ch_span <= min(46.0, max_total_s * 0.72):
-        raw.append(
+    # Chương ngắn <= 150s: bỏ 4s bumper đầu chương + 9s outro cuối video -> trích 1 khúc liền mạch
+    if raw_span <= 150.0:
+        ch_st = round(raw_st + (4.0 if raw_span >= 35.0 else 0.0), 2)
+        if at_video_tail and raw_span >= 45.0:
+            end_trim = 9.0
+        elif raw_span >= 45.0:
+            end_trim = 3.0
+        else:
+            end_trim = 0.0
+        ch_en = round(raw_en - end_trim, 2)
+        if ch_en - ch_st < 10.0:
+            ch_st, ch_en = raw_st, raw_en
+        ch_span = ch_en - ch_st
+        raw: list[dict[str, Any]] = [
             {
                 "orig_start": round(ch_st, 2),
                 "orig_end": round(ch_en, 2),
                 "chapter_title": ch_title,
-                "reason": f"Trọng tâm 1 câu chuyện: {ch_title}",
+                "reason": f"Trích liền mạch 1 câu chuyện: {ch_title}",
                 "is_broll_supplement": False,
             }
-        )
+        ]
+        eff_max_total = max(max_total_s, ch_span + 35.0)
         if ch_span < 34.0 and max_total_s >= 60.0:
             opener_max = max(8.0, min(11.0, ch_span * 0.22))
             open_st = 4.0 if ch_st > 16.0 else 0.0
@@ -1116,37 +1123,58 @@ def _build_single_story_segments_for_chapter(
                         "is_broll_supplement": True,
                     },
                 )
-    else:
-        target_cov = min(ch_span, max(54.0, min(92.0, max_total_s * 0.85)))
-        n_slices = 2 if target_cov <= 64.0 else 3
-        slice_len = min(34.0, max(16.0, target_cov / n_slices))
-        peak_h = max(
-            (h for h in heatmap if ch_st <= float(h.get("start_time") or 0.0) <= ch_en),
-            key=lambda h: float(h.get("value") or 0.0),
-            default=None,
-        )
-        anchors = [ch_st]
-        if n_slices == 3:
-            mid_t = (
-                float(peak_h.get("start_time") or (ch_st + ch_span * 0.45)) - slice_len * 0.4
-                if peak_h is not None
-                else (ch_st + (ch_span - slice_len) * 0.48)
+        elif ch_span < 55.0 and max_total_s >= 75.0:
+            broll_rows = _select_broll_supplement_segments(
+                chosen_ch, all_chapters, heatmap, dur, target_extra_s=24.0
             )
-            anchors.append(max(ch_st + slice_len + 1.0, min(ch_en - slice_len * 2, mid_t)))
-        anchors.append(max(ch_st + slice_len + 1.0, ch_en - slice_len))
-        for st_a in anchors:
-            s0 = round(max(ch_st, min(ch_en - 8.0, st_a)), 2)
-            e0 = round(min(ch_en, s0 + slice_len), 2)
-            if e0 - s0 >= 8.0:
-                raw.append(
-                    {
-                        "orig_start": s0,
-                        "orig_end": e0,
-                        "chapter_title": ch_title,
-                        "reason": f"Trọng tâm 1 câu chuyện: {ch_title}",
-                        "is_broll_supplement": False,
-                    }
-                )
+            if broll_rows:
+                raw.extend(broll_rows)
+        return _normalize_selected_segments(
+            raw,
+            all_chapters,
+            dur,
+            max_total_s=eff_max_total,
+            max_seg_len=max(48.0, ch_span + 2.0),
+        )
+
+    # Né bumper tiêu đề chương đầu/cuối (~3s đen đặc) khi chương đủ dài
+    ch_st = round(raw_st + (3.2 if raw_span >= 35.0 else 0.0), 2)
+    ch_en = round(raw_en - (4.0 if raw_span >= 45.0 else 0.0), 2)
+    if ch_en - ch_st < 10.0:
+        ch_st, ch_en = raw_st, raw_en
+    ch_span = ch_en - ch_st
+
+    raw = []
+    target_cov = min(ch_span, max(54.0, min(92.0, max_total_s * 0.85)))
+    n_slices = 2 if target_cov <= 64.0 else 3
+    slice_len = min(34.0, max(16.0, target_cov / n_slices))
+    peak_h = max(
+        (h for h in heatmap if ch_st <= float(h.get("start_time") or 0.0) <= ch_en),
+        key=lambda h: float(h.get("value") or 0.0),
+        default=None,
+    )
+    anchors = [ch_st]
+    if n_slices == 3:
+        mid_t = (
+            float(peak_h.get("start_time") or (ch_st + ch_span * 0.45)) - slice_len * 0.4
+            if peak_h is not None
+            else (ch_st + (ch_span - slice_len) * 0.48)
+        )
+        anchors.append(max(ch_st + slice_len + 1.0, min(ch_en - slice_len * 2, mid_t)))
+    anchors.append(max(ch_st + slice_len + 1.0, ch_en - slice_len))
+    for st_a in anchors:
+        s0 = round(max(ch_st, min(ch_en - 8.0, st_a)), 2)
+        e0 = round(min(ch_en, s0 + slice_len), 2)
+        if e0 - s0 >= 8.0:
+            raw.append(
+                {
+                    "orig_start": s0,
+                    "orig_end": e0,
+                    "chapter_title": ch_title,
+                    "reason": f"Trọng tâm 1 câu chuyện: {ch_title}",
+                    "is_broll_supplement": False,
+                }
+            )
 
     eff_max_total = max_total_s
     if max_total_s >= 75.0:
@@ -1171,7 +1199,7 @@ def _enforce_single_chapter_segments(
     *,
     max_total_s: float,
 ) -> list[SelectedSegment]:
-    """Khóa >=80% mạch chính trong 1 chương & kèm B-roll sạch nếu chương nghèo cảnh."""
+    """Khóa >=80% mạch chính trong 1 chương & không đục lỗ chương ngắn <=150s."""
     ch_title = str(chosen_ch.get("title") or "").strip()
     ch_st = max(0.0, float(chosen_ch.get("start_time") or 0.0))
     ch_en = min(
@@ -1186,6 +1214,27 @@ def _enforce_single_chapter_segments(
         max(0.0, min(s.orig_end, ch_en + 1.5) - max(s.orig_start, ch_st - 1.5))
         for s in primary_segs
     )
+
+    if ch_span <= 150.0:
+        has_internal_gap = any(
+            primary_segs[i + 1].orig_start - primary_segs[i].orig_end > 2.0
+            for i in range(len(primary_segs) - 1)
+        )
+        expected_body = max(10.0, ch_span - (13.0 if ch_en >= float(duration_sec) - 8.0 else 7.0))
+        if (
+            not primary_segs
+            or has_internal_gap
+            or (in_ch_dur / max(1.0, total_dur)) < 0.80
+            or in_ch_dur < expected_body * 0.80
+        ):
+            return _build_single_story_segments_for_chapter(
+                chosen_ch,
+                all_chapters,
+                heatmap,
+                duration_sec,
+                max_total_s=max_total_s,
+            )
+
     long_chapter_covered = ch_span <= 70.0 or (
         bool(primary_segs)
         and total_dur >= min(74.0, ch_span * 0.58)
@@ -1199,7 +1248,7 @@ def _enforce_single_chapter_segments(
         and long_chapter_covered
     ):
         has_broll = any(getattr(s, "is_broll_supplement", False) for s in segments)
-        if not has_broll and max_total_s >= 75.0:
+        if not has_broll and max_total_s >= 75.0 and ch_span > 150.0:
             broll_rows = _select_broll_supplement_segments(
                 chosen_ch, all_chapters, heatmap, duration_sec, target_extra_s=30.0
             )

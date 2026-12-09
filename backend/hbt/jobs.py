@@ -2093,6 +2093,7 @@ class JobManager:
         mute_source_on_vo: bool = True,
         target_duration_preset: str = "standard_65s",
         bgm_track: str = "auto",
+        director_model: str = "gemini-3.6-flash",
     ) -> Job:
         """Đưa job tạo dự án Viralls (Ingest + Vision Director) vào hàng đợi chung."""
         clean_url = (url or "").strip()
@@ -2129,6 +2130,7 @@ class JobManager:
             "mute_source_on_vo": bool(mute_source_on_vo),
             "target_duration_preset": target_duration_preset or "standard_65s",
             "bgm_track": (bgm_track or "auto").strip() or "auto",
+            "director_model": (director_model or "gemini-3.6-flash").strip() or "gemini-3.6-flash",
         }
         job._progress(
             3.0,
@@ -2145,8 +2147,14 @@ class JobManager:
 
     def _run_viralls_create(self, job: Job) -> None:
         """Thực thi chuỗi Ingest -> Contact Sheet -> AI Vision Director cho dự án Viralls."""
+        from hbt.viralls.broll import resolve_viralls_wikimedia_broll
         from hbt.viralls.ingest import ingest_source
-        from hbt.viralls.models import ScriptMeta, VirallsProject, VirallsStyle
+        from hbt.viralls.models import (
+            DEFAULT_VIRALLS_DIRECTOR_MODEL,
+            ScriptMeta,
+            VirallsProject,
+            VirallsStyle,
+        )
         from hbt.viralls.storage import save_viralls_project, viralls_project_dir
         from hbt.viralls.vision_director import generate_viralls_script
 
@@ -2163,6 +2171,10 @@ class JobManager:
         mute_source_on_vo = bool(opts.get("mute_source_on_vo", True))
         target_duration_preset = str(opts.get("target_duration_preset") or "standard_65s")
         bgm_track = str(opts.get("bgm_track") or "auto").strip() or "auto"
+        director_model = (
+            str(opts.get("director_model") or DEFAULT_VIRALLS_DIRECTOR_MODEL).strip()
+            or DEFAULT_VIRALLS_DIRECTOR_MODEL
+        )
         ws = self.storage.workspace_dir
         pdir = viralls_project_dir(ws, job.slug)
         pdir.mkdir(parents=True, exist_ok=True)
@@ -2205,9 +2217,24 @@ class JobManager:
                     callout_reveal_mode=callout_reveal_mode,  # type: ignore[arg-type]
                     mute_source_on_vo=mute_source_on_vo,
                     target_duration_preset=target_duration_preset,  # type: ignore[arg-type]
+                    director_model=director_model,
+                    workspace_dir=ws,
                     allow_offline_fallback=True,
                 )
                 job.token.check()
+
+                final_beats = list(script_res.beats)
+                final_wiki_credits = list(script_res.wikimedia_credits)
+                if any(b.visual_source == "wikimedia_photo" for b in final_beats):
+                    try:
+                        final_beats, final_wiki_credits = resolve_viralls_wikimedia_broll(
+                            final_beats,
+                            self.library_dir,
+                            source_path=ing.source_path,
+                            shots=script_res.shots or eff_source.shots,
+                        )
+                    except Exception as exc:
+                        log.warning("Không tải được ảnh Wikimedia cho '%s': %s", job.slug, exc)
 
                 saved_source = eff_source.model_copy(
                     update={
@@ -2215,6 +2242,7 @@ class JobManager:
                         "shots": script_res.shots or eff_source.shots,
                     }
                 )
+                dir_used = script_res.director_model_used or script_res.model
                 proj = VirallsProject(
                     slug=job.slug,
                     source=saved_source,
@@ -2228,12 +2256,16 @@ class JobManager:
                         callout_reveal_mode=callout_reveal_mode,  # type: ignore[arg-type]
                         target_duration_preset=target_duration_preset,  # type: ignore[arg-type]
                         bgm_track=bgm_track,
+                        director_model=director_model,  # type: ignore[arg-type]
                     ),
-                    beats=script_res.beats,
+                    beats=final_beats,
                     thumbnail=script_res.thumbnail,
+                    wikimedia_credits=final_wiki_credits,
                     script_meta=ScriptMeta(
                         used_fallback=script_res.used_fallback,
                         model_used=script_res.model,
+                        director_model_requested=director_model,
+                        director_model_used=dir_used,
                         fallback_reason=script_res.fallback_reason,
                     ),
                 )

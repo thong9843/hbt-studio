@@ -1565,6 +1565,12 @@ export const vi = {
       dramatic_narration: 'Tường thuật kịch tính',
     },
     voiceLabel: 'Giọng VieNeu',
+    directorModelLabel: 'Mô hình AI đạo diễn',
+    directorModels: {
+      'gemini-3.6-flash': 'Gemini 3.6 Flash · Kịch bản sâu',
+      'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite · 500 lượt/ngày',
+      'gemini-3.1-flash-lite': 'Gemini 3.1 Flash Lite · Siêu nhẹ',
+    },
     analyzeBtn: 'Phân tích & Tạo kịch bản',
     radarInputLabel: 'Kênh @handle hoặc từ khóa xu hướng',
     radarInputPlaceholder: '@tenkenh hoặc từ khóa chủ đề...',

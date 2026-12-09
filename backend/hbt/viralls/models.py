@@ -9,6 +9,18 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 VIRALLS_AI_MODEL = "gemini-3.1-flash-lite"
+VirallsDirectorModel = Literal[
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+VIRALLS_DIRECTOR_MODELS: tuple[str, ...] = (
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
+DEFAULT_VIRALLS_DIRECTOR_MODEL: VirallsDirectorModel = "gemini-3.6-flash"
+VisualSource = Literal["source_video", "wikimedia_photo"]
 DEFAULT_SOURCE_CACHE_MAX_BYTES = 2 * 1024**3  # 2 GB LRU source cache
 MAX_INTENSITY_FIVE_BEATS = 2
 MAX_FREEZE_CALLOUT_BEATS = 1
@@ -145,6 +157,17 @@ class SourceMeta(BaseModel):
         return "Credit: @source"
 
 
+class WikimediaCredit(BaseModel):
+    """Thông tin ghi nhận nguồn ảnh tư liệu Wikimedia Commons cho Publish Kit."""
+
+    beat_id: str = ""
+    title: str = ""
+    url: str = ""
+    artist: str = ""
+    license: str = ""
+    local_path: str = ""
+
+
 class VirallsStyle(BaseModel):
     """Phong cách kể chuyện, khung hình và tín hiệu thương hiệu của dự án Viralls."""
 
@@ -160,6 +183,17 @@ class VirallsStyle(BaseModel):
     mute_source_on_vo: bool = True
     callout_reveal_mode: CalloutRevealMode = "off"
     target_duration_preset: TargetDurationPreset = "standard_65s"
+    director_model: VirallsDirectorModel = DEFAULT_VIRALLS_DIRECTOR_MODEL
+
+    @field_validator("director_model", mode="before")
+    @classmethod
+    def _normalize_director_model(cls, value: Any) -> VirallsDirectorModel:
+        clean = str(value or "").strip()
+        while clean.startswith("models/"):
+            clean = clean[len("models/") :].strip()
+        if clean in VIRALLS_DIRECTOR_MODELS:
+            return clean  # type: ignore[return-value]
+        return DEFAULT_VIRALLS_DIRECTOR_MODEL
 
     @field_validator("credit_label")
     @classmethod
@@ -190,6 +224,13 @@ class VirallsBeat(BaseModel):
     focus_subject: str = ""
     visual_match: str = ""
     evidence_mode: EvidenceMode = "none"
+    visual_source: VisualSource = "source_video"
+    visual_intent: str = ""
+    broll_entity_en: str = ""
+    broll_query: str = ""
+    broll_image_path: str | None = None
+    broll_credit: str = ""
+    broll_url: str = ""
 
     @field_validator("focus_xy", mode="before")
     @classmethod
@@ -216,6 +257,8 @@ class ScriptMeta(BaseModel):
 
     used_fallback: bool = False
     model_used: str = VIRALLS_AI_MODEL
+    director_model_requested: str = DEFAULT_VIRALLS_DIRECTOR_MODEL
+    director_model_used: str = ""
     fallback_reason: str = ""
 
 
@@ -227,6 +270,7 @@ class VirallsProject(BaseModel):
     style: VirallsStyle = Field(default_factory=VirallsStyle)
     beats: list[VirallsBeat] = Field(default_factory=list)
     thumbnail: ThumbnailConfig = Field(default_factory=ThumbnailConfig)
+    wikimedia_credits: list[WikimediaCredit] = Field(default_factory=list)
     publish_draft: dict[str, Any] = Field(default_factory=dict)
     script_meta: ScriptMeta = Field(default_factory=ScriptMeta)
     created_at: str = Field(default_factory=now_iso)
@@ -293,5 +337,7 @@ class VirallsScriptResult(BaseModel):
     shots: list[ShotInfo] = Field(default_factory=list)
     banned_shot_ids: list[str] = Field(default_factory=list)
     model: str = VIRALLS_AI_MODEL
+    director_model_used: str = ""
+    wikimedia_credits: list[WikimediaCredit] = Field(default_factory=list)
     used_fallback: bool = False
     fallback_reason: str = ""

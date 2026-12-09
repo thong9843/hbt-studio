@@ -1204,6 +1204,9 @@ export type VirallsThumbnailPreset = 'red_spotlight' | 'split_contrast' | 'edito
 export type VirallsCalloutRevealMode = 'tease_then_reveal' | 'direct_highlight' | 'off';
 export type VirallsTargetDurationPreset =
   'short_30s' | 'short_45s' | 'standard_65s' | 'story_100s' | 'deep_180s';
+export type VirallsDirectorModel =
+  'gemini-3.6-flash' | 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite';
+export type VirallsVisualSource = 'source_video' | 'wikimedia_photo';
 
 export interface VirallsSelectedSegment {
   orig_start: number;
@@ -1257,11 +1260,14 @@ export interface VirallsStyle {
   mute_source_on_vo?: boolean;
   callout_reveal_mode?: VirallsCalloutRevealMode;
   target_duration_preset?: VirallsTargetDurationPreset;
+  director_model?: VirallsDirectorModel;
 }
 
 export interface VirallsScriptMeta {
   used_fallback: boolean;
   model_used: string;
+  director_model_requested?: string;
+  director_model_used?: string;
   fallback_reason: string;
 }
 
@@ -1278,6 +1284,22 @@ export interface VirallsBeat {
   focus_xy: [number, number];
   callout_text?: string | null;
   sfx_query?: string | null;
+  visual_source?: VirallsVisualSource;
+  visual_intent?: string;
+  broll_entity_en?: string;
+  broll_query?: string;
+  broll_image_path?: string | null;
+  broll_credit?: string;
+  broll_url?: string;
+}
+
+export interface VirallsWikimediaCredit {
+  beat_id: string;
+  title: string;
+  url: string;
+  artist?: string;
+  license?: string;
+  local_path?: string;
 }
 
 export interface VirallsThumbnailConfig {
@@ -1293,6 +1315,7 @@ export interface VirallsProject {
   style: VirallsStyle;
   beats: VirallsBeat[];
   thumbnail: VirallsThumbnailConfig;
+  wikimedia_credits?: VirallsWikimediaCredit[];
   publish_draft: Record<string, unknown>;
   script_meta?: VirallsScriptMeta;
   created_at: string;

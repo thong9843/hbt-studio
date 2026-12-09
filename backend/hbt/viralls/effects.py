@@ -9,12 +9,16 @@ import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from hbt.config import BRAND_DIR
 from hbt.pipeline.ffutil import ffmpeg_exe
+from hbt.pipeline.text import display as clean_display_token
+from hbt.pipeline.text import parse_voice
+from hbt.postv.voice_normalize import normalize_postv_voice, strip_voice_noise
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_RESOURCE_CLAMP,
     WINDOWS_LOW_PRIO_FLAGS,
@@ -777,6 +781,52 @@ def _render_karaoke_pill(
     return pill
 
 
+def _build_wikimedia_corner_badge(width: int) -> Image.Image:
+    """Nhãn góc siêu mảnh bán trong suốt (`Tư liệu · Wikimedia`, 18px) đặt trong khung 16:9."""
+    s = width / 1080.0
+    font = load_cached_font(FONT_BOLD, max(10, int(round(18 * s))))
+    text = "Tư liệu · Wikimedia"
+    probe = Image.new("RGBA", (16, 16))
+    box = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font)
+    probe.close()
+    pad_x = max(6, int(round(10 * s)))
+    pad_y = max(3, int(round(4 * s)))
+    bw = (box[2] - box[0]) + pad_x * 2
+    bh = (box[3] - box[1]) + pad_y * 2
+    badge = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(badge)
+    d.rounded_rectangle(
+        (0, 0, bw - 1, bh - 1),
+        radius=max(6, int(round(10 * s))),
+        fill=(9, 11, 16, 148),
+        outline=(255, 255, 255, 48),
+        width=1,
+    )
+    d.text((pad_x, pad_y - box[1]), text, font=font, fill=(255, 255, 255, 214))
+    return badge
+
+
+def _prepare_wikimedia_broll_rgb(
+    img_path: Path,
+    card_w: int,
+    card_h: int,
+) -> np.ndarray:
+    """Nạp ảnh Wikimedia 1 lần/beat, cắt khít 16:9 (LANCZOS) cho chuyển động 60fps O(1) RAM."""
+    target_w = max(320, int(round(card_w * 1.12)) // 2 * 2)
+    target_h = max(180, int(round(target_w * 9.0 / 16.0)) // 2 * 2)
+    with Image.open(img_path) as raw:
+        fitted = ImageOps.fit(
+            raw.convert("RGB"),
+            (target_w, target_h),
+            method=Image.Resampling.LANCZOS,
+            centering=(0.5, 0.5),
+        )
+        try:
+            return np.asarray(fitted, dtype=np.uint8).copy()
+        finally:
+            fitted.close()
+
+
 class VirallsOverlayBank:
     """Kho lớp phủ đã pre-bake (O(1) RAM) cho khung 9:16 của Viralls."""
 
@@ -895,22 +945,71 @@ class VirallsOverlayBank:
         self._karaoke_center_x = (safe_l + safe_r) // 2
         self._karaoke_bottom_y = karaoke_bottom_y
 
+        # Nhãn góc Wikimedia & kích thước khung 16:9 dùng chung cho Hybrid B-Roll
+        _, w_stg_y, _, w_stg_h = compute_smart_blur_stage_rect(width, height, 16.0 / 9.0)
+        w_card_w, w_card_h = _compute_landscape_card_size(width, 16.0 / 9.0, w_stg_h)
+        w_card_x = (width - w_card_w) // 2
+        w_card_y = w_stg_y + (w_stg_h - w_card_h) // 2
+        self.wikimedia_card_size = (w_card_w, w_card_h)
+        self.wikimedia_bezel_overlay = self.bezel_overlay
+        if self.wikimedia_bezel_overlay is None and style.frame_layout == "smart_blur":
+            wbz_arr, wbz_off, wbz_lbl = load_viralls_frame_bezel(brand_dir, w_card_w, w_card_h)
+            if wbz_arr is not None and wbz_off is not None:
+                self.wikimedia_bezel_overlay = (wbz_arr, wbz_off)
+                if wbz_lbl and wbz_lbl not in self.overlays_used:
+                    self.overlays_used.append(wbz_lbl)
+        self.wikimedia_badge = _build_wikimedia_corner_badge(width)
+        pad_in = max(8, int(round(14 * s)))
+        if style.frame_layout == "headline_frame":
+            hb_h = self.headline_bar.height if self.headline_bar is not None else 0
+            top_b = self.headline_y + hb_h + 12
+            bot_b = int(round(height * 0.78))
+            avail_h = max(120, bot_b - top_b)
+            fg_scale = min(width / 16.0, avail_h / 9.0)
+            hf_w = max(2, int(round(16.0 * fg_scale)))
+            hf_h = max(2, int(round(9.0 * fg_scale)))
+            hf_x = (width - hf_w) // 2
+            hf_y = top_b + (avail_h - hf_h) // 2
+            self.wikimedia_badge_xy = (
+                hf_x + hf_w - self.wikimedia_badge.width - pad_in,
+                hf_y + hf_h - self.wikimedia_badge.height - pad_in,
+            )
+        else:
+            self.wikimedia_badge_xy = (
+                w_card_x + w_card_w - self.wikimedia_badge.width - pad_in,
+                w_card_y + w_card_h - self.wikimedia_badge.height - pad_in,
+            )
+
+    @staticmethod
+    def select_active_phrase(
+        phrases: Sequence[KaraokePhrase],
+        t_sec: float,
+    ) -> KaraokePhrase | None:
+        """Chọn cụm Karaoke khớp `t_sec` (ưu tiên khớp đúng, tránh tail cụm trước nuốt sau)."""
+        for p in phrases:
+            if p.start_s <= t_sec <= p.end_s:
+                return p
+        for idx, p in enumerate(phrases):
+            prev_end = phrases[idx - 1].end_s + 0.002 if idx > 0 else -1e9
+            next_start = phrases[idx + 1].start_s - 0.005 if idx + 1 < len(phrases) else 1e9
+            lo = max(p.start_s - 0.04, prev_end)
+            hi = min(p.end_s + 0.07, next_start)
+            if lo <= t_sec <= hi:
+                return p
+        return None
+
     def get_karaoke_overlay(
         self,
         phrases: Sequence[KaraokePhrase],
         t_sec: float,
     ) -> tuple[Image.Image, tuple[int, int]] | None:
-        active_phrase: KaraokePhrase | None = None
-        for p in phrases:
-            if p.start_s - 0.05 <= t_sec <= p.end_s + 0.08:
-                active_phrase = p
-                break
+        active_phrase = self.select_active_phrase(phrases, t_sec)
         if active_phrase is None:
             return None
 
         active_idx = 0
         for idx, w in enumerate(active_phrase.words):
-            if t_sec >= w.start_s - 0.03:
+            if t_sec >= w.start_s - 0.015:
                 active_idx = idx
 
         key = (active_phrase.phrase_idx, active_idx)
@@ -1647,6 +1746,92 @@ def _compute_decode_size(
     return dw, dh
 
 
+def compute_karaoke_word_coverage(
+    plan: TimeLockPlan,
+    phrases: Sequence[KaraokePhrase],
+) -> float:
+    """Đo tỷ lệ từ phát âm có mốc hiển thị hợp lệ (`[beat_start, beat_end]`, chọn được)."""
+    expected_words: list[tuple[float, float, str]] = []
+    for beat in plan.beats:
+        if beat.orig_audio_mode == "pause_listen" or not (beat.voice or "").strip():
+            continue
+        clean = normalize_postv_voice(strip_voice_noise(beat.voice))
+        toks = parse_voice(clean)
+        for tok in toks:
+            disp = clean_display_token(tok["disp"]).strip()
+            if disp:
+                expected_words.append((float(beat.timeline_start), float(beat.timeline_end), disp))
+
+    if not expected_words:
+        return 1.0
+
+    flat_words = [w for p in phrases for w in p.words]
+    if len(flat_words) < len(expected_words):
+        return round(len(flat_words) / float(len(expected_words)), 4)
+
+    covered = 0
+    for idx, (b_start, b_end, _disp) in enumerate(expected_words):
+        w = flat_words[idx]
+        if (
+            w.start_s < w.end_s
+            and (w.end_s - w.start_s) >= 0.04
+            and w.start_s >= b_start - 0.005
+            and w.end_s <= b_end + 0.005
+        ):
+            t_mid = (w.start_s + w.end_s) * 0.5
+            active = VirallsOverlayBank.select_active_phrase(phrases, t_mid)
+            if active is not None and any(pw is w for pw in active.words):
+                covered += 1
+
+    return round(covered / float(len(expected_words)), 4)
+
+
+def _finalize_and_write_stage_frame(
+    frame_img: Image.Image,
+    *,
+    bank: VirallsOverlayBank,
+    karaoke_phrases: Sequence[KaraokePhrase],
+    global_t: float,
+    local_cf: int,
+    dissolve_len: int,
+    prev_stage_rgb: np.ndarray | None,
+    enc_stdin: Any,
+) -> np.ndarray:
+    """Áp cross-dissolve, phủ lớp Safe-Zone (Credit/Headline/Watermark/Karaoke) và ghi pipe."""
+    stage_arr = np.asarray(frame_img, dtype=np.uint8)
+    eff_dissolve = dissolve_len
+    if eff_dissolve > 0 and local_cf < eff_dissolve and prev_stage_rgb is not None:
+        if local_cf == 0:
+            prev_luma = float(prev_stage_rgb.mean())
+            curr_luma = float(stage_arr.mean())
+            if abs(prev_luma - curr_luma) > 55.0:
+                eff_dissolve = 0
+    if eff_dissolve > 0 and local_cf < eff_dissolve and prev_stage_rgb is not None:
+        u = (local_cf + 1) / float(eff_dissolve + 1)
+        alpha = 0.5 - 0.5 * math.cos(math.pi * u)
+        mixed_arr = blend_cross_dissolve_rgb(prev_stage_rgb, stage_arr, alpha)
+        frame_img.close()
+        frame_img = Image.fromarray(mixed_arr, mode="RGB")
+
+    frame_img.paste(bank.credit_badge, bank.credit_xy, bank.credit_badge)
+    if bank.smart_blur_headline is not None:
+        frame_img.paste(
+            bank.smart_blur_headline,
+            bank.smart_blur_headline_xy,
+            bank.smart_blur_headline,
+        )
+    if bank.watermark is not None:
+        frame_img.paste(bank.watermark, bank.watermark_xy, bank.watermark)
+    k_res = bank.get_karaoke_overlay(karaoke_phrases, global_t)
+    if k_res is not None:
+        k_pill, k_xy = k_res
+        frame_img.paste(k_pill, k_xy, k_pill)
+
+    enc_stdin.write(frame_img.tobytes())
+    frame_img.close()
+    return stage_arr
+
+
 def render_viralls_video_stream(
     plan: TimeLockPlan,
     source_path: Path,
@@ -1752,6 +1937,69 @@ def render_viralls_video_stream(
             cum_target = min(target_total_frames, int(round(beat.timeline_end * fps)))
             beat_frames = max(0, cum_target - emitted_frames)
             if beat_frames <= 0:
+                continue
+
+            if (
+                beat.visual_source == "wikimedia_photo"
+                and beat.broll_image_path
+                and Path(beat.broll_image_path).is_file()
+            ):
+                w_card_w, w_card_h = bank.wikimedia_card_size
+                broll_rgb = _prepare_wikimedia_broll_rgb(
+                    Path(beat.broll_image_path), w_card_w, w_card_h
+                )
+                broll_shot_key = f"wiki:{beat.broll_image_path}"
+                do_dissolve = prev_stage_rgb is not None and broll_shot_key != last_shot_key
+                dissolve_len = min(beat_frames // 2, dissolve_max_frames) if do_dissolve else 0
+                last_broll_stage_rgb: np.ndarray | None = None
+                use_pan = (beat.beat_index % 2) == 1
+
+                for f_idx in range(beat_frames):
+                    u = f_idx / max(1.0, float(beat_frames - 1))
+                    ease = 0.5 - 0.5 * math.cos(math.pi * u)
+                    if use_pan:
+                        scale_v = 1.07
+                        broll_focus = (round(0.42 + 0.16 * ease, 4), 0.5)
+                    else:
+                        scale_v = round(1.0 + 0.07 * ease, 4)
+                        broll_focus = (0.5, 0.5)
+
+                    frame_img, _ = compose_frame_with_camera(
+                        broll_rgb,
+                        width=width,
+                        height=height,
+                        frame_layout=style.frame_layout,
+                        headline_bar=bank.headline_bar,
+                        headline_y=bank.headline_y,
+                        focus_xy=broll_focus,
+                        scale=scale_v,
+                        dx=0,
+                        dy=0,
+                        bg_overlay_rgb=bank.bg_overlay_rgb,
+                        bezel_overlay=bank.wikimedia_bezel_overlay or bank.bezel_overlay,
+                    )
+                    frame_img.paste(
+                        bank.wikimedia_badge,
+                        bank.wikimedia_badge_xy,
+                        bank.wikimedia_badge,
+                    )
+                    global_t = (emitted_frames + f_idx) / float(fps)
+                    last_broll_stage_rgb = _finalize_and_write_stage_frame(
+                        frame_img,
+                        bank=bank,
+                        karaoke_phrases=karaoke_phrases,
+                        global_t=global_t,
+                        local_cf=f_idx,
+                        dissolve_len=dissolve_len,
+                        prev_stage_rgb=prev_stage_rgb,
+                        enc_stdin=enc_proc.stdin,
+                    )
+
+                del broll_rgb
+                if last_broll_stage_rgb is not None:
+                    prev_stage_rgb = last_broll_stage_rgb.copy()
+                last_shot_key = broll_shot_key
+                emitted_frames += beat_frames
                 continue
 
             clips = list(beat.shot_clips or [])
@@ -1937,47 +2185,17 @@ def render_viralls_video_stream(
                             frame_img.close()
                             frame_img = drawn_freeze
 
-                        stage_arr = np.asarray(frame_img, dtype=np.uint8)
-                        last_clip_stage_rgb = stage_arr
-                        if (
-                            dissolve_len > 0
-                            and local_cf < dissolve_len
-                            and prev_stage_rgb is not None
-                        ):
-                            # Ngắt cross-dissolve nếu độ chênh sáng 2 cảnh quá gắt -> hard cut sạch
-                            if local_cf == 0:
-                                prev_luma = float(prev_stage_rgb.mean())
-                                curr_luma = float(stage_arr.mean())
-                                if abs(prev_luma - curr_luma) > 55.0:
-                                    dissolve_len = 0
-                        if (
-                            dissolve_len > 0
-                            and local_cf < dissolve_len
-                            and prev_stage_rgb is not None
-                        ):
-                            u = (local_cf + 1) / float(dissolve_len + 1)
-                            alpha = 0.5 - 0.5 * math.cos(math.pi * u)
-                            mixed_arr = blend_cross_dissolve_rgb(prev_stage_rgb, stage_arr, alpha)
-                            frame_img.close()
-                            frame_img = Image.fromarray(mixed_arr, mode="RGB")
-
-                        # Phủ Credit + Tiêu đề 3 tầng + Watermark + Karaoke trong Safe-Zone (0 mờ)
-                        frame_img.paste(bank.credit_badge, bank.credit_xy, bank.credit_badge)
-                        if bank.smart_blur_headline is not None:
-                            frame_img.paste(
-                                bank.smart_blur_headline,
-                                bank.smart_blur_headline_xy,
-                                bank.smart_blur_headline,
-                            )
-                        if bank.watermark is not None:
-                            frame_img.paste(bank.watermark, bank.watermark_xy, bank.watermark)
-                        k_res = bank.get_karaoke_overlay(karaoke_phrases, global_t)
-                        if k_res is not None:
-                            k_pill, k_xy = k_res
-                            frame_img.paste(k_pill, k_xy, k_pill)
-
-                        enc_proc.stdin.write(frame_img.tobytes())
-                        frame_img.close()
+                        global_t = (emitted_frames + f_idx) / float(fps)
+                        last_clip_stage_rgb = _finalize_and_write_stage_frame(
+                            frame_img,
+                            bank=bank,
+                            karaoke_phrases=karaoke_phrases,
+                            global_t=global_t,
+                            local_cf=local_cf,
+                            dissolve_len=dissolve_len,
+                            prev_stage_rgb=prev_stage_rgb,
+                            enc_stdin=enc_proc.stdin,
+                        )
                         beat_f_idx += 1
                 finally:
                     if dec_proc.stdout is not None:
