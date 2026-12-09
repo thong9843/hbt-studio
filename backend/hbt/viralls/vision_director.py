@@ -333,23 +333,133 @@ def _sample_shot_mid_tile(source_path: Path, t_sec: float, tile_w: int, tile_h: 
     return Image.new("RGB", (tile_w, tile_h), (18, 22, 30))
 
 
+def is_white_logo_slide_tile(tile: Image.Image) -> bool:
+    """Phát hiện slide nền trắng chói chứa logo/chữ tĩnh (`white_ratio > 0.68` hoặc viền trắng)."""
+    arr = np.asarray(tile, dtype=np.float32)
+    if arr.size == 0 or arr.ndim < 3:
+        return False
+    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+    white_mask = (r > 232) & (g > 232) & (b > 232)
+    white_ratio = float(np.mean(white_mask))
+    if white_ratio > 0.68:
+        return True
+    h, w = white_mask.shape
+    b_px = max(2, min(h, w) // 16)
+    border_pixels = np.concatenate(
+        [
+            white_mask[:b_px, :].ravel(),
+            white_mask[-b_px:, :].ravel(),
+            white_mask[b_px:-b_px, :b_px].ravel() if h > 2 * b_px else np.empty(0, dtype=bool),
+            white_mask[b_px:-b_px, -b_px:].ravel() if h > 2 * b_px else np.empty(0, dtype=bool),
+        ]
+    )
+    border_white_ratio = float(np.mean(border_pixels)) if border_pixels.size else 0.0
+    return border_white_ratio > 0.90
+
+
 def _is_junk_transition_tile(tile: Image.Image) -> bool:
-    """Phát hiện khung chuyển cảnh đặc đơn sắc / màn hình đen / trang trắng trơ trụi."""
+    """Phát hiện khung chuyển cảnh đặc đơn sắc / màn hình đen / slide trắng chứa logo."""
     arr = np.asarray(tile, dtype=np.float32)
     if arr.size == 0:
         return True
     std_val = float(arr.std())
     if std_val < 8.0:
         return True
+    if is_white_logo_slide_tile(tile):
+        return True
     r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
     dark_ratio = float(np.mean((r < 22) & (g < 22) & (b < 22)))
     if dark_ratio >= 0.85:
         return True
-    white_ratio = float(np.mean((r > 232) & (g > 232) & (b > 232)))
     red_ratio = float(np.mean((r > 180) & (g < 45) & (b < 45)))
-    if (white_ratio > 0.88 or red_ratio > 0.85) and std_val < 22.0:
+    if red_ratio > 0.85 and std_val < 22.0:
         return True
     return False
+
+
+def _compute_tile_dhash64(tile: Image.Image) -> int:
+    """Tính 64-bit difference hash (dHash 9x8 grayscale) cho khung hình shot."""
+    gray = tile.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    arr = np.asarray(gray, dtype=np.uint8)
+    diff = arr[:, 1:] > arr[:, :-1]
+    bits = diff.ravel()
+    val = 0
+    for i, bit in enumerate(bits):
+        if bit:
+            val |= 1 << i
+    return val
+
+
+def _dhash_hamming(h1: int, h2: int) -> int:
+    return (h1 ^ h2).bit_count()
+
+
+def _compute_tile_color_hist(tile: Image.Image) -> np.ndarray:
+    """Tính histogram RGB 48-bin chuẩn hóa để bắt ảnh tĩnh/zoom nhẹ cùng tông màu."""
+    small = tile.convert("RGB").resize((32, 32), Image.Resampling.BILINEAR)
+    arr = np.asarray(small, dtype=np.uint8)
+    parts = [np.histogram(arr[..., ch], bins=16, range=(0, 256))[0] for ch in range(3)]
+    hist = np.concatenate(parts).astype(np.float32)
+    total = float(hist.sum())
+    return (hist / total) if total > 0.0 else hist
+
+
+def dedupe_visual_shots(
+    source_path: Path | None,
+    shots: Sequence[ShotInfo],
+    *,
+    tiles: Sequence[Image.Image] | None = None,
+    hamming_threshold: int = 10,
+    hist_threshold: float = 0.86,
+) -> list[ShotInfo]:
+    """Gom cụm shot giống nhau về hình ảnh bằng dHash + color histogram (`visual_cluster_id`)."""
+    shot_list = list(shots)
+    if not shot_list:
+        return []
+
+    sampled_tiles: list[Image.Image] = []
+    need_close = False
+    if tiles is not None and len(tiles) == len(shot_list):
+        sampled_tiles = list(tiles)
+    elif source_path is not None and Path(source_path).is_file():
+        src = Path(source_path)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            sampled_tiles = list(
+                pool.map(lambda sh: _sample_shot_mid_tile(src, sh.mid, 160, 90), shot_list)
+            )
+        need_close = True
+    else:
+        return [
+            s.model_copy(update={"visual_cluster_id": s.visual_cluster_id or f"C{i + 1:02d}"})
+            for i, s in enumerate(shot_list)
+        ]
+
+    clusters: list[tuple[str, int, np.ndarray]] = []
+    out: list[ShotInfo] = []
+    try:
+        for sh, tile in zip(shot_list, sampled_tiles, strict=True):
+            h64 = _compute_tile_dhash64(tile)
+            hist = _compute_tile_color_hist(tile)
+            matched_cid: str | None = None
+            for cid, rep_hash, rep_hist in clusters:
+                dist = _dhash_hamming(h64, rep_hash)
+                if dist <= hamming_threshold:
+                    matched_cid = cid
+                    break
+                if dist <= hamming_threshold + 9:
+                    inter = float(np.minimum(hist, rep_hist).sum())
+                    if inter >= hist_threshold:
+                        matched_cid = cid
+                        break
+            if matched_cid is None:
+                matched_cid = f"C{len(clusters) + 1:02d}"
+                clusters.append((matched_cid, h64, hist))
+            out.append(sh.model_copy(update={"visual_cluster_id": matched_cid}))
+    finally:
+        if need_close:
+            for t in sampled_tiles:
+                t.close()
+    return out
 
 
 def extract_shot_contact_sheet(
@@ -387,6 +497,9 @@ def extract_shot_contact_sheet(
                 shot_list,
             )
         )
+
+    clustered_shots = dedupe_visual_shots(src, shot_list, tiles=tiles)
+    shot_clusters = {sh.shot_id: (sh.visual_cluster_id or sh.shot_id) for sh in clustered_shots}
 
     per_sheet = max(6, min(36, int(max_tiles_per_sheet)))
     font = load_cached_font(_FONT_BOLD if _FONT_BOLD.is_file() else None, 13)
@@ -448,6 +561,7 @@ def extract_shot_contact_sheet(
         duration_sec=round(duration_sec, 3),
         timestamps_sec=[round(s.mid, 2) for s in shot_list],
         shot_ids=[s.shot_id for s in shot_list],
+        shot_clusters=shot_clusters,
         auto_banned_shot_ids=auto_banned,
     )
 
@@ -775,14 +889,25 @@ def apply_banned_shot_cap(
     return combined
 
 
+def drop_silent_dead_beats(beats: Sequence[VirallsBeat]) -> list[VirallsBeat]:
+    """Xóa tuyệt đối mọi beat câm (`voice == ''` và `orig_audio_mode == 'mute'`, không SFX)."""
+    return [
+        b
+        for b in beats
+        if (b.voice or "").strip()
+        or b.orig_audio_mode != "mute"
+        or b.evidence_mode == "sfx_evidence"
+    ]
+
+
 def _enforce_shot_audit_and_zoom_lock(
     beats: list[VirallsBeat],
     shots: Sequence[ShotInfo],
     banned_shot_ids: Sequence[str],
 ) -> list[VirallsBeat]:
-    """Khóa `banned_shot_ids`, chặn `host_speech` vào `pause_listen`, chống nháy & Zoom Lock."""
+    """Khóa `banned_shot_ids`, chống lặp shot/cluster dHash, xóa beat câm & Zoom Lock."""
     if not shots or not beats:
-        return beats
+        return drop_silent_dead_beats(beats)
 
     shot_map = {s.shot_id.upper(): s for s in shots}
     shot_idx = {s.shot_id.upper(): i for i, s in enumerate(shots)}
@@ -796,6 +921,9 @@ def _enforce_shot_audit_and_zoom_lock(
         clean_shots = list(shots)
         banned_set = set()
 
+    def _cluster_of(sh: ShotInfo) -> str:
+        return (sh.visual_cluster_id or sh.shot_id).strip().upper()
+
     smooth_22 = [s for s in clean_shots if (s.end - s.start) >= 2.2]
     smooth_clean = [s for s in clean_shots if (s.end - s.start) >= 1.4]
     preferred_shots = (
@@ -806,6 +934,7 @@ def _enforce_shot_audit_and_zoom_lock(
     has_audio_tags = any(s.audio_tag is not None for s in clean_shots)
 
     used_ids: set[str] = set()
+    used_clusters: set[str] = set()
     out: list[VirallsBeat] = []
     last_body_end = 0.0
 
@@ -813,33 +942,34 @@ def _enforce_shot_audit_and_zoom_lock(
         audio_mode: OrigAudioMode = b.orig_audio_mode
         ev_mode: EvidenceMode = b.evidence_mode
         want_pause = audio_mode == "pause_listen"
+        has_voice = bool((b.voice or "").strip())
+
+        if not has_voice and audio_mode == "mute" and ev_mode != "sfx_evidence":
+            continue
 
         def _is_shot_ok(sh_id: str, *, for_pause: bool = want_pause) -> bool:
             if sh_id not in shot_map or sh_id in banned_set or sh_id in used_ids:
                 return False
             sh = shot_map[sh_id]
+            if _cluster_of(sh) in used_clusters:
+                return False
             if for_pause and has_audio_tags and sh.audio_tag != "clean_action":
                 return False
             return True
 
-        req = [
-            str(sid).strip().upper()
-            for sid in (b.shot_ids or [])
-            if _is_shot_ok(str(sid).strip().upper())
-        ]
+        req: list[str] = []
+        seen_req_clusters: set[str] = set()
+        for raw_sid in b.shot_ids or ():
+            sid = str(raw_sid).strip().upper()
+            if _is_shot_ok(sid):
+                cid = _cluster_of(shot_map[sid])
+                if cid not in seen_req_clusters:
+                    req.append(sid)
+                    seen_req_clusters.add(cid)
 
         base_pool = preferred_shots
         if not req and want_pause:
-            action_ev = [
-                s
-                for s in clean_shots
-                if s.shot_id.upper() not in used_ids
-                and (
-                    s.audio_tag == "clean_action"
-                    if has_audio_tags
-                    else s.audio_tag != "host_speech"
-                )
-            ]
+            action_ev = [s for s in clean_shots if _is_shot_ok(s.shot_id.upper(), for_pause=True)]
             if action_ev:
                 req = [
                     min(
@@ -853,6 +983,9 @@ def _enforce_shot_audit_and_zoom_lock(
                 if b.beat_role == "evidence" or ev_mode == "source_audio":
                     ev_mode = "sfx_evidence"
 
+        if not has_voice and audio_mode == "mute" and ev_mode != "sfx_evidence":
+            continue
+
         if not req:
             overlapping = [
                 (
@@ -860,26 +993,52 @@ def _enforce_shot_audit_and_zoom_lock(
                     s.shot_id.upper(),
                 )
                 for s in base_pool
-                if _is_shot_ok(s.shot_id.upper())
+                if _is_shot_ok(s.shot_id.upper(), for_pause=want_pause)
                 and s.end > b.src_start + 0.05
                 and s.start < b.src_end - 0.05
             ]
             overlapping.sort(key=lambda row: (-row[0], shot_idx[row[1]]))
             if overlapping:
-                chosen_ov = [overlapping[0][1]]
+                first_sid = overlapping[0][1]
+                chosen_ov = [first_sid]
+                seen_ov_c = {_cluster_of(shot_map[first_sid])}
                 if len(overlapping) > 1 and b.impact_fx == "none":
                     for _, sid in overlapping[1:]:
-                        if shot_idx[sid] == shot_idx[chosen_ov[-1]] + 1:
+                        cid = _cluster_of(shot_map[sid])
+                        if shot_idx[sid] == shot_idx[chosen_ov[-1]] + 1 and cid not in seen_ov_c:
                             chosen_ov.append(sid)
+                            seen_ov_c.add(cid)
                 req = chosen_ov
 
         if not req:
             mid_t = (b.src_start + b.src_end) / 2.0
-            avail = [s for s in base_pool if _is_shot_ok(s.shot_id.upper())]
+            avail = [s for s in base_pool if _is_shot_ok(s.shot_id.upper(), for_pause=want_pause)]
             if not avail:
-                avail = [s for s in clean_shots if _is_shot_ok(s.shot_id.upper())]
+                avail = [
+                    s for s in clean_shots if _is_shot_ok(s.shot_id.upper(), for_pause=want_pause)
+                ]
             if not avail:
-                avail = clean_shots
+                # Hết shot/cluster độc nhất -> gộp lời vào beat trước, CẤM tái sử dụng cảnh cũ!
+                txt_add = (b.voice or "").strip()
+                if txt_add and out:
+                    prev_v = next(
+                        (j for j in range(len(out) - 1, -1, -1) if (out[j].voice or "").strip()),
+                        None,
+                    )
+                    if prev_v is not None:
+                        prev_b = out[prev_v]
+                        nxt_role = (
+                            b.beat_role
+                            if b.beat_role in ("twist", "payoff", "outro")
+                            else prev_b.beat_role
+                        )
+                        out[prev_v] = prev_b.model_copy(
+                            update={
+                                "voice": f"{prev_b.voice.rstrip()} {txt_add}".strip(),
+                                "beat_role": nxt_role,
+                            }
+                        )
+                continue
             if b_idx >= 1 and b.beat_role != "hook":
                 fwd_avail = [s for s in avail if s.start >= last_body_end - 0.5]
                 if fwd_avail:
@@ -894,7 +1053,6 @@ def _enforce_shot_audit_and_zoom_lock(
             else:
                 break
         chosen = contiguous
-        used_ids.update(chosen)
 
         if audio_mode == "pause_listen" and any(
             (has_audio_tags and shot_map[sid].audio_tag != "clean_action")
@@ -904,6 +1062,16 @@ def _enforce_shot_audit_and_zoom_lock(
             audio_mode = "mute"
             if b.beat_role == "evidence" or ev_mode == "source_audio":
                 ev_mode = "sfx_evidence"
+
+        voice_txt = b.voice
+        if audio_mode == "pause_listen" or ev_mode == "sfx_evidence":
+            voice_txt = ""
+
+        if not (voice_txt or "").strip() and audio_mode == "mute" and ev_mode != "sfx_evidence":
+            continue
+
+        used_ids.update(chosen)
+        used_clusters.update(_cluster_of(shot_map[sid]) for sid in chosen)
 
         s_new = round(shot_map[chosen[0]].start, 2)
         e_new = round(shot_map[chosen[-1]].end, 2)
@@ -926,10 +1094,6 @@ def _enforce_shot_audit_and_zoom_lock(
             callout = None
             f_shot = f_shot if f_shot in chosen else ""
 
-        voice_txt = b.voice
-        if audio_mode == "pause_listen" or ev_mode == "sfx_evidence":
-            voice_txt = ""
-
         out.append(
             b.model_copy(
                 update={
@@ -946,7 +1110,7 @@ def _enforce_shot_audit_and_zoom_lock(
                 }
             )
         )
-    return out
+    return drop_silent_dead_beats(out)
 
 
 def sanitize_viralls_beats(
@@ -1061,7 +1225,7 @@ def sanitize_viralls_beats(
     if not cleaned:
         return [], ""
 
-    if shots:
+    if len(shots) >= 2:
         effective_banned = apply_banned_shot_cap(
             shots,
             banned_shot_ids,
@@ -1070,7 +1234,7 @@ def sanitize_viralls_beats(
         )
         cleaned = _enforce_shot_audit_and_zoom_lock(cleaned, shots, effective_banned)
     else:
-        cleaned = _deduplicate_beat_windows(cleaned, dur)
+        cleaned = drop_silent_dead_beats(_deduplicate_beat_windows(cleaned, dur))
     cleaned = enforce_three_act_balance(cleaned, target_duration_preset)
     max_five, max_freeze = pacing_budget_for_beats(len(cleaned), target_duration_preset)
 
@@ -1146,13 +1310,18 @@ def _ensure_beat_count_for_preset(
     beats: list[VirallsBeat],
     duration_sec: float,
     target_duration_preset: TargetDurationPreset = "standard_65s",
+    *,
+    max_unique_clusters: int | None = None,
 ) -> list[VirallsBeat]:
-    """Đảm bảo số beat khớp gói thời lượng mục tiêu (không cắt cụt xuống 5–10 nếu gói dài)."""
+    """Đảm bảo số beat khớp gói thời lượng (nhưng KHÔNG phình quá số cụm cảnh độc nhất)."""
     if not beats:
         return []
     cfg = DURATION_PRESET_CONFIG.get(target_duration_preset, DURATION_PRESET_CONFIG["standard_65s"])
     min_b = min(int(cfg["min_beats"]), 5) if duration_sec < 15.0 else int(cfg["min_beats"])
     max_b = int(cfg["max_beats"])
+    if max_unique_clusters is not None and max_unique_clusters > 0:
+        min_b = min(min_b, max_unique_clusters)
+        max_b = min(max_b, max_unique_clusters)
     out = list(beats[:max_b])
     while len(out) < min_b and len(out) > 0:
         splittable = [
@@ -1198,6 +1367,8 @@ def _ensure_beat_count_for_preset(
         )
         out[longest_idx : longest_idx + 1] = [first, second]
     min_floor = min(5, int(cfg["min_beats"]))
+    if max_unique_clusters is not None and max_unique_clusters > 0:
+        min_floor = min(min_floor, max_unique_clusters)
     if len(out) < min_floor:
         step = round(max(0.8, duration_sec / 5.0), 2)
         rebuilt: list[VirallsBeat] = []
@@ -1385,9 +1556,10 @@ def _call_gemini_vision_director(
         )
         tr_clean = (s.source_transcript or "").strip()
         tr_part = f' | GỐC ĐANG NÓI: "{tr_clean[:140]}"' if tr_clean else ""
+        cluster_part = f" | CLUSTER:{s.visual_cluster_id}" if s.visual_cluster_id else ""
         shot_lines.append(
             f"- [SHOT {s.shot_id} | {s.start:.2f}–{s.end:.2f}s "
-            f"(dài {s.end - s.start:.2f}s){tr_part}{audio_part}]"
+            f"(dài {s.end - s.start:.2f}s){cluster_part}{tr_part}{audio_part}]"
         )
     shot_manifest = "\n".join(shot_lines) if shot_lines else "(không tách shot)"
     story_chapter = (source_meta.selected_story_chapter or "").strip()
@@ -1461,10 +1633,11 @@ def _call_gemini_vision_director(
         "tương tác trên clip ngắn TikTok/Shorts/Reels).\n"
         "   - Nếu clip ngắn chỉ có nhân vật câu chuyện và không có host phòng thu -> đặt "
         '`"banned_shot_ids": []` (tuyệt đối không cấm quá 50% tổng số shot).\n'
-        "2. PHÂN BỔ ĐỀU TOÀN BỘ PHÂN ĐOẠN & KHÔNG TRÙNG SHOT: Rải đều beat đi qua "
-        "ĐỦ MỌI phân đoạn sạch (Mở đầu + Giữa clip + Đấu khẩu CEO + Cao trào cuối), "
-        "CẤM dồn hết beat đầu vào 15s đầu! Mỗi beat chỉ chọn `shot_ids` KHÔNG nằm trong "
-        "`banned_shot_ids` và TUYỆT ĐỐI KHÔNG dùng lại cùng `shot_id` ở 2 beat khác nhau.\n"
+        "2. PHÂN BỔ ĐỀU & CHỐNG LẶP CẢNH (GLOBAL UNIQUE SHOT & CLUSTER): Rải đều beat đi qua "
+        "ĐỦ MỌI phân đoạn sạch (gồm cả phân đoạn B-roll nếu có), CẤM dồn hết vào 15s đầu! "
+        "Mỗi `shot_id` VÀ mỗi `CLUSTER:Cxx` CHỈ ĐƯỢC DÙNG TỐI ĐA 1 LẦN trong cả kịch bản; "
+        "TUYỆT ĐỐI KHÔNG chọn nhiều shot cùng `CLUSTER:Cxx` và KHÔNG dùng `shot_ids` trong "
+        "`banned_shot_ids`.\n"
         "3. KHÓA ZOOM 1 SHOT (`Single-Shot Zoom Lock`):\n"
         "   - Chỉ đặt `impact_fx != 'none'` (`slow_push_in`, `punch_zoom_shake`, "
         "`freeze_red_callout`, `slow_mo_twist`) khi beat dùng **1 shot duy nhất** "
@@ -1685,6 +1858,21 @@ def generate_viralls_script(
         max_cs_frames = 36 if approx_dur >= 65.0 else 24
         cs_meta = extract_timestamped_contact_sheet(src, cs_path, max_frames=max_cs_frames)
 
+    if shots:
+        if cs_meta.shot_clusters:
+            shots = [
+                s.model_copy(
+                    update={
+                        "visual_cluster_id": cs_meta.shot_clusters.get(
+                            s.shot_id, s.visual_cluster_id
+                        )
+                    }
+                )
+                for s in shots
+            ]
+        elif not any(s.visual_cluster_id for s in shots):
+            shots = dedupe_visual_shots(src if src.is_file() else None, shots)
+
     duration_sec = float(source_meta.duration_sec or cs_meta.duration_sec or 5.0)
     eff_notes = (context_notes or source_meta.context_notes or "").strip()
     eff_refs = list(reference_urls) if reference_urls else list(source_meta.reference_urls or [])
@@ -1814,7 +2002,23 @@ def generate_viralls_script(
         banned_shot_ids=banned_ids,
         original_duration_sec=source_meta.original_duration_sec,
     )
-    bounded = _ensure_beat_count_for_preset(sanitized, duration_sec, target_duration_preset)
+    unique_clean_clusters = (
+        len(
+            {
+                (s.visual_cluster_id or s.shot_id).upper()
+                for s in shots
+                if s.shot_id.upper() not in {x.upper() for x in banned_ids}
+            }
+        )
+        if len(shots) >= 2
+        else None
+    )
+    bounded = _ensure_beat_count_for_preset(
+        sanitized,
+        duration_sec,
+        target_duration_preset,
+        max_unique_clusters=unique_clean_clusters,
+    )
     final_beats, final_hero = sanitize_viralls_beats(
         bounded,
         duration_sec,
@@ -1827,6 +2031,7 @@ def generate_viralls_script(
         banned_shot_ids=banned_ids,
         original_duration_sec=source_meta.original_duration_sec,
     )
+    final_beats = drop_silent_dead_beats(final_beats)
 
     headline = (
         _strip_forbidden_tech_tokens(
@@ -1864,6 +2069,7 @@ def generate_viralls_script(
         beats=final_beats,
         thumbnail=thumb_cfg,
         contact_sheet=cs_meta,
+        shots=shots,
         banned_shot_ids=banned_ids,
         model=VIRALLS_AI_MODEL,
         used_fallback=used_fallback,

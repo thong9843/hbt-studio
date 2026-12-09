@@ -7,12 +7,12 @@ from pathlib import Path
 
 import httpx
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from hbt.shared.asset_director.models import PacingPolicy
 from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
 from hbt.viralls.ingest import fetch_reference_snippets
-from hbt.viralls.models import ShotInfo, SourceMeta, VirallsProject, VirallsStyle
+from hbt.viralls.models import ShotInfo, SourceMeta, VirallsBeat, VirallsProject, VirallsStyle
 from hbt.viralls.preflight import run_viralls_preflight
 from hbt.viralls.vision_director import (
     _is_junk_transition_tile,
@@ -965,3 +965,115 @@ def test_v54_prompt_shot_transcripts_single_story_lock_and_default_off(tmp_path:
     assert 'GỐC ĐANG NÓI: "Ông Vũ sở hữu Veyron 40 tỷ"' in captured_prompts[0]
     # Mặc định callout_reveal_mode = "off" -> hạ freeze_red_callout về slow_push_in
     assert all(b.impact_fx != "freeze_red_callout" for b in res.beats)
+
+
+def test_v541_visual_dhash_dedupe_white_logo_ban_and_drop_silent_dead_beats(
+    tmp_path: Path,
+) -> None:
+    from hbt.viralls.vision_director import (
+        dedupe_visual_shots,
+        drop_silent_dead_beats,
+        is_white_logo_slide_tile,
+    )
+
+    # 1. Chặn slide nền trắng chói chứa logo (~80% trắng + chữ/logo đỏ ở giữa, std > 25)
+    white_logo = Image.new("RGB", (240, 136), (250, 250, 250))
+    d = ImageDraw.Draw(white_logo)
+    d.ellipse((80, 42, 160, 94), fill=(210, 25, 35))
+    assert is_white_logo_slide_tile(white_logo) is True
+    assert _is_junk_transition_tile(white_logo) is True
+
+    # 2. dedupe_visual_shots gom cụm ảnh giống hệt / zoom nhẹ vào cùng visual_cluster_id
+    yy, xx = np.mgrid[0:90, 0:160]
+    base_arr = np.zeros((90, 160, 3), dtype=np.uint8)
+    base_arr[..., 0] = np.clip(40 + xx * 1.1, 0, 255).astype(np.uint8)
+    base_arr[..., 1] = np.clip(60 + yy * 1.6, 0, 255).astype(np.uint8)
+    base_arr[..., 2] = 110
+    tile_a1 = Image.fromarray(base_arr, mode="RGB")
+    d_a1 = ImageDraw.Draw(tile_a1)
+    d_a1.rounded_rectangle((35, 32, 125, 68), radius=10, fill=(220, 90, 40))
+    tile_a2 = tile_a1.crop((4, 3, 156, 87)).resize((160, 90), Image.Resampling.BILINEAR)
+    arr_b = np.full((90, 160, 3), 25, dtype=np.uint8)
+    arr_b[:, 80:] = (240, 200, 30)
+    tile_b = Image.fromarray(arr_b, mode="RGB")
+    arr_c = np.full((90, 160, 3), 30, dtype=np.uint8)
+    arr_c[:45, :] = (40, 180, 250)
+    tile_c = Image.fromarray(arr_c, mode="RGB")
+
+    shots_4 = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.5, mid=1.25),
+        ShotInfo(shot_id="S02", start=2.5, end=5.0, mid=3.75),
+        ShotInfo(shot_id="S03", start=5.0, end=7.5, mid=6.25),  # trùng cụm visual với S01
+        ShotInfo(shot_id="S04", start=7.5, end=10.0, mid=8.75),
+    ]
+    clustered = dedupe_visual_shots(None, shots_4, tiles=[tile_a1, tile_b, tile_a2, tile_c])
+    assert clustered[0].visual_cluster_id == clustered[2].visual_cluster_id
+    assert clustered[0].visual_cluster_id != clustered[1].visual_cluster_id
+    assert clustered[1].visual_cluster_id != clustered[3].visual_cluster_id
+
+    # 3. Cấm tái sử dụng shot/cluster & xóa sạch beat câm (`voice==""` + `mute` không phải SFX)
+    raw_beats = [
+        {
+            "id": "b01",
+            "beat_role": "hook",
+            "intensity": 5,
+            "shot_ids": ["S01"],
+            "src_start": 0.0,
+            "src_end": 2.5,
+            "voice": "Câu mở đầu.",
+        },
+        {
+            "id": "b02",
+            "beat_role": "build",
+            "intensity": 3,
+            "shot_ids": ["S03"],  # cùng cụm visual S01 -> phải né sang shot/cluster khác chưa dùng
+            "src_start": 5.0,
+            "src_end": 7.5,
+            "voice": "Câu thứ hai.",
+        },
+        {
+            "id": "b03",
+            "beat_role": "twist",
+            "intensity": 3,
+            "shot_ids": ["S04"],
+            "src_start": 7.5,
+            "src_end": 10.0,
+            "voice": "",
+            "orig_audio_mode": "mute",  # beat câm chết -> phải bị xóa!
+        },
+        {
+            "id": "b04",
+            "beat_role": "payoff",
+            "intensity": 4,
+            "shot_ids": ["S04"],
+            "src_start": 7.5,
+            "src_end": 10.0,
+            "voice": "Câu chốt thứ ba.",
+        },
+        {
+            "id": "b05",
+            "beat_role": "payoff",
+            "intensity": 4,
+            "shot_ids": ["S01"],
+            "src_start": 0.0,
+            "src_end": 2.5,
+            "voice": "Lời thừa vượt quá số cụm cảnh.",  # hết cluster -> gộp vào b04, 0 lặp hình!
+        },
+    ]
+    cleaned, _ = sanitize_viralls_beats(raw_beats, duration_sec=10.0, shots=clustered)
+    assert all(
+        (b.voice or "").strip() or b.orig_audio_mode != "mute" or b.evidence_mode == "sfx_evidence"
+        for b in cleaned
+    )
+    used_sids = [sid for b in cleaned for sid in b.shot_ids]
+    c_map = {s.shot_id: s.visual_cluster_id for s in clustered}
+    used_cids = [c_map[sid] for sid in used_sids]
+    assert len(used_sids) == len(set(used_sids))
+    assert len(used_cids) == len(set(used_cids))
+    assert "Lời thừa vượt quá số cụm cảnh." in cleaned[-1].voice
+    assert (
+        drop_silent_dead_beats(
+            [VirallsBeat(id="x", src_start=0.0, src_end=1.0, orig_audio_mode="mute", voice="")]
+        )
+        == []
+    )

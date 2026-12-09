@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
 from hbt.viralls.effects import (
@@ -131,7 +131,7 @@ def test_compute_effect_transform_punch_freeze_push_and_slowmo() -> None:
     assert zoomed.size == (540, 960)
 
 
-def test_draw_freeze_red_callout_and_credit_badge_inside_safe_zone() -> None:
+def test_draw_freeze_red_callout_and_credit_badge_inside_safe_zone(tmp_path) -> None:
     w, h = 540, 960
     safe_zone = compute_safe_zone(w, h)
     safe_l, safe_t, safe_r, safe_b = safe_zone
@@ -144,6 +144,7 @@ def test_draw_freeze_red_callout_and_credit_badge_inside_safe_zone() -> None:
         callout_text="ĐIỂM NÓNG",
         progress=1.0,
         safe_zone=safe_zone,
+        brand_dir=tmp_path,
     )
     assert drawn.size == (w, h)
 
@@ -159,13 +160,13 @@ def test_draw_freeze_red_callout_and_credit_badge_inside_safe_zone() -> None:
 
     # Huy hiệu credit_label nằm trọn trong Safe-Zone
     style = VirallsStyle(credit_label="Credit: @TestChannel")
-    bank = VirallsOverlayBank(style, width=w, height=h)
+    bank = VirallsOverlayBank(style, width=w, height=h, brand_dir=tmp_path)
     cx, cy = bank.credit_xy
     assert cx >= safe_l and cx + bank.credit_badge.width <= safe_r
     assert cy >= safe_t and cy + bank.credit_badge.height <= safe_b
 
 
-def test_draw_freeze_red_callout_empty_text_renders_plain_circle_without_label() -> None:
+def test_draw_freeze_red_callout_empty_text_renders_plain_circle_without_label(tmp_path) -> None:
     w, h = 540, 960
     safe_zone = compute_safe_zone(w, h)
     safe_l, safe_t, safe_r, safe_b = safe_zone
@@ -176,6 +177,7 @@ def test_draw_freeze_red_callout_empty_text_renders_plain_circle_without_label()
         callout_text="",
         progress=1.0,
         safe_zone=safe_zone,
+        brand_dir=tmp_path,
     )
     arr = np.asarray(drawn)
     red_mask = (arr[..., 0] >= 220) & (arr[..., 1] <= 90) & (arr[..., 2] <= 90)
@@ -191,7 +193,7 @@ def test_draw_freeze_red_callout_empty_text_renders_plain_circle_without_label()
     assert int(white_text_mask.sum()) == 0
 
 
-def test_v5_balanced_16_9_framing_and_offcenter_focus_projection() -> None:
+def test_v5_balanced_16_9_framing_and_offcenter_focus_projection(tmp_path) -> None:
     sx, sy, stg_w, stg_h = compute_smart_blur_stage_rect(1080, 1920, 16.0 / 9.0)
     assert (sx, stg_w) == (0, 1080)
     assert stg_h == 624  # <= 4% crop ngang trên 16:9
@@ -201,7 +203,9 @@ def test_v5_balanced_16_9_framing_and_offcenter_focus_projection() -> None:
         headline_text="SIÊU XE TRIỆU ĐÔ GẶP SỰ CỐ",
         credit_label="Credit: @MartiniOfficial",
     )
-    bank = VirallsOverlayBank(style, width=1080, height=1920, src_aspect=16.0 / 9.0)
+    bank = VirallsOverlayBank(
+        style, width=1080, height=1920, brand_dir=tmp_path, src_aspect=16.0 / 9.0
+    )
     safe_l, safe_t, safe_r, safe_b = bank.safe_zone
     assert bank.smart_blur_headline is not None
     assert safe_t <= bank.credit_xy[1] < bank.smart_blur_headline_xy[1]
@@ -243,6 +247,7 @@ def test_v5_balanced_16_9_framing_and_offcenter_focus_projection() -> None:
         callout_text="",
         progress=1.0,
         safe_zone=compute_safe_zone(540, 960),
+        brand_dir=tmp_path,
     )
     arr = np.asarray(drawn)
     # Tâm vòng đỏ sau chiếu phải khớp chính xác ô vàng (sai số <= 40px theo bán kính vòng)
@@ -424,3 +429,84 @@ def test_v54_editorial_graphics_4x_hud_custom_overlay_and_no_orphan_karaoke(
 
     # 4. Stream render tôn trọng callout_reveal_mode="off" (không đóng băng / không vẽ vòng đỏ)
     assert VirallsStyle(credit_label="Credit: @demo").callout_reveal_mode == "off"
+
+
+def test_v541_google_flow_png_overlays_and_screen_blend(tmp_path) -> None:
+    from hbt.viralls.effects import screen_blend_rgb
+
+    # Screen blend với nền đen (0,0,0) giữ nguyên nền gốc; với nét đỏ (255,40,40) bật sáng rõ
+    base_px = np.full((8, 8, 3), 24, dtype=np.uint8)
+    ov_black = np.zeros((8, 8, 3), dtype=np.uint8)
+    assert np.array_equal(screen_blend_rgb(base_px, ov_black), base_px)
+
+    brand_dir = tmp_path / "brand"
+    ov_dir = brand_dir / "viralls_overlays"
+    ov_dir.mkdir(parents=True)
+
+    # 1. bg_luxury_obsidian.png & bg_drama_crimson.png kèm badge "AI" góc dưới phải (12% bị cắt)
+    bg_lux = Image.new("RGB", (360, 640), (14, 18, 28))
+    ImageDraw.Draw(bg_lux).rectangle((328, 590, 355, 635), fill=(255, 255, 0))
+    bg_lux.save(ov_dir / "bg_luxury_obsidian.png")
+    bg_crm = Image.new("RGB", (360, 640), (42, 10, 14))
+    bg_crm.save(ov_dir / "bg_drama_crimson.png")
+
+    # 2. frame_bezel_16x9.png nền đen + viền sáng 16:9 + dấu sao góc dưới phải
+    bezel = Image.new("RGB", (400, 720), (0, 0, 0))
+    bd = ImageDraw.Draw(bezel)
+    bd.rounded_rectangle((30, 240, 370, 430), radius=14, outline=(245, 230, 190), width=4)
+    bd.rectangle((350, 650, 390, 700), fill=(255, 255, 255))
+    bezel.save(ov_dir / "frame_bezel_16x9.png")
+
+    # 3. callout_reticle.png nền đen + vòng đỏ + chữ AI góc dưới phải
+    reticle = Image.new("RGB", (400, 720), (0, 0, 0))
+    rd = ImageDraw.Draw(reticle)
+    rd.ellipse((90, 220, 310, 440), outline=(255, 50, 60), width=8)
+    rd.rectangle((340, 640, 390, 700), fill=(255, 255, 255))
+    reticle.save(ov_dir / "callout_reticle.png")
+
+    style_lux = VirallsStyle(headline_text="BUGATTI CHIRON", credit_label="Credit: @demo")
+    bank_lux = VirallsOverlayBank(
+        style_lux,
+        width=540,
+        height=960,
+        brand_dir=brand_dir,
+        src_aspect=16.0 / 9.0,
+        topic_text="Siêu xe Bugatti W16",
+    )
+    assert "viralls_overlays/bg_luxury_obsidian.png" in bank_lux.overlays_used
+    assert "viralls_overlays/frame_bezel_16x9.png" in bank_lux.overlays_used
+    assert "viralls_overlays/callout_reticle.png" in bank_lux.overlays_used
+    assert bank_lux.bg_overlay_rgb is not None
+    # Vùng vàng "AI" góc dưới phải đã bị cắt sạch
+    assert int(bank_lux.bg_overlay_rgb[-20:, -20:, 0].max()) < 60
+
+    composed, _ = compose_frame_with_camera(
+        np.full((270, 480, 3), 20, dtype=np.uint8),
+        width=540,
+        height=960,
+        frame_layout="smart_blur",
+        bg_overlay_rgb=bank_lux.bg_overlay_rgb,
+        bezel_overlay=bank_lux.bezel_overlay,
+    )
+    drawn = draw_freeze_red_callout(
+        composed,
+        focus_xy=(0.5, 0.5),
+        callout_text="",
+        progress=1.0,
+        safe_zone=bank_lux.safe_zone,
+        brand_dir=brand_dir,
+        custom_overlay=bank_lux.custom_callout_overlay,
+        use_screen_blend=bank_lux.callout_use_screen,
+    )
+    d_arr = np.asarray(drawn)
+    assert int(((d_arr[..., 0] >= 200) & (d_arr[..., 1] <= 90)).sum()) > 120
+
+    # Mood drama chọn bg_drama_crimson.png
+    bank_drama = VirallsOverlayBank(
+        VirallsStyle(headline_text="BÓC PHỐT", credit_label="Credit: @demo", music_mood="suspense"),
+        width=540,
+        height=960,
+        brand_dir=brand_dir,
+        src_aspect=16.0 / 9.0,
+    )
+    assert "viralls_overlays/bg_drama_crimson.png" in bank_drama.overlays_used

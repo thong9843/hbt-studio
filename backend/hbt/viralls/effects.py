@@ -52,6 +52,18 @@ _ROUNDED_ASSETS_CACHE: dict[
     tuple[int, int, int, int], tuple[Image.Image, Image.Image, Image.Image, int]
 ] = {}
 _GRADIENT_BACKDROP_CACHE: dict[tuple[int, int], Image.Image] = {}
+_BG_OVERLAY_CACHE: dict[tuple[str, int, int, int], np.ndarray] = {}
+_BEZEL_OVERLAY_CACHE: dict[tuple[str, int, int, int], tuple[np.ndarray, tuple[int, int]]] = {}
+_CALLOUT_ASSET_CACHE: dict[tuple[str, int], tuple[Image.Image, bool]] = {}
+_DRAMA_BG_RE = re.compile(
+    r"(?i)(?:bóc phốt|lừa đảo|scandal|thảm họa|vụ án|tội phạm|bí ẩn|kinh dị|"
+    r"rùng rợn|ám ảnh|tranh cãi|cảnh báo|drama|expose|mystery|suspense|crime|horror)"
+)
+_LUXURY_BG_RE = re.compile(
+    r"(?i)(?:xe|siêu xe|bugatti|chiron|veyron|mistral|tourbillon|ferrari|lamborghini|"
+    r"koenigsegg|porsche|gt-?r|nissan|toyota|tesla|apple|iphone|công nghệ|"
+    r"động cơ|tốc độ|hypercar|supercar|luxury|tech)"
+)
 _HEADLINE_HIGHLIGHT_RE = re.compile(
     r"(\d|bugatti|chiron|veyron|mistral|gt-?r|r3[245]|v\d+|w16|"
     r"triệu|tỷ|km/h|usd|bí mật|sự thật|thật sự)",
@@ -70,6 +82,164 @@ def blend_cross_dissolve_rgb(frame_a: np.ndarray, frame_b: np.ndarray, alpha: fl
         return frame_b
     blended = (frame_a.astype(np.uint16) * w0 + frame_b.astype(np.uint16) * w1) >> 8
     return blended.astype(np.uint8)
+
+
+def screen_blend_rgb(base_rgb: np.ndarray, overlay_rgb: np.ndarray) -> np.ndarray:
+    """Hòa trộn Screen chuẩn đồ họa broadcast cho PNG nền đen (`callout_reticle` / `bezel`)."""
+    b = 255 - base_rgb.astype(np.uint16)
+    o = 255 - overlay_rgb.astype(np.uint16)
+    return (255 - ((b * o) // 255)).astype(np.uint8)
+
+
+def _screen_paste_rgb(
+    canvas_rgb: np.ndarray,
+    overlay_rgb: np.ndarray,
+    dest_x: int,
+    dest_y: int,
+) -> None:
+    ch, cw = canvas_rgb.shape[:2]
+    oh, ow = overlay_rgb.shape[:2]
+    x0 = max(0, dest_x)
+    y0 = max(0, dest_y)
+    x1 = min(cw, dest_x + ow)
+    y1 = min(ch, dest_y + oh)
+    if x1 <= x0 or y1 <= y0:
+        return
+    ox0 = x0 - dest_x
+    oy0 = y0 - dest_y
+    roi = canvas_rgb[y0:y1, x0:x1]
+    ov = overlay_rgb[oy0 : oy0 + (y1 - y0), ox0 : ox0 + (x1 - x0)]
+    canvas_rgb[y0:y1, x0:x1] = screen_blend_rgb(roi, ov)
+
+
+def _resolve_viralls_overlay_path(
+    brand_dir: Path | None,
+    candidates: Sequence[str],
+) -> tuple[Path | None, str | None]:
+    root = Path(brand_dir) if brand_dir is not None else BRAND_DIR
+    for sub in (VIRALLS_OVERLAYS_SUBDIR, ""):
+        base_dir = root / sub if sub else root
+        if not base_dir.is_dir():
+            continue
+        for name in candidates:
+            cand = base_dir / name
+            if cand.is_file():
+                rel = f"{sub}/{name}" if sub else name
+                return cand, rel
+    return None, None
+
+
+def select_viralls_bg_overlay_name(
+    topic_text: str = "",
+    music_mood: str = "",
+    narrative_tone: str = "",
+) -> str:
+    """Chọn `bg_luxury_obsidian.png` hoặc `bg_drama_crimson.png` theo chủ đề & mood."""
+    hay = f"{topic_text} {music_mood} {narrative_tone}".lower()
+    if _DRAMA_BG_RE.search(hay):
+        return "bg_drama_crimson.png"
+    if _LUXURY_BG_RE.search(hay):
+        return "bg_luxury_obsidian.png"
+    if (music_mood or "").strip().lower() in ("suspense", "mystery", "horror", "dark"):
+        return "bg_drama_crimson.png"
+    return "bg_luxury_obsidian.png"
+
+
+def load_viralls_bg_overlay(
+    brand_dir: Path | None,
+    filename: str,
+    width: int,
+    height: int,
+) -> tuple[np.ndarray | None, str | None]:
+    """Nạp nền 9:16 Google Flow, cắt 12% góc dưới-phải xóa logo AI & scale LANCZOS."""
+    order = (
+        ("bg_drama_crimson.png", "bg_luxury_obsidian.png")
+        if "crimson" in filename
+        else ("bg_luxury_obsidian.png", "bg_drama_crimson.png")
+    )
+    resolved, label = _resolve_viralls_overlay_path(brand_dir, order)
+    if resolved is None or label is None:
+        return None, None
+    key = (str(resolved.resolve()), resolved.stat().st_mtime_ns, width, height)
+    cached = _BG_OVERLAY_CACHE.get(key)
+    if cached is not None:
+        return cached, label
+    try:
+        with Image.open(resolved) as raw:
+            rgb = raw.convert("RGB")
+            rw, rh = rgb.size
+            cw = max(16, int(round(rw * 0.88)))
+            ch = max(16, int(round(rh * 0.88)))
+            cropped = rgb.crop((0, 0, cw, ch))
+            scaled = cropped.resize((width, height), Image.Resampling.LANCZOS)
+            arr = np.asarray(scaled, dtype=np.uint8).copy()
+            scaled.close()
+            cropped.close()
+            rgb.close()
+        _BG_OVERLAY_CACHE[key] = arr
+        return arr, label
+    except Exception:
+        return None, None
+
+
+def load_viralls_frame_bezel(
+    brand_dir: Path | None,
+    card_w: int,
+    card_h: int,
+) -> tuple[np.ndarray | None, tuple[int, int] | None, str | None]:
+    """Nạp viền kính `frame_bezel_16x9.png`, xóa 15% đáy & căn khít hộp 16:9 (Screen blend)."""
+    resolved, label = _resolve_viralls_overlay_path(
+        brand_dir, ("frame_bezel_16x9.png", "frame_bezel_16x9_2.png")
+    )
+    if resolved is None or label is None:
+        return None, None, None
+    key = (str(resolved.resolve()), resolved.stat().st_mtime_ns, card_w, card_h)
+    cached = _BEZEL_OVERLAY_CACHE.get(key)
+    if cached is not None:
+        return cached[0], cached[1], label
+    try:
+        with Image.open(resolved) as raw:
+            rgb = raw.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.uint8).copy()
+            rgb.close()
+        rh, rw = arr.shape[:2]
+        arr[int(round(rh * 0.85)) :, :, :] = 0
+        lum_max = arr.max(axis=2)
+        ys, xs = np.where(lum_max > 120)
+        if xs.size < 20:
+            ys, xs = np.where(lum_max > 48)
+        if xs.size < 20 or ys.size < 20:
+            return None, None, None
+        x0, x1 = int(xs.min()), int(xs.max())
+        y0, y1 = int(ys.min()), int(ys.max())
+        core_w = max(8, x1 - x0 + 1)
+        core_h = max(8, y1 - y0 + 1)
+        pad_src = max(8, min(28, int(round(min(core_w, core_h) * 0.06))))
+        cx0 = max(0, x0 - pad_src)
+        cy0 = max(0, y0 - pad_src)
+        cx1 = min(rw, x1 + 1 + pad_src)
+        cy1 = min(rh, y1 + 1 + pad_src)
+        pad_l = x0 - cx0
+        pad_t = y0 - cy0
+        pad_r = cx1 - (x1 + 1)
+        pad_b = cy1 - (y1 + 1)
+
+        off_l = max(0, int(round(pad_l * card_w / float(core_w))))
+        off_t = max(0, int(round(pad_t * card_h / float(core_h))))
+        off_r = max(0, int(round(pad_r * card_w / float(core_w))))
+        off_b = max(0, int(round(pad_b * card_h / float(core_h))))
+        target_w = card_w + off_l + off_r
+        target_h = card_h + off_t + off_b
+
+        crop_im = Image.fromarray(arr[cy0:cy1, cx0:cx1], mode="RGB")
+        scaled = crop_im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        out_arr = np.asarray(scaled, dtype=np.uint8).copy()
+        scaled.close()
+        crop_im.close()
+        _BEZEL_OVERLAY_CACHE[key] = (out_arr, (off_l, off_t))
+        return out_arr, (off_l, off_t), label
+    except Exception:
+        return None, None, None
 
 
 @dataclass(frozen=True)
@@ -618,12 +788,14 @@ class VirallsOverlayBank:
         height: int,
         brand_dir: Path | None = None,
         src_aspect: float | None = None,
+        topic_text: str = "",
     ) -> None:
         self.width = width
         self.height = height
         self.safe_zone = compute_safe_zone(width, height)
         safe_l, safe_t, safe_r, safe_b = self.safe_zone
         s = width / 1080.0
+        self.overlays_used: list[str] = []
 
         self.headline_bar = (
             build_headline_bar_rgba(style.headline_text, width=width, height=height)
@@ -636,7 +808,22 @@ class VirallsOverlayBank:
         self.credit_badge = build_credit_badge_rgba(
             style.credit_label, width=width, max_width=max_badge_w
         )
-        self.custom_callout_overlay = load_custom_callout_overlay(brand_dir)
+        ret_im, ret_lbl, ret_screen = load_viralls_callout_reticle(brand_dir)
+        self.custom_callout_overlay = ret_im
+        self.callout_use_screen = ret_screen
+        if ret_lbl:
+            self.overlays_used.append(ret_lbl)
+
+        bg_name = select_viralls_bg_overlay_name(
+            topic_text or style.headline_text or "",
+            style.music_mood,
+            style.narrative_tone,
+        )
+        self.bg_overlay_rgb, bg_lbl = load_viralls_bg_overlay(brand_dir, bg_name, width, height)
+        if bg_lbl:
+            self.overlays_used.append(bg_lbl)
+
+        self.bezel_overlay: tuple[np.ndarray, tuple[int, int]] | None = None
         is_landscape_blur = (
             style.frame_layout == "smart_blur" and src_aspect is not None and src_aspect > 1.25
         )
@@ -644,6 +831,11 @@ class VirallsOverlayBank:
         self.smart_blur_headline_xy: tuple[int, int] = (safe_l, safe_t)
         if is_landscape_blur:
             _, stg_y, _, stg_h = compute_smart_blur_stage_rect(width, height, src_aspect or 1.777)
+            card_w, card_h = _compute_landscape_card_size(width, src_aspect or 1.777, stg_h)
+            bz_arr, bz_off, bz_lbl = load_viralls_frame_bezel(brand_dir, card_w, card_h)
+            if bz_arr is not None and bz_off is not None and bz_lbl:
+                self.bezel_overlay = (bz_arr, bz_off)
+                self.overlays_used.append(bz_lbl)
             self.smart_blur_headline = build_smart_blur_headline_rgba(
                 style.headline_text, width=width, height=height
             )
@@ -892,6 +1084,20 @@ def _get_rounded_card_assets(
     return assets
 
 
+def _compute_landscape_card_size(
+    width: int,
+    src_aspect: float,
+    stg_h: int,
+) -> tuple[int, int]:
+    s = width / 1080.0
+    card_mx = max(10, int(round(22 * s)))
+    card_w = max(64, width - 2 * card_mx)
+    card_h = min(stg_h, max(64, int(round(card_w / max(1.25, min(1.85, src_aspect))))))
+    if card_h % 2 == 1:
+        card_h = max(2, card_h - 1)
+    return card_w, card_h
+
+
 def compose_frame_with_camera(
     src_rgb: np.ndarray,
     *,
@@ -904,14 +1110,20 @@ def compose_frame_with_camera(
     scale: float = 1.0,
     dx: int = 0,
     dy: int = 0,
+    bg_overlay_rgb: np.ndarray | None = None,
+    bezel_overlay: tuple[np.ndarray, tuple[int, int]] | None = None,
 ) -> tuple[Image.Image, tuple[float, float]]:
-    """Dựng 1 khung 9:16 kèm camera viewport trên ảnh nguồn + trả tọa độ `focus_xy` đã chiếu."""
+    """Dựng 1 khung 9:16 kèm camera viewport trên ảnh nguồn + ghép nền & bezel Google Flow."""
     src_img = Image.fromarray(src_rgb, mode="RGB")
     sw, sh = src_img.size
     src_aspect = sw / max(1, sh)
 
     if frame_layout == "headline_frame":
-        canvas = Image.new("RGB", (width, height), BRAND_DARK_HEX)
+        canvas = (
+            Image.fromarray(bg_overlay_rgb, mode="RGB")
+            if bg_overlay_rgb is not None
+            else Image.new("RGB", (width, height), BRAND_DARK_HEX)
+        )
         top_bound = headline_y + (headline_bar.height if headline_bar is not None else 0) + 12
         bottom_bound = int(round(height * 0.78))
         avail_w = width
@@ -951,25 +1163,24 @@ def compose_frame_with_camera(
         src_img.close()
         return out_crop, proj_focus
 
-    # Nền Ambient Blur tối kết hợp gradient obsidian dọc (0 vết cắt thô)
-    bg_small = src_img.resize((72, 128), Image.Resampling.BILINEAR)
-    bg_blurred = bg_small.filter(ImageFilter.GaussianBlur(radius=7))
-    bg_small.close()
-    deep_tint = Image.new("RGB", (72, 128), EDITORIAL_BG_HEX)
-    bg_toned = Image.blend(bg_blurred, deep_tint, 0.45)
-    bg_blurred.close()
-    deep_tint.close()
-    canvas_rgba = bg_toned.resize((width, height), Image.Resampling.BILINEAR).convert("RGBA")
-    bg_toned.close()
-    canvas_rgba.alpha_composite(_get_editorial_gradient_backdrop(width, height))
+    if bg_overlay_rgb is not None:
+        canvas_rgba = Image.fromarray(bg_overlay_rgb, mode="RGB").convert("RGBA")
+    else:
+        # Nền Ambient Blur tối kết hợp gradient obsidian dọc (0 vết cắt thô)
+        bg_small = src_img.resize((72, 128), Image.Resampling.BILINEAR)
+        bg_blurred = bg_small.filter(ImageFilter.GaussianBlur(radius=7))
+        bg_small.close()
+        deep_tint = Image.new("RGB", (72, 128), EDITORIAL_BG_HEX)
+        bg_toned = Image.blend(bg_blurred, deep_tint, 0.45)
+        bg_blurred.close()
+        deep_tint.close()
+        canvas_rgba = bg_toned.resize((width, height), Image.Resampling.BILINEAR).convert("RGBA")
+        bg_toned.close()
+        canvas_rgba.alpha_composite(_get_editorial_gradient_backdrop(width, height))
 
     s = width / 1080.0
     if src_aspect > 1.25:
-        card_mx = max(10, int(round(22 * s)))
-        card_w = max(64, width - 2 * card_mx)
-        card_h = min(stg_h, max(64, int(round(card_w / max(1.25, min(1.85, src_aspect))))))
-        if card_h % 2 == 1:
-            card_h = max(2, card_h - 1)
+        card_w, card_h = _compute_landscape_card_size(width, src_aspect, stg_h)
         card_x = (width - card_w) // 2
         card_y = sy + (stg_h - card_h) // 2
         card_rect = (card_x, card_y, card_w, card_h)
@@ -997,6 +1208,12 @@ def compose_frame_with_camera(
     canvas_rgba.alpha_composite(rim, dest=(card_x, card_y))
     canvas_rgb = canvas_rgba.convert("RGB")
     canvas_rgba.close()
+    if bezel_overlay is not None and src_aspect > 1.25:
+        bz_arr, (off_l, off_t) = bezel_overlay
+        c_arr = np.asarray(canvas_rgb, dtype=np.uint8).copy()
+        _screen_paste_rgb(c_arr, bz_arr, card_x - off_l, card_y - off_t)
+        canvas_rgb.close()
+        canvas_rgb = Image.fromarray(c_arr, mode="RGB")
     return canvas_rgb, proj_focus
 
 
@@ -1117,20 +1334,63 @@ def apply_zoom_and_shake(
     return resized
 
 
+def load_viralls_callout_reticle(
+    brand_dir: Path | None = None,
+) -> tuple[Image.Image | None, str | None, bool]:
+    """Nạp `callout_reticle.png` (Google Flow nền đen -> Screen blend) hoặc PNG RGBA trong suốt."""
+    resolved, label = _resolve_viralls_overlay_path(
+        brand_dir, ("callout_reticle.png", "reticle.png", "callout_ring.png")
+    )
+    if resolved is None or label is None:
+        return None, None, False
+    key = (str(resolved.resolve()), resolved.stat().st_mtime_ns)
+    cached = _CALLOUT_ASSET_CACHE.get(key)
+    if cached is not None:
+        return cached[0], label, cached[1]
+    try:
+        with Image.open(resolved) as raw:
+            rgba = raw.convert("RGBA")
+        arr = np.asarray(rgba, dtype=np.uint8)
+        rh, rw = arr.shape[:2]
+        alpha_min = int(arr[..., 3].min())
+        corners = np.concatenate(
+            [
+                arr[: max(2, rh // 12), :, :3].reshape(-1, 3),
+                arr[-max(2, rh // 12) :, :, :3].reshape(-1, 3),
+            ]
+        )
+        border_dark = float(np.mean(corners.max(axis=1) < 25)) if corners.size else 0.0
+        if alpha_min >= 250 and border_dark >= 0.70:
+            rgb_clean = arr[..., :3].copy()
+            rgb_clean[int(round(rh * 0.85)) :, :, :] = 0
+            ys, xs = np.where(rgb_clean.max(axis=2) > 28)
+            if xs.size >= 16 and ys.size >= 16:
+                x0, x1 = int(xs.min()), int(xs.max())
+                y0, y1 = int(ys.min()), int(ys.max())
+                span = max(x1 - x0 + 1, y1 - y0 + 1)
+                cx_m = (x0 + x1) // 2
+                cy_m = (y0 + y1) // 2
+                half = max(16, int(round(span * 0.56)))
+                sq_x0 = max(0, cx_m - half)
+                sq_y0 = max(0, cy_m - half)
+                sq_x1 = min(rw, cx_m + half)
+                sq_y1 = min(rh, cy_m + half)
+                cropped_rgb = Image.fromarray(rgb_clean[sq_y0:sq_y1, sq_x0:sq_x1], mode="RGB")
+            else:
+                cropped_rgb = Image.fromarray(rgb_clean, mode="RGB")
+            rgba.close()
+            _CALLOUT_ASSET_CACHE[key] = (cropped_rgb, True)
+            return cropped_rgb, label, True
+        _CALLOUT_ASSET_CACHE[key] = (rgba, False)
+        return rgba, label, False
+    except Exception:
+        return None, None, False
+
+
 def load_custom_callout_overlay(brand_dir: Path | None = None) -> Image.Image | None:
-    """Nạp PNG overlay độ phân giải cao từ `brand/viralls_overlays/` nếu chủ dự án đặt sẵn."""
-    root = (brand_dir or BRAND_DIR) / VIRALLS_OVERLAYS_SUBDIR
-    if not root.is_dir():
-        return None
-    for name in ("reticle.png", "callout_ring.png"):
-        cand = root / name
-        if cand.is_file():
-            try:
-                with Image.open(cand) as raw:
-                    return raw.convert("RGBA")
-            except Exception:
-                return None
-    return None
+    """Nạp PNG overlay độ phân giải cao từ `brand/viralls_overlays/` hoặc `brand/`."""
+    img, _, _ = load_viralls_callout_reticle(brand_dir)
+    return img
 
 
 def _render_modern_callout_4x(
@@ -1251,8 +1511,9 @@ def draw_freeze_red_callout(
     safe_zone: tuple[int, int, int, int],
     brand_dir: Path | None = None,
     custom_overlay: Image.Image | None = None,
+    use_screen_blend: bool | None = None,
 ) -> Image.Image:
-    """Vẽ Spotlight HUD 4x Supersampling (`brand/viralls_overlays/`) tại `focus_xy`."""
+    """Vẽ Spotlight HUD 4x hoặc `callout_reticle.png` (Screen blend) tại `focus_xy`."""
     w, h = img.size
     s = w / 1080.0
     safe_l, safe_t, safe_r, safe_b = safe_zone
@@ -1261,26 +1522,48 @@ def draw_freeze_red_callout(
     cx = max(safe_l + 30, min(safe_r - 30, int(round(focus_xy[0] * w))))
     cy = max(safe_t + 30, min(safe_b - 30, int(round(focus_xy[1] * h))))
 
+    if custom_overlay is not None:
+        ext_overlay = custom_overlay
+        screen_mode = (
+            use_screen_blend if use_screen_blend is not None else (ext_overlay.mode == "RGB")
+        )
+    else:
+        ext_overlay, _, detected_screen = load_viralls_callout_reticle(brand_dir)
+        screen_mode = use_screen_blend if use_screen_blend is not None else detected_screen
+
     ease = 1.0 - (1.0 - max(0.0, min(1.0, progress))) ** 3
     scale_factor = 1.18 - 0.18 * ease
-    base_size = max(56, int(round(168 * s)))
+    base_size = (
+        max(96, int(round(290 * s)))
+        if (ext_overlay is not None and screen_mode)
+        else max(56, int(round(168 * s)))
+    )
     hud_size = max(48, int(round(base_size * scale_factor)))
     radius = hud_size // 2
 
     out = _apply_spotlight_vignette(out, cx=cx, cy=cy, focal_radius=radius)
 
-    ext_overlay = custom_overlay or load_custom_callout_overlay(brand_dir)
+    px = max(safe_l, min(safe_r - hud_size, cx - hud_size // 2))
+    py = max(safe_t, min(safe_b - hud_size, cy - hud_size // 2))
     if ext_overlay is not None:
         hud_patch = ext_overlay.resize((hud_size, hud_size), Image.Resampling.LANCZOS)
+        if screen_mode:
+            out_rgb_arr = np.asarray(out.convert("RGB"), dtype=np.uint8).copy()
+            ret_rgb_arr = np.asarray(hud_patch.convert("RGB"), dtype=np.uint8)
+            _screen_paste_rgb(out_rgb_arr, ret_rgb_arr, px, py)
+            hud_patch.close()
+            out.close()
+            out = Image.fromarray(out_rgb_arr, mode="RGB").convert("RGBA")
+        else:
+            out.alpha_composite(hud_patch, dest=(px, py))
+            hud_patch.close()
     else:
         hud_patch = _render_modern_callout_4x(base_size).resize(
             (hud_size, hud_size), Image.Resampling.LANCZOS
         )
-    px = max(safe_l, min(safe_r - hud_size, cx - hud_size // 2))
-    py = max(safe_t, min(safe_b - hud_size, cy - hud_size // 2))
-    out.alpha_composite(hud_patch, dest=(px, py))
-    if ext_overlay is not None or hud_size != base_size:
-        hud_patch.close()
+        out.alpha_composite(hud_patch, dest=(px, py))
+        if hud_size != base_size:
+            hud_patch.close()
 
     clean_label = (callout_text or "").strip().upper()
     if clean_label:
@@ -1376,6 +1659,8 @@ def render_viralls_video_stream(
     karaoke_phrases: Sequence[KaraokePhrase] = (),
     max_duration_sec: float | None = None,
     brand_dir: Path | None = None,
+    topic_text: str = "",
+    overlays_used_out: list[str] | None = None,
 ) -> Path:
     """Dựng video không tiếng (video-only MP4) bằng pipe NumPy+Pillow -> FFmpeg libx264 clamp."""
     src = Path(source_path)
@@ -1395,7 +1680,11 @@ def render_viralls_video_stream(
         height=height,
         brand_dir=brand_dir,
         src_aspect=src_w / max(1, src_h),
+        topic_text=topic_text,
     )
+    if overlays_used_out is not None:
+        overlays_used_out.clear()
+        overlays_used_out.extend(bank.overlays_used)
     target_total = (
         min(plan.total_duration_sec, float(max_duration_sec))
         if max_duration_sec is not None
@@ -1623,6 +1912,8 @@ def render_viralls_video_stream(
                             scale=scale_v,
                             dx=dx,
                             dy=dy,
+                            bg_overlay_rgb=bank.bg_overlay_rgb,
+                            bezel_overlay=bank.bezel_overlay,
                         )
                         frame_img = _apply_vignette_and_flash(
                             frame_img,
@@ -1641,6 +1932,7 @@ def render_viralls_video_stream(
                                 safe_zone=bank.safe_zone,
                                 brand_dir=brand_dir,
                                 custom_overlay=bank.custom_callout_overlay,
+                                use_screen_blend=bank.callout_use_screen,
                             )
                             frame_img.close()
                             frame_img = drawn_freeze

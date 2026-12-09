@@ -348,6 +348,10 @@ def _seg_idx_for_time(t: float, selected_segments: Sequence[SelectedSegment]) ->
     return -1
 
 
+def _cluster_of_shot(shot: ShotInfo) -> str:
+    return (shot.visual_cluster_id or shot.shot_id).strip().upper()
+
+
 def _plan_clean_shot_clips_for_beat(
     beat: VirallsBeat,
     *,
@@ -357,16 +361,32 @@ def _plan_clean_shot_clips_for_beat(
     shot_map: dict[str, ShotInfo],
     banned_set: set[str],
     used_counts: dict[str, int],
+    used_clusters: set[str],
     reserved_later_ids: set[str],
     selected_segments: Sequence[SelectedSegment],
     in_first_15s: bool = False,
+    allow_multi_clip: bool = True,
 ) -> tuple[list[ShotClip], ImpactFx, float, float | None, str | None, str | None]:
-    """Khớp 1 beat vào 1 hoặc nhiều shot sạch (0.00s chạm shot bị cấm) + Single-Shot Zoom Lock."""
+    """Khớp 1 beat vào shot sạch độc nhất (0 lặp shot/cluster dHash) + Single-Shot Zoom Lock."""
     anchor_t = (float(beat.src_start) + float(beat.src_end)) / 2.0
     anchor_seg = _seg_idx_for_time(anchor_t, selected_segments)
 
-    def _pick_next(exclude_ids: set[str], after_t: float | None = None) -> ShotInfo | None:
-        pool = [s for s in clean_shots if s.shot_id.upper() not in exclude_ids]
+    def _is_unused(s: ShotInfo, exclude_ids: set[str], exclude_clusters: set[str]) -> bool:
+        sid = s.shot_id.upper()
+        cid = _cluster_of_shot(s)
+        return (
+            sid not in exclude_ids
+            and cid not in exclude_clusters
+            and used_counts.get(sid, 0) == 0
+            and cid not in used_clusters
+        )
+
+    def _pick_next(
+        exclude_ids: set[str],
+        exclude_clusters: set[str],
+        after_t: float | None = None,
+    ) -> ShotInfo | None:
+        pool = [s for s in clean_shots if _is_unused(s, exclude_ids, exclude_clusters)]
         long_22 = [s for s in pool if (s.end - s.start) >= 2.2]
         if len(long_22) >= 2:
             pool = long_22
@@ -377,41 +397,41 @@ def _plan_clean_shot_clips_for_beat(
         if not pool:
             return None
         local_pool = [s for s in pool if abs(s.mid - anchor_t) <= 32.0]
-        unused_local = [s for s in local_pool if used_counts.get(s.shot_id.upper(), 0) == 0]
-        unused_global = [s for s in pool if used_counts.get(s.shot_id.upper(), 0) == 0]
         tiers = (
-            [s for s in unused_local if s.shot_id.upper() not in reserved_later_ids],
-            unused_local,
-            [s for s in unused_global if s.shot_id.upper() not in reserved_later_ids],
-            unused_global,
-            local_pool if local_pool else pool,
+            [s for s in local_pool if s.shot_id.upper() not in reserved_later_ids],
+            local_pool,
+            [s for s in pool if s.shot_id.upper() not in reserved_later_ids],
+            pool,
         )
-        cand_pool = next((t for t in tiers if t), pool)
+        cand_pool = next((t for t in tiers if t), None)
+        if not cand_pool:
+            return None
 
-        def _key(s: ShotInfo) -> tuple[int, int, int, float]:
-            uses = used_counts.get(s.shot_id.upper(), 0)
+        def _key(s: ShotInfo) -> tuple[int, int, float]:
             same_seg = 0 if _seg_idx_for_time(s.mid, selected_segments) == anchor_seg else 1
             fwd = 0 if (after_t is None or s.start >= after_t - 0.05) else 1
-            return (uses, same_seg, fwd, abs(s.mid - anchor_t))
+            return (same_seg, fwd, abs(s.mid - anchor_t))
 
         return min(cand_pool, key=_key)
 
     seed_shots: list[ShotInfo] = []
     seen_local: set[str] = set()
+    seen_local_clusters: set[str] = set()
     for raw_sid in beat.shot_ids or ():
         sid = str(raw_sid).strip().upper()
-        if sid in shot_map and sid not in banned_set and sid not in seen_local:
-            if used_counts.get(sid, 0) == 0:
-                seed_shots.append(shot_map[sid])
+        if sid in shot_map and sid not in banned_set:
+            sh = shot_map[sid]
+            if _is_unused(sh, seen_local, seen_local_clusters):
+                seed_shots.append(sh)
                 seen_local.add(sid)
+                seen_local_clusters.add(_cluster_of_shot(sh))
 
     if not seed_shots:
-        # Tìm shot sạch chồng lấn khoảng gốc chưa bị dùng
+        # Tìm shot sạch chồng lấn khoảng gốc chưa bị dùng (cả shot lẫn visual cluster)
         ov_cands = [
             s
             for s in clean_shots
-            if s.shot_id.upper() not in seen_local
-            and used_counts.get(s.shot_id.upper(), 0) == 0
+            if _is_unused(s, seen_local, seen_local_clusters)
             and s.end > beat.src_start + 0.05
             and s.start < beat.src_end - 0.05
         ]
@@ -422,11 +442,13 @@ def _plan_clean_shot_clips_for_beat(
             )
             seed_shots.append(best)
             seen_local.add(best.shot_id.upper())
+            seen_local_clusters.add(_cluster_of_shot(best))
         else:
-            picked = _pick_next(seen_local)
+            picked = _pick_next(seen_local, seen_local_clusters)
             if picked is not None:
                 seed_shots.append(picked)
                 seen_local.add(picked.shot_id.upper())
+                seen_local_clusters.add(_cluster_of_shot(picked))
 
     if not seed_shots:
         return ([], "none", 0.0, None, None, None)
@@ -472,6 +494,7 @@ def _plan_clean_shot_clips_for_beat(
             take = min(s0_span, max(eff_motion_dur * EXTENDED_SPEED_FLOOR, eff_motion_dur * 1.08))
             spd = max(EXTENDED_SPEED_FLOOR, min(STANDARD_SPEED_MAX, take / eff_motion_dur))
         used_counts[s0.shot_id.upper()] = used_counts.get(s0.shot_id.upper(), 0) + 1
+        used_clusters.add(_cluster_of_shot(s0))
         clip = ShotClip(
             shot_id=s0.shot_id,
             src_start=round(s0.start, 3),
@@ -490,12 +513,13 @@ def _plan_clean_shot_clips_for_beat(
 
     chosen = list(seed_shots)
     total_avail = sum(max(0.1, s.end - s.start) for s in chosen)
-    while total_avail < active_motion_dur * 0.80:
-        nxt = _pick_next(seen_local, after_t=chosen[-1].end)
+    while allow_multi_clip and total_avail < active_motion_dur * 0.80:
+        nxt = _pick_next(seen_local, seen_local_clusters, after_t=chosen[-1].end)
         if nxt is None:
             break
         chosen.append(nxt)
         seen_local.add(nxt.shot_id.upper())
+        seen_local_clusters.add(_cluster_of_shot(nxt))
         total_avail += max(0.1, nxt.end - nxt.start)
 
     chosen.sort(key=lambda s: s.start)
@@ -511,12 +535,13 @@ def _plan_clean_shot_clips_for_beat(
     acc_tl = 0.0
     for i, (sh, u_span) in enumerate(zip(chosen, spans, strict=True)):
         used_counts[sh.shot_id.upper()] = used_counts.get(sh.shot_id.upper(), 0) + 1
+        used_clusters.add(_cluster_of_shot(sh))
         if i == len(chosen) - 1:
             tl_d = round(max(0.1, active_motion_dur - acc_tl), 3)
         else:
             tl_d = round(max(0.15, active_motion_dur * (u_span / total_u)), 3)
             acc_tl += tl_d
-        c_spd = max(0.65, min(1.35, u_span / max(0.05, tl_d)))
+        c_spd = max(0.50, min(1.35, u_span / max(0.05, tl_d)))
         clips.append(
             ShotClip(
                 shot_id=sh.shot_id,
@@ -582,9 +607,10 @@ def build_timelock_plan(
 
     smooth_trimmed = [s for s in trimmed_clean_shots if (s.end - s.start) >= 1.4]
     clean_shots = smooth_trimmed if len(smooth_trimmed) >= 3 else trimmed_clean_shots
-    shot_map = {s.shot_id.upper(): s for s in clean_shots}
-    has_clean_shot_mode = bool(shots and clean_shots)
+    shot_map = {s.shot_id.upper(): s for s in trimmed_clean_shots}
+    has_clean_shot_mode = len(shots) >= 2 and bool(clean_shots)
     used_counts: dict[str, int] = {}
+    used_clusters: set[str] = set()
 
     for idx, beat in enumerate(beats):
         orig_s = max(0.0, min(float(beat.src_start), src_dur))
@@ -604,17 +630,34 @@ def build_timelock_plan(
             or b_evidence_mode == "sfx_evidence"
             or not (beat.voice or "").strip()
         ):
+            if (
+                not (beat.voice or "").strip()
+                and b_orig_audio_mode == "mute"
+                and b_evidence_mode != "sfx_evidence"
+            ):
+                continue
             if has_clean_shot_mode:
                 want_pause = b_orig_audio_mode == "pause_listen"
                 has_audio_tags = any(s.audio_tag is not None for s in trimmed_clean_shots)
+                unused_trimmed = [
+                    s
+                    for s in trimmed_clean_shots
+                    if used_counts.get(s.shot_id.upper(), 0) == 0
+                    and _cluster_of_shot(s) not in used_clusters
+                ]
                 ev_pool = (
                     [
                         s
-                        for s in trimmed_clean_shots
+                        for s in unused_trimmed
                         if (s.audio_tag == "clean_action" if has_audio_tags else True)
                     ]
                     if want_pause
-                    else list(clean_shots)
+                    else [
+                        s
+                        for s in clean_shots
+                        if used_counts.get(s.shot_id.upper(), 0) == 0
+                        and _cluster_of_shot(s) not in used_clusters
+                    ]
                 )
                 req = next(
                     (s for sid in b_shot_ids for s in ev_pool if s.shot_id.upper() == sid.upper()),
@@ -628,16 +671,31 @@ def build_timelock_plan(
                         key=lambda s: abs(s.mid - (orig_s + orig_e) / 2.0),
                     )
                 if req is None:
-                    # Tất cả shot đều là host_speech -> khóa pause_listen để không lọt tiếng host
+                    # Tất cả shot là host_speech hoặc hết clean_action -> khóa pause_listen
                     if want_pause:
                         b_orig_audio_mode = "mute"
                         if beat.beat_role == "evidence" or b_evidence_mode == "source_audio":
                             b_evidence_mode = "sfx_evidence"
+                    if (
+                        not (beat.voice or "").strip()
+                        and b_orig_audio_mode == "mute"
+                        and b_evidence_mode != "sfx_evidence"
+                    ):
+                        continue
+                    unused_clean = [
+                        s
+                        for s in clean_shots
+                        if used_counts.get(s.shot_id.upper(), 0) == 0
+                        and _cluster_of_shot(s) not in used_clusters
+                    ]
+                    if not unused_clean:
+                        continue
                     req = min(
-                        clean_shots,
+                        unused_clean,
                         key=lambda s: abs(s.mid - (orig_s + orig_e) / 2.0),
                     )
                 used_counts[req.shot_id.upper()] = used_counts.get(req.shot_id.upper(), 0) + 1
+                used_clusters.add(_cluster_of_shot(req))
                 eff_s, eff_e = round(req.start, 3), round(req.end, 3)
                 b_shot_ids = [req.shot_id]
                 raw_span = max(0.05, eff_e - eff_s)
@@ -697,6 +755,15 @@ def build_timelock_plan(
                     for sid in (b_later.shot_ids or ())
                     if str(sid).strip()
                 }
+                remaining_unused_clusters = len(
+                    {
+                        _cluster_of_shot(s)
+                        for s in clean_shots
+                        if used_counts.get(s.shot_id.upper(), 0) == 0
+                        and _cluster_of_shot(s) not in used_clusters
+                    }
+                )
+                remaining_beats_after = max(0, len(beats) - idx - 1)
                 (
                     b_clips,
                     b_fx,
@@ -712,9 +779,11 @@ def build_timelock_plan(
                     shot_map=shot_map,
                     banned_set=banned_set,
                     used_counts=used_counts,
+                    used_clusters=used_clusters,
                     reserved_later_ids=reserved_later,
                     selected_segments=selected_segments,
                     in_first_15s=(cursor < 15.0),
+                    allow_multi_clip=(remaining_unused_clusters > remaining_beats_after + 1),
                 )
                 if b_clips:
                     b_shot_ids = [c.shot_id for c in b_clips]
@@ -724,7 +793,44 @@ def build_timelock_plan(
                     is_single = len(b_clips) == 1
                     target_dur = round(sum(c.timeline_dur for c in b_clips) + freeze_dur, 3)
                 else:
-                    eff_s, eff_e, speed = _fit_motion_window(beat, motion_dur, src_dur)
+                    # Thử nốt các shot sạch < 1.4s còn chưa dùng trước khi từ bỏ
+                    (
+                        fallback_clips,
+                        fallback_fx,
+                        fallback_fd,
+                        fallback_fa,
+                        fallback_co,
+                        fallback_fs,
+                    ) = _plan_clean_shot_clips_for_beat(
+                        beat,
+                        motion_dur=motion_dur,
+                        target_dur_no_freeze=base_target_dur,
+                        clean_shots=trimmed_clean_shots,
+                        shot_map=shot_map,
+                        banned_set=banned_set,
+                        used_counts=used_counts,
+                        used_clusters=used_clusters,
+                        reserved_later_ids=reserved_later,
+                        selected_segments=selected_segments,
+                        in_first_15s=False,
+                        allow_multi_clip=False,
+                    )
+                    if fallback_clips:
+                        b_clips = fallback_clips
+                        b_fx = fallback_fx
+                        freeze_dur = fallback_fd
+                        freeze_at = fallback_fa
+                        b_callout = fallback_co
+                        b_focus_shot = fallback_fs
+                        b_shot_ids = [c.shot_id for c in b_clips]
+                        eff_s = b_clips[0].src_start
+                        eff_e = b_clips[0].src_end
+                        speed = b_clips[0].speed_factor
+                        is_single = len(b_clips) == 1
+                        target_dur = round(sum(c.timeline_dur for c in b_clips) + freeze_dur, 3)
+                    else:
+                        # Hết sạch mọi cụm cảnh độc nhất -> không lặp lại shot cũ!
+                        continue
             else:
                 eff_s, eff_e, speed = _fit_motion_window(beat, motion_dur, src_dur)
                 if beat.impact_fx != "none" and not b_focus_subj:

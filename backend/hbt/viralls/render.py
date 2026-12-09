@@ -215,6 +215,7 @@ class VirallsRenderResult(BaseModel):
     publish_kit_path: Path | None = None
     selected_bgm_files: list[str] = Field(default_factory=list)
     selected_sfx_files: list[str] = Field(default_factory=list)
+    overlays_used: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -1521,6 +1522,7 @@ def render_viralls(
     out_w, out_h, fps = (540, 960, 30) if is_preview else (1080, 1920, 60)
     max_dur = 10.0 if is_preview else None
     raw_video_mp4 = build_dir / f"video_only_{mode}.mp4"
+    overlays_used: list[str] = []
     render_viralls_video_stream(
         plan,
         src_path,
@@ -1532,6 +1534,8 @@ def render_viralls(
         karaoke_phrases=phrases,
         max_duration_sec=max_dur,
         brand_dir=bdir,
+        topic_text=topic_str,
+        overlays_used_out=overlays_used,
     )
 
     # 5. Mux Video + Master Audio (-c:v copy) + Outro (nếu Final & include_outro)
@@ -1686,5 +1690,6 @@ def render_viralls(
         publish_kit_path=publish_kit_path,
         selected_bgm_files=list(audio_audit.get("bgm") or []),
         selected_sfx_files=list(audio_audit.get("sfx") or []),
+        overlays_used=overlays_used,
         warnings=extra_warnings,
     )

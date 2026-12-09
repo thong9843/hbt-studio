@@ -40,8 +40,10 @@ from hbt.viralls.storage import save_viralls_project
 from hbt.viralls.timelock import build_timelock_plan
 from hbt.viralls.tts_pronunciation import normalize_viralls_tts_text
 from hbt.viralls.vision_director import (
+    _sample_shot_mid_tile,
     compute_three_act_stats,
     generate_viralls_script,
+    is_white_logo_slide_tile,
 )
 from PIL import Image, ImageDraw
 
@@ -307,12 +309,16 @@ def _render_callout_preview_png(
     src_rgb = np.frombuffer(pr.stdout[:need], dtype=np.uint8).reshape((rh, rw, 3))
 
     focus_xy = hero.focus_xy if hero.focus_xy != (0.5, 0.5) else (0.52, 0.54)
+    topic_str = (
+        f"{proj.style.headline_text or ''} {proj.source.original_title or ''}".strip()
+    )
     bank = VirallsOverlayBank(
         proj.style,
         width=1080,
         height=1920,
         brand_dir=brand_dir,
         src_aspect=rw / max(1, rh),
+        topic_text=topic_str,
     )
     frame_img, projected_focus = compose_frame_with_camera(
         src_rgb,
@@ -323,6 +329,8 @@ def _render_callout_preview_png(
         headline_y=bank.headline_y,
         focus_xy=focus_xy,
         scale=1.08,
+        bg_overlay_rgb=bank.bg_overlay_rgb,
+        bezel_overlay=bank.bezel_overlay,
     )
     drawn = draw_freeze_red_callout(
         frame_img,
@@ -332,6 +340,7 @@ def _render_callout_preview_png(
         safe_zone=bank.safe_zone,
         brand_dir=brand_dir,
         custom_overlay=bank.custom_callout_overlay,
+        use_screen_blend=bank.callout_use_screen,
     )
     frame_img.close()
     drawn.paste(bank.credit_badge, bank.credit_xy, bank.credit_badge)
@@ -405,7 +414,10 @@ def main() -> None:
     proj = VirallsProject(
         slug="_v54_bugatti_check",
         source=ing.source_meta.model_copy(
-            update={"banned_shot_ids": script_res.banned_shot_ids}
+            update={
+                "shots": script_res.shots or ing.source_meta.shots,
+                "banned_shot_ids": script_res.banned_shot_ids,
+            }
         ),
         style=VirallsStyle(
             narrative_tone="shock_twist",
@@ -512,6 +524,53 @@ def main() -> None:
     assert len(leak_beats) == 0, f"Lọt giọng gốc: {leak_beats}"
     assert all(b.impact_fx != "freeze_red_callout" for b in plan.beats)
 
+    # Kiểm tra Global Unique Shot & Cluster Lock, chặn slide trắng logo & 0 beat câm
+    seen_shot_ids: set[str] = set()
+    dup_shots: list[str] = []
+    seen_clusters: set[str] = set()
+    dup_clusters: list[str] = []
+    white_logo_shots: list[str] = []
+    silent_dead_beats = [
+        b.beat_id
+        for b in plan.beats
+        if not (b.voice or "").strip()
+        and b.orig_audio_mode == "mute"
+        and b.evidence_mode != "sfx_evidence"
+    ]
+    for b in plan.beats:
+        for sid in b.shot_ids:
+            u_sid = sid.upper()
+            if u_sid in seen_shot_ids:
+                dup_shots.append(u_sid)
+            else:
+                seen_shot_ids.add(u_sid)
+                sh = shot_map.get(u_sid)
+                if sh is not None:
+                    tile = _sample_shot_mid_tile(ing.source_path, sh.mid, 240, 136)
+                    try:
+                        if is_white_logo_slide_tile(tile):
+                            white_logo_shots.append(u_sid)
+                    finally:
+                        tile.close()
+        beat_clusters = {
+            (shot_map[sid.upper()].visual_cluster_id or sid.upper()).upper()
+            for sid in b.shot_ids
+            if sid.upper() in shot_map
+        }
+        for cid in beat_clusters:
+            if cid in seen_clusters:
+                dup_clusters.append(cid)
+            else:
+                seen_clusters.add(cid)
+
+    assert len(dup_shots) == 0, f"Lặp shot_id: {dup_shots}"
+    assert len(dup_clusters) == 0, f"Lặp cụm hình ảnh dHash: {dup_clusters}"
+    assert len(white_logo_shots) == 0, f"Lọt slide trắng logo: {white_logo_shots}"
+    assert len(silent_dead_beats) == 0, f"Tồn tại beat câm chết: {silent_dead_beats}"
+    assert len(res.overlays_used) >= 2, (
+        f"Chưa nạp đủ overlay Google Flow: {res.overlays_used}"
+    )
+
     # Lưu bản copy đúng tên yêu cầu V5.4 + dựng lưới 24 khung + ảnh preview Callout 4x HUD
     out_named_mp4 = pdir / "v54_bugatti_final.mp4"
     shutil.copy2(res.output_path, out_named_mp4)
@@ -555,6 +614,11 @@ def main() -> None:
         "selected_story_chapter": ing.selected_story_chapter,
         "selected_segments": [s.model_dump() for s in ing.selected_segments],
         "callout_reveal_mode": proj.style.callout_reveal_mode,
+        "repeated_shot_ids": len(dup_shots),
+        "repeated_visual_cluster_beats": len(dup_clusters),
+        "white_logo_slides_used": len(white_logo_shots),
+        "silent_dead_beats": len(silent_dead_beats),
+        "overlays_used": list(res.overlays_used),
         "source_voice_leak_events": len(leak_beats),
         "orphan_single_word_chunks": len(orphan_chunks),
         "total_karaoke_phrases": len(phrases),
@@ -587,15 +651,20 @@ def main() -> None:
         },
         "beats_summary": [
             {
-                "beat_id": b.id,
+                "beat_id": b.beat_id,
                 "beat_role": b.beat_role,
                 "shot_ids": b.shot_ids,
+                "clusters": [
+                    shot_map[s.upper()].visual_cluster_id
+                    for s in b.shot_ids
+                    if s.upper() in shot_map
+                ],
                 "voice": b.voice,
                 "visual_match": b.visual_match,
                 "orig_audio_mode": b.orig_audio_mode,
                 "impact_fx": b.impact_fx,
             }
-            for b in proj.beats
+            for b in plan.beats
         ],
         "sample_tts_pronunciation": sample_tts_pairs,
     }

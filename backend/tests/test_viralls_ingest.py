@@ -476,7 +476,11 @@ def test_v54_listicle_single_story_chapter_lock_and_shot_transcripts() -> None:
     )
     assert chosen_ch == "Bugatti tại Việt Nam"
     assert segs
-    assert all(900.0 <= s.orig_start and s.orig_end <= 1160.0 for s in segs)
+    primary_segs = [s for s in segs if not s.is_broll_supplement]
+    broll_segs = [s for s in segs if s.is_broll_supplement]
+    assert primary_segs
+    assert all(900.0 <= s.orig_start and s.orig_end <= 1160.0 for s in primary_segs)
+    assert len(broll_segs) >= 2
     assert any("Nhết TV" in f or "ông Vũ" in f for f in facts)
 
     shots = [
@@ -488,3 +492,21 @@ def test_v54_listicle_single_story_chapter_lock_and_shot_transcripts() -> None:
     )
     assert "Veyron" in attached[0].source_transcript
     assert "Nhết TV" in attached[1].source_transcript
+
+    # Shot nằm trong B-roll supplement phải được gắn nhãn [B-ROLL...] tránh trộn lời chương lạ
+    broll_attached = attach_shot_transcripts(
+        shots,
+        "[0.2s] Câu thoại chương lạ\n[3.0s] Nhết TV chế khung thép",
+        selected_segments=[
+            SelectedSegment(
+                orig_start=200.0,
+                orig_end=212.0,
+                local_start=0.0,
+                local_end=2.6,
+                chapter_title="Động cơ W16",
+                is_broll_supplement=True,
+            )
+        ],
+    )
+    assert "B-ROLL" in broll_attached[0].source_transcript
+    assert "Nhết TV" in broll_attached[1].source_transcript

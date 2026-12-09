@@ -570,10 +570,14 @@ def _extract_transcript_entries_from_meta(meta: dict[str, Any]) -> list[tuple[fl
         bucket = meta.get(bucket_key)
         if not isinstance(bucket, dict):
             continue
-        ordered_langs: list[str] = [k for k in ("vi", "en", "en-orig") if k in bucket]
-        for k in bucket:
-            if k not in ordered_langs:
-                ordered_langs.append(k)
+        ordered_langs: list[str] = [
+            k
+            for k in bucket
+            if k in ("vi", "vi-orig", "vi-VN", "en", "en-orig", "en-US")
+            or k.startswith(("vi-", "en-"))
+        ]
+        # Ưu tiên tiếng Việt trước tiếng Anh; tuyệt đối không tải phụ đề ngôn ngữ lạ (ne, new...)
+        ordered_langs.sort(key=lambda x: (0 if x.startswith("vi") else 1, x))
         for lang in ordered_langs:
             tracks = bucket.get(lang)
             if not isinstance(tracks, list):
@@ -660,10 +664,17 @@ def _summarize_transcript_across_timeline(
 def attach_shot_transcripts(
     shots: Sequence[ShotInfo],
     transcript: str,
+    *,
+    selected_segments: Sequence[SelectedSegment] = (),
 ) -> list[ShotInfo]:
     """Ánh xạ lời thoại nguồn theo mốc giây cục bộ vào từng shot (`source_transcript`)."""
     if not shots:
         return []
+    broll_spans = [
+        (float(seg.local_start), float(seg.local_end))
+        for seg in (selected_segments or ())
+        if getattr(seg, "is_broll_supplement", False)
+    ]
     raw_lines = (transcript or "").splitlines()
     entries: list[tuple[float, str]] = []
     time_re = re.compile(r"^\s*\[(?:(\d+):)?(\d+(?:\.\d+)?)s?\]\s*(.*)$")
@@ -678,7 +689,7 @@ def attach_shot_transcripts(
         if body:
             entries.append((t_val, body))
 
-    if not entries:
+    if not entries and not broll_spans:
         return list(shots)
 
     entries.sort(key=lambda r: r[0])
@@ -692,6 +703,11 @@ def attach_shot_transcripts(
 
     out: list[ShotInfo] = []
     for sh in shots:
+        if any(bs <= sh.mid <= be for bs, be in broll_spans):
+            out.append(
+                sh.model_copy(update={"source_transcript": "[B-ROLL MINH HỌA CÙNG CHỦ THỂ]"})
+            )
+            continue
         matched: list[str] = []
         s_lo = max(0.0, sh.start - 0.5)
         s_hi = sh.end + 0.5
@@ -778,7 +794,7 @@ def _normalize_selected_segments(
     dur = max(1.0, float(duration_sec))
     min_seg_len = min(8.0, dur)
     max_seg_len = max(min_seg_len, float(max_seg_len))
-    parsed: list[tuple[float, float, str, str]] = []
+    parsed: list[tuple[float, float, str, str, bool]] = []
     for item in raw_segments:
         if not isinstance(item, dict):
             continue
@@ -796,14 +812,15 @@ def _normalize_selected_segments(
             or str(item.get("chapter_title") or "").strip()
         )
         reason = str(item.get("reason") or "").strip()
-        parsed.append((round(st, 2), round(en, 2), ch_title, reason))
+        is_broll = bool(item.get("is_broll_supplement", False))
+        parsed.append((round(st, 2), round(en, 2), ch_title, reason, is_broll))
 
     if not parsed:
         return []
 
     parsed.sort(key=lambda row: row[0])
-    non_overlapping: list[tuple[float, float, str, str]] = []
-    for st, en, ch_title, reason in parsed:
+    non_overlapping: list[tuple[float, float, str, str, bool]] = []
+    for st, en, ch_title, reason, is_broll in parsed:
         if non_overlapping:
             prev_end = non_overlapping[-1][1]
             if st < prev_end + 0.5:
@@ -812,7 +829,7 @@ def _normalize_selected_segments(
                 en = round(min(dur, st + min_seg_len), 2)
             if en - st < 4.0 or st >= dur:
                 continue
-        non_overlapping.append((st, en, ch_title, reason))
+        non_overlapping.append((st, en, ch_title, reason, is_broll))
         if len(non_overlapping) >= 8:
             break
 
@@ -820,15 +837,15 @@ def _normalize_selected_segments(
     total = sum(row[1] - row[0] for row in non_overlapping)
     if total > max_total_s and non_overlapping:
         ratio = max(0.55, max_total_s / total)
-        trimmed: list[tuple[float, float, str, str]] = []
-        for st, en, ch_title, reason in non_overlapping:
+        trimmed: list[tuple[float, float, str, str, bool]] = []
+        for st, en, ch_title, reason, is_broll in non_overlapping:
             span = max(min(10.0, dur), round((en - st) * ratio, 2))
-            trimmed.append((st, round(min(dur, st + span), 2), ch_title, reason))
+            trimmed.append((st, round(min(dur, st + span), 2), ch_title, reason, is_broll))
         non_overlapping = trimmed
 
     out: list[SelectedSegment] = []
     cursor = 0.0
-    for st, en, ch_title, reason in non_overlapping:
+    for st, en, ch_title, reason, is_broll in non_overlapping:
         span = max(0.5, en - st)
         out.append(
             SelectedSegment(
@@ -838,6 +855,7 @@ def _normalize_selected_segments(
                 local_end=round(cursor + span, 3),
                 chapter_title=ch_title,
                 reason=reason,
+                is_broll_supplement=is_broll,
             )
         )
         cursor += span
@@ -976,6 +994,82 @@ def _pick_single_focus_chapter(
     return best_ch
 
 
+_BROLL_CHAPTER_RE = re.compile(
+    r"(?i)(?:thiết kế|động cơ|w16|kỷ lục|tốc độ|chiron|veyron|mistral|tourbillon|chế tạo|"
+    r"sản xuất|nội thất|công nghệ|đường đua|thử nghiệm|design|engine|speed|record|factory|"
+    r"build|test|hypercar|siêu xe)"
+)
+
+
+def _select_broll_supplement_segments(
+    chosen_ch: dict[str, Any],
+    all_chapters: Sequence[dict[str, Any]],
+    heatmap: Sequence[dict[str, Any]],
+    duration_sec: float,
+    *,
+    target_extra_s: float = 30.0,
+) -> list[dict[str, Any]]:
+    """Trích 2–3 lát B-roll sạch (25–35s) từ các chương giàu hình ảnh cùng chủ thể xe."""
+    chosen_title = str(chosen_ch.get("title") or "").strip()
+    ch_st = max(0.0, float(chosen_ch.get("start_time") or 0.0))
+    ch_en = min(float(duration_sec), max(ch_st + 1.0, float(chosen_ch.get("end_time") or ch_st)))
+
+    cands: list[tuple[tuple[float, float, float], dict[str, Any], float, float]] = []
+    for c in all_chapters:
+        c_title = str(c.get("title") or "").strip()
+        if (
+            not c_title
+            or _is_sponsor_or_outro_chapter(c_title)
+            or _INTRO_CHAPTER_RE.search(c_title)
+        ):
+            continue
+        s0 = max(0.0, float(c.get("start_time") or 0.0))
+        e0 = min(float(duration_sec), float(c.get("end_time") or s0))
+        if abs(s0 - ch_st) < 1.0 and abs(e0 - ch_en) < 1.0:
+            continue
+        if (e0 - s0) < 20.0:
+            continue
+        vis_score = 2.0 if _BROLL_CHAPTER_RE.search(c_title) else 0.0
+        peak = max(
+            (
+                float(h.get("value") or 0.0)
+                for h in heatmap
+                if s0 <= float(h.get("start_time") or 0.0) <= e0
+            ),
+            default=0.0,
+        )
+        cands.append(((vis_score, peak, e0 - s0), c, s0, e0))
+
+    if not cands:
+        return []
+    cands.sort(key=lambda row: row[0], reverse=True)
+    picked = cands[:3] if len(cands) >= 3 else cands[:2]
+    slice_len = min(13.5, max(9.5, target_extra_s / max(1, len(picked))))
+
+    out: list[dict[str, Any]] = []
+    for _, ch_obj, s0, e0 in picked:
+        c_title = str(ch_obj.get("title") or "").strip()
+        safe_s = round(s0 + (3.6 if (e0 - s0) >= 28.0 else 1.5), 2)
+        safe_e = round(e0 - (3.0 if (e0 - s0) >= 35.0 else 0.5), 2)
+        if safe_e - safe_s < slice_len:
+            safe_s = round(s0 + 1.5, 2)
+            safe_e = round(min(float(duration_sec), e0), 2)
+        mid_t = (safe_s + safe_e) / 2.0
+        seg_s = round(max(safe_s, mid_t - slice_len * 0.5), 2)
+        seg_e = round(min(safe_e, seg_s + slice_len), 2)
+        if seg_e - seg_s >= 8.0:
+            out.append(
+                {
+                    "orig_start": seg_s,
+                    "orig_end": seg_e,
+                    "chapter_title": c_title,
+                    "reason": f"B-roll bổ sung cùng chủ thể ({c_title}) cho {chosen_title}",
+                    "is_broll_supplement": True,
+                }
+            )
+    return out
+
+
 def _build_single_story_segments_for_chapter(
     chosen_ch: dict[str, Any],
     all_chapters: Sequence[dict[str, Any]],
@@ -984,7 +1078,7 @@ def _build_single_story_segments_for_chapter(
     *,
     max_total_s: float,
 ) -> list[SelectedSegment]:
-    """Trích 2–3 đoạn liên hoàn bên trong ĐÚNG 1 chương trọng tâm (né bumper đen đầu chương)."""
+    """Trích 2–3 đoạn trong 1 chương trọng tâm + 2–3 lát B-roll sạch cùng chủ thể."""
     dur = max(1.0, float(duration_sec))
     ch_title = str(chosen_ch.get("title") or "").strip()
     raw_st = max(0.0, float(chosen_ch.get("start_time") or 0.0))
@@ -1005,6 +1099,7 @@ def _build_single_story_segments_for_chapter(
                 "orig_end": round(ch_en, 2),
                 "chapter_title": ch_title,
                 "reason": f"Trọng tâm 1 câu chuyện: {ch_title}",
+                "is_broll_supplement": False,
             }
         )
         if ch_span < 34.0 and max_total_s >= 60.0:
@@ -1018,6 +1113,7 @@ def _build_single_story_segments_for_chapter(
                         "orig_end": round(open_st + opener_max, 2),
                         "chapter_title": ch_title,
                         "reason": f"B-roll mở màn cho câu chuyện {ch_title}",
+                        "is_broll_supplement": True,
                     },
                 )
     else:
@@ -1048,11 +1144,21 @@ def _build_single_story_segments_for_chapter(
                         "orig_end": e0,
                         "chapter_title": ch_title,
                         "reason": f"Trọng tâm 1 câu chuyện: {ch_title}",
+                        "is_broll_supplement": False,
                     }
                 )
 
+    eff_max_total = max_total_s
+    if max_total_s >= 75.0:
+        broll_rows = _select_broll_supplement_segments(
+            chosen_ch, all_chapters, heatmap, dur, target_extra_s=30.0
+        )
+        if broll_rows:
+            raw.extend(broll_rows)
+            eff_max_total = max(max_total_s, 128.0)
+
     return _normalize_selected_segments(
-        raw, all_chapters, dur, max_total_s=max_total_s, max_seg_len=48.0
+        raw, all_chapters, dur, max_total_s=eff_max_total, max_seg_len=48.0
     )
 
 
@@ -1065,7 +1171,7 @@ def _enforce_single_chapter_segments(
     *,
     max_total_s: float,
 ) -> list[SelectedSegment]:
-    """Khóa >=80% thời lượng trong 1 chương & phủ đủ mở–cao trào–kết của chương dài."""
+    """Khóa >=80% mạch chính trong 1 chương & kèm B-roll sạch nếu chương nghèo cảnh."""
     ch_title = str(chosen_ch.get("title") or "").strip()
     ch_st = max(0.0, float(chosen_ch.get("start_time") or 0.0))
     ch_en = min(
@@ -1074,18 +1180,55 @@ def _enforce_single_chapter_segments(
     )
     ch_span = ch_en - ch_st
     eff_st = ch_st + (2.5 if ch_span >= 35.0 else 0.0)
-    total_dur = sum(max(0.0, s.orig_end - s.orig_start) for s in segments)
+    primary_segs = [s for s in segments if not getattr(s, "is_broll_supplement", False)]
+    total_dur = sum(max(0.0, s.orig_end - s.orig_start) for s in primary_segs)
     in_ch_dur = sum(
-        max(0.0, min(s.orig_end, ch_en + 1.5) - max(s.orig_start, ch_st - 1.5)) for s in segments
+        max(0.0, min(s.orig_end, ch_en + 1.5) - max(s.orig_start, ch_st - 1.5))
+        for s in primary_segs
     )
     long_chapter_covered = ch_span <= 70.0 or (
-        total_dur >= min(74.0, ch_span * 0.58)
-        and segments[0].orig_start >= eff_st - 0.2
-        and segments[-1].orig_end >= ch_st + ch_span * 0.72
+        bool(primary_segs)
+        and total_dur >= min(74.0, ch_span * 0.58)
+        and primary_segs[0].orig_start >= eff_st - 0.2
+        and primary_segs[-1].orig_end >= ch_st + ch_span * 0.72
     )
-    if segments and total_dur >= 18.0 and (in_ch_dur / total_dur) >= 0.80 and long_chapter_covered:
+    if (
+        primary_segs
+        and total_dur >= 18.0
+        and (in_ch_dur / total_dur) >= 0.80
+        and long_chapter_covered
+    ):
+        has_broll = any(getattr(s, "is_broll_supplement", False) for s in segments)
+        if not has_broll and max_total_s >= 75.0:
+            broll_rows = _select_broll_supplement_segments(
+                chosen_ch, all_chapters, heatmap, duration_sec, target_extra_s=30.0
+            )
+            if broll_rows:
+                combined = [
+                    {
+                        "orig_start": s.orig_start,
+                        "orig_end": s.orig_end,
+                        "chapter_title": ch_title or s.chapter_title,
+                        "reason": s.reason,
+                        "is_broll_supplement": False,
+                    }
+                    for s in primary_segs
+                ] + broll_rows
+                return _normalize_selected_segments(
+                    combined,
+                    all_chapters,
+                    duration_sec,
+                    max_total_s=max(max_total_s, 128.0),
+                    max_seg_len=48.0,
+                )
         return [
-            s.model_copy(update={"chapter_title": ch_title or s.chapter_title}) for s in segments
+            s.model_copy(
+                update={
+                    "chapter_title": (ch_title if not s.is_broll_supplement else s.chapter_title)
+                    or s.chapter_title
+                }
+            )
+            for s in segments
         ]
     return _build_single_story_segments_for_chapter(
         chosen_ch,
@@ -1950,6 +2093,7 @@ def _download_and_stitch_segments(
                     local_end=round(cursor + seg_dur, 3),
                     chapter_title=seg.chapter_title,
                     reason=seg.reason,
+                    is_broll_supplement=seg.is_broll_supplement,
                 )
             )
             cursor += seg_dur
@@ -2131,7 +2275,9 @@ def ingest_source(
         detected_shots = analyze_shot_audio_highlights(
             source_path, detected_shots, transcript=transcript
         )
-        detected_shots = attach_shot_transcripts(detected_shots, transcript)
+        detected_shots = attach_shot_transcripts(
+            detected_shots, transcript, selected_segments=selected_segments
+        )
 
     source_meta = SourceMeta(
         url=str(meta.get("webpage_url") or clean_url),

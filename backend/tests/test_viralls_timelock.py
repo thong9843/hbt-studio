@@ -471,3 +471,60 @@ def test_v54_audio_leak_eradication_blocks_clean_quote_and_edge_speech(tmp_path:
     ]
     plan = build_timelock_plan(beats, source_duration_sec=8.0, voice_durations={}, shots=tagged)
     assert plan.beats[0].orig_audio_mode == "mute"
+
+
+def test_v541_timelock_global_unique_cluster_lock_and_drops_silent_dead_beats() -> None:
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.5, mid=1.25, visual_cluster_id="C01"),
+        ShotInfo(shot_id="S02", start=2.5, end=5.0, mid=3.75, visual_cluster_id="C01"),  # trùng C01
+        ShotInfo(shot_id="S03", start=5.0, end=7.5, mid=6.25, visual_cluster_id="C02"),
+        ShotInfo(shot_id="S04", start=7.5, end=10.0, mid=8.75, visual_cluster_id="C03"),
+    ]
+    beats = [
+        VirallsBeat(
+            id="b01",
+            beat_role="hook",
+            intensity=4,
+            shot_ids=["S01"],
+            src_start=0.0,
+            src_end=2.5,
+            voice="Mở đầu.",
+        ),
+        VirallsBeat(
+            id="b02",
+            beat_role="twist",
+            intensity=3,
+            shot_ids=["S02"],
+            src_start=2.5,
+            src_end=5.0,
+            orig_audio_mode="pause_listen",
+            evidence_mode="none",
+            voice="",  # mọi shot đều host_speech hoặc hết clean_action -> hạ mute & bị drop
+        ),
+        VirallsBeat(
+            id="b03",
+            beat_role="payoff",
+            intensity=4,
+            shot_ids=["S02"],  # trùng cụm C01 -> timelock phải chọn S03/S04
+            src_start=2.5,
+            src_end=5.0,
+            voice="Kết bài.",
+        ),
+    ]
+    tagged_all_host = [s.model_copy(update={"audio_tag": "host_speech"}) for s in shots]
+    plan = build_timelock_plan(
+        beats,
+        source_duration_sec=10.0,
+        voice_durations={"b01": 1.6, "b03": 1.6},
+        shots=tagged_all_host,
+    )
+    assert all(
+        (b.voice or "").strip() or b.orig_audio_mode != "mute" or b.evidence_mode == "sfx_evidence"
+        for b in plan.beats
+    )
+    assert [b.beat_id for b in plan.beats] == ["b01", "b03"]
+    used_sids = [sid for b in plan.beats for sid in b.shot_ids]
+    c_map = {s.shot_id: s.visual_cluster_id for s in shots}
+    used_cids = [c_map[sid] for sid in used_sids]
+    assert len(used_sids) == len(set(used_sids))
+    assert len(used_cids) == len(set(used_cids))

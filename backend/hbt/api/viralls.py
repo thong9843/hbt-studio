@@ -357,7 +357,9 @@ def regenerate_viralls_script(
                 transcript=src_updates.get("transcript", next_source.transcript),
             )
             detected = attach_shot_transcripts(
-                detected, src_updates.get("transcript", next_source.transcript)
+                detected,
+                src_updates.get("transcript", next_source.transcript),
+                selected_segments=next_source.selected_segments,
             )
             src_updates["shots"] = detected
     if src_updates:
@@ -401,7 +403,12 @@ def regenerate_viralls_script(
             "focus_xy": script_res.thumbnail.focus_xy,
         }
     )
-    final_source = next_source.model_copy(update={"banned_shot_ids": script_res.banned_shot_ids})
+    final_source = next_source.model_copy(
+        update={
+            "banned_shot_ids": script_res.banned_shot_ids,
+            "shots": script_res.shots or next_source.shots,
+        }
+    )
     updated = current.model_copy(
         update={
             "source": final_source,

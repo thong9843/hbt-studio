@@ -77,6 +77,7 @@ class ShotInfo(BaseModel):
     rms_dbfs: float | None = None
     speech_ratio: float | None = None
     source_transcript: str = ""
+    visual_cluster_id: str | None = None
 
 
 class SelectedSegment(BaseModel):
@@ -88,6 +89,7 @@ class SelectedSegment(BaseModel):
     local_end: float = Field(ge=0.0)
     chapter_title: str = ""
     reason: str = ""
+    is_broll_supplement: bool = False
 
 
 def now_iso() -> str:
@@ -275,6 +277,7 @@ class ContactSheetMeta(BaseModel):
     duration_sec: float
     timestamps_sec: list[float] = Field(default_factory=list)
     shot_ids: list[str] = Field(default_factory=list)
+    shot_clusters: dict[str, str] = Field(default_factory=dict)
     auto_banned_shot_ids: list[str] = Field(default_factory=list)
 
 
@@ -287,6 +290,7 @@ class VirallsScriptResult(BaseModel):
     beats: list[VirallsBeat]
     thumbnail: ThumbnailConfig
     contact_sheet: ContactSheetMeta
+    shots: list[ShotInfo] = Field(default_factory=list)
     banned_shot_ids: list[str] = Field(default_factory=list)
     model: str = VIRALLS_AI_MODEL
     used_fallback: bool = False

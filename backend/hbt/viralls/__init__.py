@@ -61,10 +61,13 @@ from hbt.viralls.timelock import (
 from hbt.viralls.tts_pronunciation import normalize_viralls_tts_text
 from hbt.viralls.vision_director import (
     compute_three_act_stats,
+    dedupe_visual_shots,
+    drop_silent_dead_beats,
     enforce_three_act_balance,
     extract_shot_contact_sheet,
     extract_timestamped_contact_sheet,
     generate_viralls_script,
+    is_white_logo_slide_tile,
     sanitize_viralls_beats,
 )
 
@@ -103,9 +106,11 @@ __all__ = [
     "compute_laplacian_sharpness",
     "compute_three_act_stats",
     "create_viralls_project",
+    "dedupe_visual_shots",
     "delete_viralls_project",
     "detect_multi_topic_source",
     "detect_shots",
+    "drop_silent_dead_beats",
     "enforce_three_act_balance",
     "extract_sharpest_hero_frame",
     "extract_shot_contact_sheet",
@@ -114,6 +119,7 @@ __all__ = [
     "generate_viralls_script",
     "generate_viralls_thumbnails",
     "ingest_source",
+    "is_white_logo_slide_tile",
     "list_viralls_projects",
     "load_custom_callout_overlay",
     "load_viralls_project",
