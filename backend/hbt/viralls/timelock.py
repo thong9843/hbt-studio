@@ -243,7 +243,7 @@ def synthesize_viralls_beats(
         wav_path = target_dir / f"voice_{beat.id}.wav"
         hash_path = target_dir / f"voice_{beat.id}.sha256"
         sig = hashlib.sha256(
-            f"{spoken}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}|v54pron191".encode()
+            f"{spoken}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}|v552pron".encode()
         ).hexdigest()
 
         if (
@@ -994,15 +994,10 @@ def build_timelock_plan(
                     speed = b_clips[0].speed_factor
                     is_single = len(b_clips) == 1
                     target_dur = round(sum(c.timeline_dur for c in b_clips) + freeze_dur, 3)
-                    # Nếu vẫn giữ 1 shot > 4.5s mà có ảnh Wikimedia dự phòng -> tách 2 lát <= 4.2s
-                    if (
-                        len(b_clips) == 1
-                        and (
-                            b_clips[0].timeline_dur > MAX_VISUAL_HOLD_S
-                            or target_dur > MAX_VISUAL_HOLD_S
-                        )
-                        and beat.broll_image_path
-                        and Path(beat.broll_image_path).is_file()
+                    # Nếu vẫn giữ 1 shot > 4.5s -> tách 2 lát <= 4.2s (Wikimedia hoặc shot sạch)
+                    if len(b_clips) == 1 and (
+                        b_clips[0].timeline_dur > MAX_VISUAL_HOLD_S
+                        or target_dur > MAX_VISUAL_HOLD_S
                     ):
                         raw_c = b_clips[0]
                         d_first = round(min(4.1, target_dur * 0.52), 3)
@@ -1019,27 +1014,69 @@ def build_timelock_plan(
                             speed_factor=spd_first,
                             timeline_dur=d_first,
                         )
-                        b_clips = [clip_first]
-                        b_fx = "none"
-                        freeze_dur = 0.0
-                        freeze_at = None
-                        b_callout = None
-                        b_focus_shot = None
-                        is_single = False
-                        b_broll_segments = [
-                            BrollSegment(
-                                visual_source="source_video",
-                                shot_clip=clip_first,
-                                timeline_dur=d_first,
-                            ),
-                            BrollSegment(
-                                visual_source="wikimedia_photo",
-                                image_path=str(beat.broll_image_path),
-                                timeline_dur=d_second,
-                            ),
-                        ]
-                        b_broll_credit = beat.broll_credit
-                        b_broll_url = beat.broll_url
+                        has_wiki_fb = bool(
+                            beat.broll_image_path and Path(beat.broll_image_path).is_file()
+                        )
+                        if has_wiki_fb:
+                            b_clips = [clip_first]
+                            b_fx = "none"
+                            freeze_dur = 0.0
+                            freeze_at = None
+                            b_callout = None
+                            b_focus_shot = None
+                            is_single = False
+                            b_broll_segments = [
+                                BrollSegment(
+                                    visual_source="source_video",
+                                    shot_clip=clip_first,
+                                    timeline_dur=d_first,
+                                ),
+                                BrollSegment(
+                                    visual_source="wikimedia_photo",
+                                    image_path=str(beat.broll_image_path),
+                                    timeline_dur=d_second,
+                                ),
+                            ]
+                            b_broll_credit = beat.broll_credit
+                            b_broll_url = beat.broll_url
+                        else:
+                            avail_extra = [
+                                s
+                                for s in trimmed_clean_shots
+                                if used_counts.get(s.shot_id.upper(), 0) == 0
+                                and _cluster_of_shot(s) not in used_clusters
+                                and (s.end - s.start) >= 0.45
+                            ]
+                            extra_sh = next(
+                                (s for s in avail_extra if s.shot_id.upper() not in reserved_later),
+                                avail_extra[0] if avail_extra else None,
+                            )
+                            if extra_sh is not None:
+                                used_counts[extra_sh.shot_id.upper()] = 1
+                                used_clusters.add(_cluster_of_shot(extra_sh))
+                                ex_span = max(0.2, extra_sh.end - extra_sh.start)
+                                ex_take = min(ex_span, d_second * STANDARD_SPEED_MAX)
+                                ex_spd = round(
+                                    max(0.50, min(1.35, ex_take / max(0.1, d_second))), 4
+                                )
+                                clip_second = ShotClip(
+                                    shot_id=extra_sh.shot_id,
+                                    src_start=round(extra_sh.start, 3),
+                                    src_end=round(extra_sh.start + ex_take, 3),
+                                    speed_factor=ex_spd,
+                                    timeline_dur=d_second,
+                                )
+                                b_clips = [clip_first, clip_second]
+                                b_shot_ids = [clip_first.shot_id, clip_second.shot_id]
+                                eff_s = clip_first.src_start
+                                eff_e = clip_first.src_end
+                                speed = clip_first.speed_factor
+                                b_fx = "none"
+                                freeze_dur = 0.0
+                                freeze_at = None
+                                b_callout = None
+                                b_focus_shot = None
+                                is_single = False
                 elif beat.broll_image_path and Path(beat.broll_image_path).is_file():
                     b_visual_source = "wikimedia_photo"
                     b_broll_path = str(beat.broll_image_path)

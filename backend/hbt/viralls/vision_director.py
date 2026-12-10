@@ -126,6 +126,27 @@ DURATION_PRESET_CONFIG: dict[TargetDurationPreset, dict[str, Any]] = {
 
 logger = logging.getLogger(__name__)
 
+
+def should_lock_source_video_only(
+    *,
+    source_duration_sec: float,
+    src_aspect: float | None = None,
+    narrative_mode: NarrativeMode | str = "",
+    original_duration_sec: float = 0.0,
+    selected_story_chapter: str = "",
+) -> bool:
+    """Khóa 100% `source_video` cho clip ngắn <= 90s hoặc nguồn dọc 9:16 không cắt chương."""
+    if (selected_story_chapter or "").strip():
+        return False
+    eff_mode = str(narrative_mode or "").strip().lower()
+    is_vertical = src_aspect is not None and 0.0 < float(src_aspect) < 0.9
+    eff_orig_dur = float(original_duration_sec or source_duration_sec or 0.0)
+    is_short = 0.0 < eff_orig_dur <= 90.0
+    if is_vertical and (is_short or eff_mode == "plot_twist_misdirect"):
+        return True
+    return is_short and eff_mode == "plot_twist_misdirect"
+
+
 _FONT_BOLD = Path(__file__).resolve().parents[1] / "fonts" / "BeVietnamPro-Bold.ttf"
 _VALID_BEAT_ROLES: frozenset[str] = frozenset(
     {
@@ -413,6 +434,22 @@ def _compute_tile_color_hist(tile: Image.Image) -> np.ndarray:
     return (hist / total) if total > 0.0 else hist
 
 
+def is_bright_white_graphic_tile(
+    tile: Image.Image,
+    *,
+    white_ratio_threshold: float = 0.40,
+) -> bool:
+    """Nhận diện slide đồ họa 3D tách nền trắng chói (>= 40% pixel trắng) để giới hạn dùng 1 lần."""
+    small = tile.convert("RGB").resize((96, 54), Image.Resampling.BILINEAR)
+    try:
+        arr = np.asarray(small, dtype=np.int16)
+    finally:
+        small.close()
+    chroma = np.max(arr, axis=2) - np.min(arr, axis=2)
+    white_mask = (arr[..., 0] >= 212) & (arr[..., 1] >= 212) & (arr[..., 2] >= 212) & (chroma <= 26)
+    return float(white_mask.mean()) >= white_ratio_threshold
+
+
 def dedupe_visual_shots(
     source_path: Path | None,
     shots: Sequence[ShotInfo],
@@ -447,6 +484,9 @@ def dedupe_visual_shots(
     out: list[ShotInfo] = []
     try:
         for idx_s, (sh, tile) in enumerate(zip(shot_list, sampled_tiles, strict=True)):
+            if is_bright_white_graphic_tile(tile):
+                out.append(sh.model_copy(update={"visual_cluster_id": "BRIGHT_WHITE_GRAPHIC"}))
+                continue
             h64 = _compute_tile_dhash64(tile)
             hist = _compute_tile_color_hist(tile)
             matched_cid: str | None = None
@@ -1028,12 +1068,29 @@ def _enforce_shot_audit_and_zoom_lock(
     last_body_end = 0.0
     total_beats = len(beats)
 
+    _audit_auto_brands = (
+        "ferrari",
+        "lamborghini",
+        "bugatti",
+        "porsche",
+        "mclaren",
+        "toyota",
+        "honda",
+        "bmw",
+        "mercedes",
+    )
+
     def _shot_matches_offtopic_listicle(sh: ShotInfo, beat_voice_fold: str) -> bool:
         tr_fold = _fold_plain_vi(sh.source_transcript or "")
         if not tr_fold:
             return False
         for mk in _OFF_TOPIC_TRANSCRIPT_MARKERS:
             if mk in tr_fold and mk not in subj_fold and mk not in beat_voice_fold:
+                return True
+        voice_brands = {b for b in _audit_auto_brands if b in beat_voice_fold}
+        if voice_brands:
+            tr_brands = {b for b in _audit_auto_brands if b in tr_fold}
+            if tr_brands and not (tr_brands & voice_brands):
                 return True
         return False
 
@@ -2093,7 +2150,11 @@ def compute_density_capped_preset(
     real_words = len(re.findall(r"[^\W_]+", stripped))
 
     thin_transcript = 0 < real_words < 120
-    thin_facts = verified_facts_count is not None and verified_facts_count <= 3
+    thin_facts = (
+        verified_facts_count is not None
+        and verified_facts_count <= 3
+        and (real_words == 0 or real_words < 180)
+    )
     if thin_transcript or thin_facts:
         return "short_45s", dict(_DENSITY_CAP_CFG), True
     return target_duration_preset, dict(base_cfg), False
@@ -2306,7 +2367,29 @@ def validate_viral_blueprint(
 
     early_spoilers = detect_early_spoiler(bp, beats)
     if early_spoilers:
-        issues.append(f"Spoil sớm `real_truth_payoff` ngay Ô 1 `hook_bait`: {early_spoilers}.")
+        issues.append(f"Spoil sớm `real_truth_payoff` ngay Ô 1–2: {early_spoilers}.")
+
+    closing_overlap_ratio = 0.0
+    if len(beats) >= 2:
+        last_toks = {
+            t
+            for t in _fold_plain_vi(str(beats[-1].get("voice") or "")).split()
+            if len(t) >= 3 and t not in _SPOILER_STOPWORDS
+        }
+        prev_toks = {
+            t
+            for t in _fold_plain_vi(str(beats[-2].get("voice") or "")).split()
+            if len(t) >= 3 and t not in _SPOILER_STOPWORDS
+        }
+        if len(last_toks) >= 3 and len(prev_toks) >= 3:
+            closing_overlap_ratio = round(
+                len(last_toks & prev_toks) / float(min(len(last_toks), len(prev_toks))), 3
+            )
+            if closing_overlap_ratio >= 0.60:
+                issues.append(
+                    f"Ô 5 `closing_payoff` lặp ý ({closing_overlap_ratio:.0%}) với beat liền "
+                    "trước; hãy viết câu chốt khác biệt, súc tích hơn."
+                )
 
     return {
         "ok": len(issues) == 0,
@@ -2319,6 +2402,7 @@ def validate_viral_blueprint(
         "early_spoiler_violation": len(early_spoilers),
         "early_spoiler_terms": early_spoilers,
         "empty_moralizing_hits": moralizing_hits,
+        "closing_overlap_ratio": closing_overlap_ratio,
         "slot_order_valid": order_valid,
         "density_capped": density_capped,
     }
@@ -2331,6 +2415,8 @@ def _pass1_write_narrative_script(
     transcript: str,
     *,
     narrative_mode: NarrativeMode | None = None,
+    contact_sheet_path: Path | None = None,
+    attach_contact_sheet: bool = False,
     context_notes: str = "",
     reference_snippets: str = "",
     callout_reveal_mode: CalloutRevealMode = "off",
@@ -2341,7 +2427,7 @@ def _pass1_write_narrative_script(
     workspace_dir: Path | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Pha 1 (Text-only): Lập TruthAnchor + viết kịch bản 5 Ô liền mạch theo đúng đường ray."""
+    """Pha 1: Lập TruthAnchor + viết kịch bản 5 Ô (kèm Contact Sheet nếu clip ngắn hành động)."""
     tone_guide = _TONE_GUIDES.get(tone, _TONE_GUIDES["shock_twist"])
     eff_mode: NarrativeMode = narrative_mode or default_narrative_mode_for_tone(tone)
     _eff_preset, preset_cfg, density_capped = compute_density_capped_preset(
@@ -2414,7 +2500,8 @@ def _pass1_write_narrative_script(
         "   - `narrative_mode`: `'" + eff_mode + "'`.\n"
         "   - `central_subject`: ĐÚNG 1 câu chuyện duy nhất (cấm gộp 101 chuyện rời rạc).\n"
         "   - `false_expectation_setup`: Giả thuyết đánh lừa / cách hiểu lố ở nửa đầu.\n"
-        "   - `verified_facts`: 3–5 sự kiện thật (`F1..F5`, có con số/linh kiện cụ thể).\n"
+        "   - `verified_facts`: 4–5 sự kiện thật (`F1..F5`, cùng 1 chủ thể chính, KHÔNG trộn "
+        "mẫu xe khác).\n"
         "   - `real_truth_payoff`: Sự thật / cú bẻ lái thật giải đáp trọn vẹn mọi tò mò ở Ô 4.\n"
         "   - `closing_punch`: Hậu quả thật / câu chốt gắt `<= 15 từ` cho Ô 5.\n"
         "2. **KHÓA KHUNG XƯƠNG 5 Ô ĐÚNG THỨ TỰ (`slot_type`):**\n"
@@ -2478,8 +2565,28 @@ def _pass1_write_narrative_script(
     prompt_text = (
         prompt if not extra_feedback else f"{prompt}\n\nLƯU Ý SỬA LẠI NGAY:\n{extra_feedback}"
     )
+    use_cs = bool(
+        attach_contact_sheet
+        and contact_sheet_path is not None
+        and Path(contact_sheet_path).is_file()
+    )
+    if use_cs:
+        prompt_text = (
+            f"{prompt_text}\n\nQUAN SÁT CONTACT SHEET MỞ ĐẦU: Clip ngắn — Ô 1 `hook_bait` "
+            "và Ô 2 `setup_misdirect` phải bám đúng động tác đang thấy ở `[S01–S02]` trên hình."
+        )
+    parts: list[dict[str, Any]] = [{"text": prompt_text}]
+    if use_cs and contact_sheet_path is not None:
+        parts.append(
+            {
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": _encode_contact_sheet_b64(Path(contact_sheet_path)),
+                }
+            }
+        )
     payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+        "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "temperature": 0.35,
             "responseMimeType": "application/json",
@@ -2502,6 +2609,7 @@ def _pass2_cast_visuals_to_beats(
     duration_sec: float,
     *,
     narrative_mode: NarrativeMode | None = None,
+    lock_source_video: bool = False,
     extra_sheet_paths: Sequence[Path] = (),
     shots: Sequence[ShotInfo] = (),
     callout_reveal_mode: CalloutRevealMode = "off",
@@ -2568,6 +2676,19 @@ def _pass2_cast_visuals_to_beats(
         else ""
     )
 
+    src_lock_rule = (
+        "   - **KHÓA 100% `source_video` (CLIP NGẮN/DỌC 9:16):** Bắt buộc giữ "
+        "`visual_source='source_video'` cho TOÀN BỘ beat khi còn shot sạch; CẤM xen ảnh Wikimedia "
+        "làm đứt mạch hành động hoặc nhảy khung.\n"
+        if lock_source_video
+        else f"   - Tỷ lệ gợi ý: ưu tiên footage sạch, tối đa ~{max_wiki} beat `wikimedia_photo` "
+        "(có thể nhiều hơn nếu shot gốc toàn chữ lệch đề hoặc meme).\n"
+    )
+    brand_color_rule = (
+        "   - **KHỚP ĐÚNG HÃNG & MÀU XE:** Khi `voice` nhắc tên hãng/màu (vd 'Lamborghini', "
+        "'màu xanh', 'màu trắng'), CẤM gán shot quay hãng/màu khác; `broll_query` Wikimedia "
+        "bắt buộc ghi rõ đúng hãng + màu đó (vd `'blue Ferrari 458'`).\n"
+    )
     prompt = (
         "Bạn là Đạo diễn Hình ảnh (Pha 2/2) cho kênh Hay Biết Tuốt.\n"
         "Ảnh đính kèm là Contact Sheet `[Sxx · start-end]` của `source.mp4` "
@@ -2589,13 +2710,13 @@ def _pass2_cast_visuals_to_beats(
         + "2. QUYẾT ĐỊNH `visual_source` CHO TỪNG BEAT (`source_video` vs `wikimedia_photo`):\n"
         "   - Chỉ chọn `'source_video'` + 1 `shot_ids` sạch KHÔNG thuộc 3 nhóm cấm trên và "
         "KHỚP ĐÚNG CHỦ THỂ với `voice` + `visual_intent`.\n"
-        "   - Nếu video gốc cạn shot sạch sau khi loại chữ lệch/meme hoặc thiếu cảnh đúng chủ thể "
+        + brand_color_rule
+        + "   - Nếu video gốc cạn shot sạch sau khi lọc chữ/meme hoặc thiếu cảnh đúng chủ thể "
         "-> chuyển sang `'wikimedia_photo'` kèm `broll_entity_en` + `broll_query` tiếng Anh cụ thể "
         "(xe/sự kiện hiện đại ghi rõ đời/dòng xe hiện đại như `'Ferrari 488 GTB'`, "
         "tuyệt đối không lấy xe cổ 1970s).\n"
-        f"   - Tỷ lệ gợi ý: ưu tiên footage sạch, tối đa ~{max_wiki} beat `wikimedia_photo` "
-        "(có thể nhiều hơn nếu shot gốc toàn chữ lệch đề hoặc meme).\n"
-        "3. **CẤM `sfx_evidence`/`pause_listen` LÊN MEME/HOST:** Chỉ dùng `orig_audio_mode='mute'` "
+        + src_lock_rule
+        + "3. **CẤM `sfx_evidence`/`pause_listen` LÊN MEME/HOST:** Giữ `orig_audio_mode='mute'` "
         "& `evidence_mode='none'` trừ khi shot quay hành động thật sạch hoàn toàn.\n"
         "4. **0% LẶP SHOT & CLUSTER:** Mỗi `shot_id` & `CLUSTER:Cxx` chỉ dùng tối đa 1 lần.\n"
         "5. Giữ `callout_text: ''`."
@@ -2656,6 +2777,7 @@ def _merge_two_pass_director(
     duration_sec: float,
     *,
     narrative_mode: NarrativeMode | None = None,
+    lock_source_video: bool = False,
 ) -> dict[str, Any]:
     """Gộp kịch bản TruthAnchor Pha 1 với phân cảnh + lọc chữ/meme/spoiler Pha 2."""
     p1_beats = [b for b in (pass1_script.get("beats") or []) if isinstance(b, dict)]
@@ -2693,7 +2815,7 @@ def _merge_two_pass_director(
         slot_type = _infer_slot_type(b1, idx, n_total)
         raw_v_src = b2.get("visual_source") or b1.get("visual_source") or "source_video"
         v_src = str(raw_v_src).strip().lower()
-        if v_src not in ("source_video", "wikimedia_photo"):
+        if v_src not in ("source_video", "wikimedia_photo") or lock_source_video:
             v_src = "source_video"
         raw_sids = _norm_ids(b2.get("shot_ids") or b1.get("shot_ids"))
         if eff_mode == "plot_twist_misdirect" and slot_type in _PRE_TWIST_SLOTS and spoiler_set:
@@ -2790,6 +2912,7 @@ def _call_gemini_vision_director(
     transcript: str,
     *,
     narrative_mode: NarrativeMode | None = None,
+    lock_source_video: bool = False,
     validate_blueprint_retry: bool | None = None,
     extra_sheet_paths: Sequence[Path] = (),
     shots: Sequence[ShotInfo] = (),
@@ -2805,6 +2928,7 @@ def _call_gemini_vision_director(
 ) -> tuple[dict[str, Any], str]:
     """Chạy Đạo diễn 2 Pha (Pha 1 TruthAnchor + Retry -> Pha 2 Vision Cast)."""
     eff_mode: NarrativeMode = narrative_mode or default_narrative_mode_for_tone(tone)
+    attach_cs_p1 = bool(lock_source_video and eff_mode == "plot_twist_misdirect")
     do_validate = (
         (transport is None and duration_sec >= 15.0)
         if validate_blueprint_retry is None
@@ -2817,6 +2941,8 @@ def _call_gemini_vision_director(
         tone,
         transcript,
         narrative_mode=eff_mode,
+        contact_sheet_path=contact_sheet_path,
+        attach_contact_sheet=attach_cs_p1,
         context_notes=context_notes,
         reference_snippets=reference_snippets,
         callout_reveal_mode=callout_reveal_mode,
@@ -2855,6 +2981,8 @@ def _call_gemini_vision_director(
                 tone,
                 transcript,
                 narrative_mode=eff_mode,
+                contact_sheet_path=contact_sheet_path,
+                attach_contact_sheet=attach_cs_p1,
                 context_notes=context_notes,
                 reference_snippets=reference_snippets,
                 callout_reveal_mode=callout_reveal_mode,
@@ -2884,6 +3012,7 @@ def _call_gemini_vision_director(
             source_meta,
             duration_sec,
             narrative_mode=eff_mode,
+            lock_source_video=lock_source_video,
             extra_sheet_paths=extra_sheet_paths,
             shots=shots,
             callout_reveal_mode=callout_reveal_mode,
@@ -2893,7 +3022,12 @@ def _call_gemini_vision_director(
             transport=transport,
         )
         merged = _merge_two_pass_director(
-            p1_raw, p2_raw, shots, duration_sec, narrative_mode=eff_mode
+            p1_raw,
+            p2_raw,
+            shots,
+            duration_sec,
+            narrative_mode=eff_mode,
+            lock_source_video=lock_source_video,
         )
         return merged, model_p2
     except Exception as exc:
@@ -2901,7 +3035,14 @@ def _call_gemini_vision_director(
             "Pha 2 Vision Cast gặp lỗi (%s) — giữ kịch bản Pha 1 + khớp shot tất định",
             exc,
         )
-        merged = _merge_two_pass_director(p1_raw, {}, shots, duration_sec, narrative_mode=eff_mode)
+        merged = _merge_two_pass_director(
+            p1_raw,
+            {},
+            shots,
+            duration_sec,
+            narrative_mode=eff_mode,
+            lock_source_video=lock_source_video,
+        )
         return merged, model_p1
 
 
@@ -2984,6 +3125,11 @@ def generate_viralls_script(
             shots = dedupe_visual_shots(src if src.is_file() else None, shots)
 
     duration_sec = float(source_meta.duration_sec or cs_meta.duration_sec or 5.0)
+    src_aspect: float | None = None
+    if src.is_file():
+        s_info = probe_media_info(src)
+        if s_info.width and s_info.height:
+            src_aspect = float(s_info.width) / float(s_info.height)
     eff_notes = (context_notes or source_meta.context_notes or "").strip()
     eff_refs = list(reference_urls) if reference_urls else list(source_meta.reference_urls or [])
     ref_snippets = fetch_reference_snippets(eff_refs, transport=reference_transport)
@@ -2991,6 +3137,13 @@ def generate_viralls_script(
     used_fallback = False
     fallback_reason = ""
     eff_mode: NarrativeMode = narrative_mode or default_narrative_mode_for_tone(tone)
+    lock_source_video = should_lock_source_video_only(
+        source_duration_sec=duration_sec,
+        src_aspect=src_aspect,
+        narrative_mode=eff_mode,
+        original_duration_sec=source_meta.original_duration_sec,
+        selected_story_chapter=source_meta.selected_story_chapter,
+    )
     eff_ladder = resolve_viralls_director_model(director_model)
     model_used = eff_ladder[0]
     eff_preset, preset_cfg, density_capped = compute_density_capped_preset(
@@ -3016,6 +3169,7 @@ def generate_viralls_script(
             tone,
             eff_transcript,
             narrative_mode=eff_mode,
+            lock_source_video=lock_source_video,
             validate_blueprint_retry=validate_blueprint_retry,
             extra_sheet_paths=cs_meta.extra_image_paths,
             shots=shots,
@@ -3080,6 +3234,7 @@ def generate_viralls_script(
                 tone,
                 eff_transcript,
                 narrative_mode=eff_mode,
+                lock_source_video=lock_source_video,
                 validate_blueprint_retry=validate_blueprint_retry,
                 extra_sheet_paths=cs_meta.extra_image_paths,
                 shots=shots,
@@ -3116,9 +3271,11 @@ def generate_viralls_script(
         )
 
     blueprint = _parse_story_blueprint(raw_script.get("story_blueprint"), fallback_mode=eff_mode)
+    eff_tr_words = len(_fold_plain_vi(eff_transcript).split())
     if (
         blueprint is not None
         and len(blueprint.verified_facts) <= 3
+        and eff_tr_words < 180
         and target_duration_preset != "short_30s"
     ):
         eff_preset = "short_45s"
@@ -3181,14 +3338,30 @@ def generate_viralls_script(
         if len(shots) >= 2
         else 999
     )
-    needed_wiki_overflow = max(0, len(sanitized) - clean_clusters_only)
-    sanitized = _cap_wikimedia_beats_ratio(
-        sanitized, max_ratio=0.45, min_wiki_override=needed_wiki_overflow
+    needed_wiki_overflow = (
+        0
+        if (lock_source_video and clean_clusters_only > 0)
+        else max(0, len(sanitized) - clean_clusters_only)
     )
+    if lock_source_video and clean_clusters_only > 0:
+        sanitized = [
+            b.model_copy(update={"visual_source": "source_video"})
+            if b.visual_source == "wikimedia_photo"
+            else b
+            for b in sanitized
+        ]
+    else:
+        sanitized = _cap_wikimedia_beats_ratio(
+            sanitized, max_ratio=0.45, min_wiki_override=needed_wiki_overflow
+        )
     wiki_count = sum(1 for b in sanitized if b.visual_source == "wikimedia_photo")
     unique_clean_clusters = (clean_clusters_only + wiki_count) if len(shots) >= 2 else None
     # Trừ số beat wikimedia khỏi trần để source_video không vượt clean_clusters_only!
-    max_supported_beats = clean_clusters_only + wiki_count if len(shots) >= 2 else None
+    max_supported_beats = (
+        clean_clusters_only
+        if (lock_source_video and clean_clusters_only > 0)
+        else ((clean_clusters_only + wiki_count) if len(shots) >= 2 else None)
+    )
     bounded = _ensure_beat_count_for_preset(
         sanitized,
         duration_sec,
@@ -3197,7 +3370,7 @@ def generate_viralls_script(
         density_capped=density_capped,
     )
     # Bảo đảm 0 beat source_video nào bị shot_ids=[] khi đã có clean_clusters hạn chế
-    if len(shots) >= 2:
+    if len(shots) >= 2 and not (lock_source_video and clean_clusters_only > 0):
         fixed_bounded: list[VirallsBeat] = []
         for b in bounded:
             if (

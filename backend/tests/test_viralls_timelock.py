@@ -648,3 +648,30 @@ def test_v551_final_wikimedia_beat_over_4_5s_splits_and_no_shot_repeat(tmp_path:
     assert compute_max_visual_cluster_hold_s(plan, shots) <= MAX_VISUAL_HOLD_S
     used_sids = [sid for b in plan.beats for sid in b.shot_ids]
     assert len(used_sids) == len(set(used_sids))
+
+    # Beat source_video > 4.5s không có broll_image_path vẫn tự chia đôi qua shot sạch dư
+    src_shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.5, mid=1.25, visual_cluster_id="C01"),
+        ShotInfo(shot_id="S02", start=2.5, end=8.0, mid=5.25, visual_cluster_id="C02"),
+        ShotInfo(shot_id="S03", start=8.0, end=9.2, mid=8.6, visual_cluster_id="C03"),
+        ShotInfo(shot_id="S04", start=9.2, end=12.0, mid=10.6, visual_cluster_id="C04"),
+    ]
+    src_beats = [
+        VirallsBeat(id="b01", shot_ids=["S01"], src_start=0.0, src_end=2.5, voice="Một."),
+        VirallsBeat(
+            id="b02",
+            shot_ids=["S02"],
+            src_start=2.5,
+            src_end=8.0,
+            voice="Beat giữa dài hơn năm giây không ảnh phụ.",
+        ),
+        VirallsBeat(id="b03", shot_ids=["S04"], src_start=9.2, src_end=12.0, voice="Cuối."),
+    ]
+    plan_src = build_timelock_plan(
+        src_beats,
+        source_duration_sec=12.0,
+        voice_durations={"b01": 2.0, "b02": 5.2, "b03": 2.2},
+        shots=src_shots,
+    )
+    assert len(plan_src.beats[1].shot_clips) == 2
+    assert compute_max_visual_cluster_hold_s(plan_src, src_shots) <= MAX_VISUAL_HOLD_S

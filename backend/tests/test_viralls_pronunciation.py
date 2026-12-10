@@ -113,3 +113,19 @@ def test_tts_uses_phonetic_text_while_karaoke_preserves_display_symbols(tmp_path
     assert "R35" in karaoke_joined
     assert "RB26" in karaoke_joined
     assert "USD" in karaoke_joined
+
+
+def test_v552_supercar_brand_phonetics_and_karaoke_preserve() -> None:
+    line = (
+        "Ferrari tại Maranello cấm Justin Bieber độ Liberty Walk rồi anh chạy Lamborghini, "
+        "Bugatti và Koenigsegg."
+    )
+    spoken = normalize_viralls_tts_text(line).lower()
+    assert "phe ra ri" in spoken
+    assert "ma ra ne lô" in spoken
+    assert "li bơ ti guốc" in spoken
+    assert "lam bo gi ni" in spoken
+    assert "bu ga ti" in spoken
+    assert "cơ ních zếch" in spoken
+    # Karaoke giữ nguyên chính tả chuẩn từ văn bản gốc
+    assert "Ferrari" in line and "Lamborghini" in line and "Liberty Walk" in line

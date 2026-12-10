@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw
 
 from hbt.viralls.broll import (
     _is_real_photo_candidate,
+    normalize_wikimedia_series_key,
     resolve_secondary_wikimedia_for_long_beats,
     resolve_viralls_wikimedia_broll,
 )
@@ -412,3 +413,228 @@ def test_v551_era_brand_filter_and_secondary_wikimedia_for_long_beat(tmp_path: P
         "wooden chewing twig fibers",
         entity="wooden chewing stick",
     )
+    assert not _is_real_photo_candidate(
+        {
+            "source": "wikimedia",
+            "title": "File:A.Preziuso-Fonatna Piazza De Ferrari 7.jpg",
+            "width": 1000,
+            "height": 700,
+        },
+        "Justin Bieber Ferrari 458",
+        entity="Justin Bieber Ferrari",
+    )
+
+
+def test_v552_series_burst_dedup_and_brand_color_guard(tmp_path: Path) -> None:
+    stem_a, art_a, burst_a = normalize_wikimedia_series_key(
+        "File:Justin Bieber (6781799863).jpg", "<span>Thomas Bonte from Gent</span>"
+    )
+    stem_b, art_b, burst_b = normalize_wikimedia_series_key(
+        "File:Justin Bieber (6781803679).jpg", "Thomas Bonte"
+    )
+    assert stem_a == stem_b == "justin bieber"
+    assert art_a == art_b == "thomas bonte"
+    assert burst_a and burst_b
+
+    red_car = _jpeg_bytes((220, 20, 20), (190, 15, 25), 900, 600)
+    im_blue = Image.new("RGB", (900, 600), (25, 110, 235))
+    ImageDraw.Draw(im_blue).polygon([(100, 500), (450, 80), (800, 500)], fill=(230, 235, 240))
+    b_buf = BytesIO()
+    im_blue.save(b_buf, format="JPEG", quality=90)
+    im_blue.close()
+    blue_car = b_buf.getvalue()
+
+    im_lambo = Image.new("RGB", (900, 600), (20, 30, 40))
+    dl = ImageDraw.Draw(im_lambo)
+    dl.rectangle((0, 0, 300, 600), fill=(245, 200, 30))
+    dl.rectangle((600, 0, 900, 600), fill=(20, 180, 200))
+    l_buf = BytesIO()
+    im_lambo.save(l_buf, format="JPEG", quality=90)
+    im_lambo.close()
+    lambo_pic = l_buf.getvalue()
+
+    im_jb = Image.new("RGB", (900, 600), (180, 160, 140))
+    dj = ImageDraw.Draw(im_jb)
+    dj.ellipse((350, 120, 550, 380), fill=(40, 45, 65))
+    dj.rectangle((0, 460, 900, 600), fill=(190, 35, 45))
+    j_buf = BytesIO()
+    im_jb.save(j_buf, format="JPEG", quality=90)
+    im_jb.close()
+    jb_pic = j_buf.getvalue()
+
+    def wiki_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "w/api.php" in url:
+            gsr = request.url.params.get("gsrsearch", "").lower()
+            if "justin" in gsr:
+                pages = {
+                    "1": {
+                        "pageid": 1,
+                        "title": "File:Justin Bieber (6781799863).jpg",
+                        "imageinfo": [
+                            {
+                                "url": "https://img.example.org/jb1.jpg",
+                                "mime": "image/jpeg",
+                                "width": 900,
+                                "height": 600,
+                                "extmetadata": {
+                                    "Artist": {"value": "Thomas Bonte"},
+                                    "LicenseShortName": {"value": "CC BY 2.0"},
+                                },
+                            }
+                        ],
+                    },
+                    "2": {
+                        "pageid": 2,
+                        "title": "File:Justin Bieber (6781803679).jpg",
+                        "imageinfo": [
+                            {
+                                "url": "https://img.example.org/jb2.jpg",
+                                "mime": "image/jpeg",
+                                "width": 900,
+                                "height": 600,
+                                "extmetadata": {
+                                    "Artist": {"value": "Thomas Bonte"},
+                                    "LicenseShortName": {"value": "CC BY 2.0"},
+                                },
+                            }
+                        ],
+                    },
+                }
+            elif "blue" in gsr or "ferrari" in gsr:
+                pages = {
+                    "3": {
+                        "pageid": 3,
+                        "title": "File:Ferrari 458 Red Monza.jpg",
+                        "imageinfo": [
+                            {
+                                "url": "https://img.example.org/red_f.jpg",
+                                "mime": "image/jpeg",
+                                "width": 900,
+                                "height": 600,
+                                "extmetadata": {
+                                    "Artist": {"value": "SpotterA"},
+                                    "LicenseShortName": {"value": "CC BY 2.0"},
+                                },
+                            }
+                        ],
+                    },
+                    "4": {
+                        "pageid": 4,
+                        "title": "File:Ferrari 458 Blue Metallic.jpg",
+                        "imageinfo": [
+                            {
+                                "url": "https://img.example.org/blue_f.jpg",
+                                "mime": "image/jpeg",
+                                "width": 900,
+                                "height": 600,
+                                "extmetadata": {
+                                    "Artist": {"value": "SpotterB"},
+                                    "LicenseShortName": {"value": "CC BY 2.0"},
+                                },
+                            }
+                        ],
+                    },
+                }
+            else:
+                pages = {
+                    "5": {
+                        "pageid": 5,
+                        "title": "File:Ferrari 488 Red Show.jpg",
+                        "imageinfo": [
+                            {
+                                "url": "https://img.example.org/red_f.jpg",
+                                "mime": "image/jpeg",
+                                "width": 900,
+                                "height": 600,
+                                "extmetadata": {
+                                    "Artist": {"value": "SpotterC"},
+                                    "LicenseShortName": {"value": "CC BY 2.0"},
+                                },
+                            }
+                        ],
+                    },
+                    "6": {
+                        "pageid": 6,
+                        "title": "File:Lamborghini Huracan Cyan.jpg",
+                        "imageinfo": [
+                            {
+                                "url": "https://img.example.org/lambo.jpg",
+                                "mime": "image/jpeg",
+                                "width": 900,
+                                "height": 600,
+                                "extmetadata": {
+                                    "Artist": {"value": "SpotterD"},
+                                    "LicenseShortName": {"value": "CC BY 2.0"},
+                                },
+                            }
+                        ],
+                    },
+                }
+            return httpx.Response(200, json={"query": {"pages": pages}})
+        if url.endswith(("jb1.jpg", "jb2.jpg")):
+            return httpx.Response(200, content=jb_pic)
+        if url.endswith("red_f.jpg"):
+            return httpx.Response(200, content=red_car)
+        if url.endswith("blue_f.jpg"):
+            return httpx.Response(200, content=blue_car)
+        if url.endswith("lambo.jpg"):
+            return httpx.Response(200, content=lambo_pic)
+        return httpx.Response(404)
+
+    beats = [
+        VirallsBeat(
+            id="b01", beat_role="hook", src_start=0.0, src_end=2.5, voice="Siêu sao Justin Bieber."
+        ),
+        VirallsBeat(
+            id="b02",
+            beat_role="setup",
+            src_start=2.5,
+            src_end=5.0,
+            voice="Bieber xuất hiện thảm đỏ.",
+            visual_source="wikimedia_photo",
+            broll_entity_en="Justin Bieber",
+            broll_query="Justin Bieber red carpet",
+        ),
+        # Beat 3 cố hỏi lại series Justin Bieber -> phải bị series dedup chặn không lấy ảnh 2!
+        VirallsBeat(
+            id="b03",
+            beat_role="build",
+            src_start=5.0,
+            src_end=7.5,
+            voice="Bieber lại dự sự kiện.",
+            visual_source="wikimedia_photo",
+            broll_entity_en="Justin Bieber",
+            broll_query="Justin Bieber event",
+        ),
+        VirallsBeat(
+            id="b04",
+            beat_role="evidence",
+            src_start=7.5,
+            src_end=10.0,
+            voice="Anh đem Ferrari đi sơn lại toàn bộ sang màu xanh.",
+            visual_source="wikimedia_photo",
+            broll_entity_en="Ferrari 458",
+            broll_query="Ferrari 458 modified",
+        ),
+        VirallsBeat(
+            id="b05",
+            beat_role="payoff",
+            src_start=10.0,
+            src_end=12.5,
+            voice="Cuối cùng anh chạy siêu xe Lamborghini dạo phố.",
+            visual_source="wikimedia_photo",
+            broll_entity_en="Lamborghini Huracan",
+            broll_query="Lamborghini Huracan street",
+        ),
+        VirallsBeat(id="b06", beat_role="outro", src_start=12.5, src_end=15.0, voice="Hết phim."),
+        VirallsBeat(id="b07", beat_role="build", src_start=15.0, src_end=17.5, voice="Thêm."),
+        VirallsBeat(id="b08", beat_role="build", src_start=17.5, src_end=20.0, voice="Thêm nữa."),
+    ]
+    with httpx.Client(transport=httpx.MockTransport(wiki_handler)) as client:
+        resolved, _ = resolve_viralls_wikimedia_broll(beats, tmp_path / "lib", client=client)
+
+    assert "6781799863" in resolved[1].broll_credit
+    assert resolved[2].visual_source == "source_video"  # ảnh liên thanh cùng series bị loại
+    assert "blue metallic" in resolved[3].broll_credit.lower()
+    assert "lamborghini" in resolved[4].broll_credit.lower()

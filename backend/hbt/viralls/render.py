@@ -52,7 +52,7 @@ from hbt.viralls.effects import (
     group_karaoke_phrases,
     render_viralls_video_stream,
 )
-from hbt.viralls.models import STRONG_IMPACT_FX, VirallsProject
+from hbt.viralls.models import STRONG_IMPACT_FX, VirallsProject, default_narrative_mode_for_tone
 from hbt.viralls.packaging import generate_viralls_publish_kit, generate_viralls_thumbnails
 from hbt.viralls.preflight import PreflightReport, run_viralls_preflight
 from hbt.viralls.storage import save_viralls_project
@@ -61,6 +61,7 @@ from hbt.viralls.timelock import (
     build_timelock_plan,
     synthesize_viralls_beats,
 )
+from hbt.viralls.vision_director import should_lock_source_video_only
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +223,7 @@ class VirallsRenderResult(BaseModel):
     overlays_used: list[str] = Field(default_factory=list)
     wikimedia_broll_beats: int = 0
     wikimedia_credits: list[dict[str, Any]] = Field(default_factory=list)
+    wiki_motions_used: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -1518,9 +1520,38 @@ def render_viralls(
 
     src_info = probe_media_info(src_path)
     src_dur = src_info.duration_s if src_info.duration_s > 0.0 else project.source.duration_sec
+    src_aspect_val = (
+        (float(src_info.width) / float(src_info.height))
+        if src_info.width and src_info.height
+        else None
+    )
+    eff_mode = project.style.narrative_mode or default_narrative_mode_for_tone(
+        project.style.narrative_tone
+    )
+    banned_u = {str(x).strip().upper() for x in project.source.banned_shot_ids}
+    has_clean_shots = any(s.shot_id.upper() not in banned_u for s in project.source.shots)
+    lock_source_only = should_lock_source_video_only(
+        source_duration_sec=src_dur,
+        src_aspect=src_aspect_val,
+        narrative_mode=eff_mode,
+        original_duration_sec=project.source.original_duration_sec,
+        selected_story_chapter=project.source.selected_story_chapter,
+    ) and (has_clean_shots or not project.source.shots)
+
+    if lock_source_only and any(b.visual_source == "wikimedia_photo" for b in project.beats):
+        project = project.model_copy(
+            update={
+                "beats": [
+                    b.model_copy(update={"visual_source": "source_video", "broll_image_path": None})
+                    if b.visual_source == "wikimedia_photo"
+                    else b
+                    for b in project.beats
+                ]
+            }
+        )
 
     # 0.5 Giải quyết Hybrid B-Roll Wikimedia Commons nếu có beat yêu cầu mà chưa có ảnh cục bộ
-    if any(
+    if not lock_source_only and any(
         b.visual_source == "wikimedia_photo"
         and not (b.broll_image_path and Path(b.broll_image_path).is_file())
         for b in project.beats
@@ -1565,8 +1596,12 @@ def render_viralls(
     _notify(18.0, "Time-Lock", "Đang khóa nhịp Audio-Video Time Lock...")
     voice_durations = {bid: dur for bid, (_p, dur) in tts_res.items()}
     voice_wavs = {bid: p for bid, (p, _d) in tts_res.items()}
-    if allow_online_assets and any(
-        b.orig_audio_mode != "pause_listen" and (b.voice or "").strip() for b in project.beats
+    if (
+        allow_online_assets
+        and not lock_source_only
+        and any(
+            b.orig_audio_mode != "pause_listen" and (b.voice or "").strip() for b in project.beats
+        )
     ):
         try:
             b_updated, extra_credits = resolve_secondary_wikimedia_for_long_beats(
@@ -1659,6 +1694,7 @@ def render_viralls(
     max_dur = 10.0 if is_preview else None
     raw_video_mp4 = build_dir / f"video_only_{mode}.mp4"
     overlays_used: list[str] = []
+    wiki_motions_used: list[str] = []
     render_viralls_video_stream(
         plan,
         src_path,
@@ -1672,6 +1708,7 @@ def render_viralls(
         brand_dir=bdir,
         topic_text=topic_str,
         overlays_used_out=overlays_used,
+        wiki_motions_used_out=wiki_motions_used,
     )
 
     # 5. Mux Video + Master Audio (-c:v copy) + Outro (nếu Final & include_outro)
@@ -1836,5 +1873,6 @@ def render_viralls(
         overlays_used=overlays_used,
         wikimedia_broll_beats=wiki_broll_count,
         wikimedia_credits=[wc.model_dump(mode="json") for wc in (project.wikimedia_credits or ())],
+        wiki_motions_used=wiki_motions_used,
         warnings=extra_warnings,
     )

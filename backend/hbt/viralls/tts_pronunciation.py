@@ -50,6 +50,7 @@ _LETTER_PHONETIC_VI: dict[str, str] = {
 
 _BRAND_PHONETIC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])twin[- ]turbo(?![A-Za-z0-9À-ỹ])", re.I), "tuốc bô kép"),
+    (re.compile(r"(?<![A-Za-z0-9À-ỹ])liberty\s+walk(?![A-Za-z0-9À-ỹ])", re.I), "li bơ ti guốc"),
     (
         re.compile(r"(?<![A-Za-z0-9À-ỹ])la\s+voiture\s+noire(?![A-Za-z0-9À-ỹ])", re.I),
         "la voa tua noa",
@@ -64,8 +65,8 @@ _BRAND_PHONETIC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])volkswagen(?![A-Za-z0-9À-ỹ])", re.I), "vôn xơ va ghen"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])n[üu]rburgring(?![A-Za-z0-9À-ỹ])", re.I), "nua bớc rinh"),
-    (re.compile(r"(?<![A-Za-z0-9À-ỹ])koenigsegg(?![A-Za-z0-9À-ỹ])", re.I), "cơ ních xéc"),
-    (re.compile(r"(?<![A-Za-z0-9À-ỹ])lamborghini(?![A-Za-z0-9À-ỹ])", re.I), "lam bo ghi ni"),
+    (re.compile(r"(?<![A-Za-z0-9À-ỹ])koenigsegg(?![A-Za-z0-9À-ỹ])", re.I), "cơ ních zếch"),
+    (re.compile(r"(?<![A-Za-z0-9À-ỹ])lamborghini(?![A-Za-z0-9À-ỹ])", re.I), "lam bo gi ni"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])tourbillon(?![A-Za-z0-9À-ỹ])", re.I), "tua bi ông"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])hypercar(?![A-Za-z0-9À-ỹ])", re.I), "hai pơ ca"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])supercar(?![A-Za-z0-9À-ỹ])", re.I), "siêu xe"),
@@ -81,6 +82,7 @@ _BRAND_PHONETIC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])skyline(?![A-Za-z0-9À-ỹ])", re.I), "xì cai lai"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])scandal(?![A-Za-z0-9À-ỹ])", re.I), "xì ken đồ"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])ferrari(?![A-Za-z0-9À-ỹ])", re.I), "phe ra ri"),
+    (re.compile(r"(?<![A-Za-z0-9À-ỹ])maranello(?![A-Za-z0-9À-ỹ])", re.I), "ma ra ne lô"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])porsche(?![A-Za-z0-9À-ỹ])", re.I), "pót sơ"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])mclaren(?![A-Za-z0-9À-ỹ])", re.I), "mắc la ren"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])godzilla(?![A-Za-z0-9À-ỹ])", re.I), "gót di la"),

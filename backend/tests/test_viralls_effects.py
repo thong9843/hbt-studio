@@ -602,3 +602,163 @@ def test_v55_wikimedia_broll_60fps_render_and_karaoke_shadow_fix(tmp_path) -> No
         karaoke_phrases=phrases,
     )
     assert out_mp4.is_file() and out_mp4.stat().st_size > 1024
+
+
+def test_v552_motion_rotation_vertical_layout_and_static_micro_motion(tmp_path) -> None:
+    from PIL import Image
+
+    from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg_low_prio
+    from hbt.viralls.effects import (
+        WIKIMEDIA_MOTION_STYLES,
+        compose_frame_with_camera,
+        compute_wikimedia_motion_params,
+        detect_static_source_clip,
+        select_wikimedia_motion_style,
+    )
+    from hbt.viralls.timelock import LockedBeat
+
+    # 1. Xoay vòng 4 kiểu chuyển động Wikimedia, cấm lặp 2 beat kề nhau
+    seq = []
+    prev: str | None = None
+    for i in range(6):
+        m = select_wikimedia_motion_style(i, prev)
+        assert prev is None or m != prev
+        seq.append(m)
+        prev = m
+    assert set(seq[:4]) == set(WIKIMEDIA_MOTION_STYLES)
+    s_in, _ = compute_wikimedia_motion_params("slow_push_in", 1.0)
+    s_out, _ = compute_wikimedia_motion_params("slow_pull_out", 1.0)
+    _, f_pr = compute_wikimedia_motion_params("pan_right", 1.0)
+    _, f_pl = compute_wikimedia_motion_params("pan_left", 1.0)
+    assert s_in == 1.07 and s_out == 1.0 and f_pr[0] > 0.5 and f_pl[0] < 0.5
+
+    # 2. Nguồn dọc 9:16 + smart_blur không vẽ bezel hộp 16:9 nền Obsidian cho ảnh Wikimedia
+    vert_src = tmp_path / "vert.mp4"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=360x640:rate=15:duration=2.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(vert_src),
+        ],
+        timeout=20.0,
+    )
+    wiki_img = tmp_path / "wiki_vert.jpg"
+    Image.new("RGB", (900, 600), (20, 140, 220)).save(wiki_img)
+    bank = VirallsOverlayBank(
+        VirallsStyle(frame_layout="smart_blur", headline_text="TWIST", credit_label="@test"),
+        width=360,
+        height=640,
+        src_aspect=360 / 640,
+    )
+    assert bank.is_vertical_source is True
+    assert bank.wikimedia_bezel_overlay is None
+    assert bank.wikimedia_card_size == (360, 640)
+
+    # kiểm khung Wikimedia render từ _prepare_wikimedia_broll_rgb(..., portrait=True) đầy 360x640
+    from hbt.viralls.effects import _prepare_wikimedia_broll_rgb
+
+    port_rgb = _prepare_wikimedia_broll_rgb(wiki_img, 360, 640, portrait=True)
+    comp, _ = compose_frame_with_camera(port_rgb, width=360, height=640, frame_layout="smart_blur")
+    assert comp.size == (360, 640)
+    comp.close()
+
+    # 3. detect_static_source_clip phân biệt clip tĩnh (color=) vs clip động (testsrc2)
+    static_mp4 = tmp_path / "static.mp4"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e40af:size=320x180:rate=15:duration=2.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(static_mp4),
+        ],
+        timeout=20.0,
+    )
+    is_st, score_st = detect_static_source_clip(static_mp4, 0.0, 2.0)
+    is_dyn, score_dyn = detect_static_source_clip(vert_src, 0.0, 2.0)
+    assert is_st and score_st < 3.2
+    assert not is_dyn and score_dyn >= 3.2
+
+    # render full stream với wiki_motions_used_out trên nguồn ngang có 2 beat Wikimedia
+    horiz_src = tmp_path / "horiz.mp4"
+    run_ffmpeg_low_prio(
+        [
+            *FFMPEG_RESOURCE_CLAMP,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=15:duration=2.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(horiz_src),
+        ],
+        timeout=20.0,
+    )
+    plan_w = TimeLockPlan(
+        source_duration_sec=2.0,
+        total_duration_sec=2.0,
+        beats=[
+            LockedBeat(
+                beat_id="b01",
+                beat_index=0,
+                timeline_start=0.0,
+                timeline_end=1.0,
+                duration_sec=1.0,
+                orig_src_start=0.0,
+                orig_src_end=1.0,
+                eff_src_start=0.0,
+                eff_src_end=1.0,
+                voice="Một.",
+                visual_source="wikimedia_photo",
+                broll_image_path=str(wiki_img),
+            ),
+            LockedBeat(
+                beat_id="b02",
+                beat_index=1,
+                timeline_start=1.0,
+                timeline_end=2.0,
+                duration_sec=1.0,
+                orig_src_start=1.0,
+                orig_src_end=2.0,
+                eff_src_start=1.0,
+                eff_src_end=2.0,
+                voice="Hai.",
+                visual_source="wikimedia_photo",
+                broll_image_path=str(wiki_img),
+            ),
+        ],
+    )
+    motions_log: list[str] = []
+    out_rot = tmp_path / "rot.mp4"
+    render_viralls_video_stream(
+        plan_w,
+        horiz_src,
+        VirallsStyle(headline_text="TEST", credit_label="@t"),
+        out_rot,
+        width=360,
+        height=640,
+        fps=30,
+        wiki_motions_used_out=motions_log,
+    )
+    assert out_rot.is_file()
+    assert motions_log == ["slow_push_in", "pan_right"]

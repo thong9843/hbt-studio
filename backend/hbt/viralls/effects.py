@@ -810,10 +810,16 @@ def _prepare_wikimedia_broll_rgb(
     img_path: Path,
     card_w: int,
     card_h: int,
+    *,
+    portrait: bool = False,
 ) -> np.ndarray:
-    """Nạp ảnh Wikimedia 1 lần/beat, cắt khít 16:9 (LANCZOS) cho chuyển động 60fps O(1) RAM."""
-    target_w = max(320, int(round(card_w * 1.12)) // 2 * 2)
-    target_h = max(180, int(round(target_w * 9.0 / 16.0)) // 2 * 2)
+    """Nạp ảnh Wikimedia 1 lần/beat, cắt khít 16:9 hoặc 9:16 (LANCZOS) ở 60fps O(1) RAM."""
+    if portrait:
+        target_w = max(360, int(round(card_w * 1.08)) // 2 * 2)
+        target_h = max(640, int(round(target_w * 16.0 / 9.0)) // 2 * 2)
+    else:
+        target_w = max(320, int(round(card_w * 1.12)) // 2 * 2)
+        target_h = max(180, int(round(target_w * 9.0 / 16.0)) // 2 * 2)
     with Image.open(img_path) as raw:
         fitted = ImageOps.fit(
             raw.convert("RGB"),
@@ -825,6 +831,117 @@ def _prepare_wikimedia_broll_rgb(
             return np.asarray(fitted, dtype=np.uint8).copy()
         finally:
             fitted.close()
+
+
+WIKIMEDIA_MOTION_STYLES: tuple[str, ...] = (
+    "slow_push_in",
+    "pan_right",
+    "slow_pull_out",
+    "pan_left",
+)
+
+
+def select_wikimedia_motion_style(seq_idx: int, prev_style: str | None = None) -> str:
+    """Luân phiên 4 kiểu chuyển động Wikimedia, cấm lặp 2 beat/sub-clip kề nhau."""
+    n = len(WIKIMEDIA_MOTION_STYLES)
+    cand = WIKIMEDIA_MOTION_STYLES[seq_idx % n]
+    if prev_style and cand == prev_style:
+        cand = WIKIMEDIA_MOTION_STYLES[(seq_idx + 1) % n]
+    return cand
+
+
+def compute_wikimedia_motion_params(
+    motion_style: str,
+    ease: float,
+) -> tuple[float, tuple[float, float]]:
+    """Tính `(scale, focus_xy)` mượt cho 4 kiểu chuyển động Wikimedia không hở nền."""
+    if motion_style == "pan_right":
+        return 1.08, (round(0.464 + 0.072 * ease, 4), 0.5)
+    if motion_style == "pan_left":
+        return 1.08, (round(0.536 - 0.072 * ease, 4), 0.5)
+    if motion_style == "slow_pull_out":
+        return round(1.07 - 0.07 * ease, 4), (0.5, 0.5)
+    return round(1.0 + 0.07 * ease, 4), (0.5, 0.5)
+
+
+def compute_static_micro_motion(
+    seq_idx: int,
+    ease: float,
+) -> tuple[float, tuple[float, float]]:
+    """Micro-motion nhẹ (1.00–1.045x / pan êm) cho shot ảnh ghép tĩnh sẵn trong nguồn."""
+    mode = seq_idx % 4
+    if mode == 1:
+        return 1.05, (round(0.478 + 0.044 * ease, 4), 0.5)
+    if mode == 2:
+        return round(1.045 - 0.045 * ease, 4), (0.5, 0.5)
+    if mode == 3:
+        return 1.05, (round(0.522 - 0.044 * ease, 4), 0.5)
+    return round(1.0 + 0.045 * ease, 4), (0.5, 0.5)
+
+
+def detect_static_source_clip(
+    source_path: Path,
+    src_start: float,
+    src_end: float,
+    *,
+    threshold: float = 3.2,
+) -> tuple[bool, float]:
+    """Đo nhanh độ biến thiên 3 frame 96x54 để kích hoạt micro-motion cho shot tĩnh nguồn."""
+    src = Path(source_path)
+    span = max(0.0, float(src_end) - float(src_start))
+    if not src.is_file() or span < 0.45:
+        return (False, 99.0)
+    w, h = 96, 54
+    frame_bytes = w * h * 3
+    sample_fps = 3.0 / max(0.45, span)
+    cmd = [
+        ffmpeg_exe(),
+        "-hide_banner",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-ss",
+        f"{float(src_start):.3f}",
+        "-t",
+        f"{span:.3f}",
+        "-i",
+        str(src),
+        "-vf",
+        f"fps={sample_fps:.4f},scale={w}:{h}:flags=fast_bilinear",
+        "-frames:v",
+        "3",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=8.0,
+            creationflags=WINDOWS_LOW_PRIO_FLAGS,
+            check=False,
+        )
+        raw = proc.stdout or b""
+        n = min(3, len(raw) // frame_bytes)
+        if n < 2:
+            return (False, 99.0)
+        frames = [
+            np.frombuffer(raw[i * frame_bytes : (i + 1) * frame_bytes], dtype=np.uint8).astype(
+                np.float32
+            )
+            for i in range(n)
+        ]
+        diffs = [
+            float(np.mean(np.abs(frames[i] - frames[j]))) for i in range(n) for j in range(i + 1, n)
+        ]
+        motion_score = max(diffs) if diffs else 99.0
+        return (motion_score < threshold, round(motion_score, 3))
+    except Exception:
+        return (False, 99.0)
 
 
 class VirallsOverlayBank:
@@ -945,14 +1062,23 @@ class VirallsOverlayBank:
         self._karaoke_center_x = (safe_l + safe_r) // 2
         self._karaoke_bottom_y = karaoke_bottom_y
 
-        # Nhãn góc Wikimedia & kích thước khung 16:9 dùng chung cho Hybrid B-Roll
+        # Nhãn góc Wikimedia & kích thước khung 16:9 (giữ full 9:16 nếu nguồn dọc smart_blur)
+        self.is_vertical_source = bool(src_aspect is not None and src_aspect < 0.9)
         _, w_stg_y, _, w_stg_h = compute_smart_blur_stage_rect(width, height, 16.0 / 9.0)
         w_card_w, w_card_h = _compute_landscape_card_size(width, 16.0 / 9.0, w_stg_h)
         w_card_x = (width - w_card_w) // 2
         w_card_y = w_stg_y + (w_stg_h - w_card_h) // 2
-        self.wikimedia_card_size = (w_card_w, w_card_h)
-        self.wikimedia_bezel_overlay = self.bezel_overlay
-        if self.wikimedia_bezel_overlay is None and style.frame_layout == "smart_blur":
+        self.wikimedia_card_size = (
+            (width, height)
+            if (self.is_vertical_source and style.frame_layout == "smart_blur")
+            else (w_card_w, w_card_h)
+        )
+        self.wikimedia_bezel_overlay = None if self.is_vertical_source else self.bezel_overlay
+        if (
+            self.wikimedia_bezel_overlay is None
+            and not self.is_vertical_source
+            and style.frame_layout == "smart_blur"
+        ):
             wbz_arr, wbz_off, wbz_lbl = load_viralls_frame_bezel(brand_dir, w_card_w, w_card_h)
             if wbz_arr is not None and wbz_off is not None:
                 self.wikimedia_bezel_overlay = (wbz_arr, wbz_off)
@@ -973,6 +1099,11 @@ class VirallsOverlayBank:
             self.wikimedia_badge_xy = (
                 hf_x + hf_w - self.wikimedia_badge.width - pad_in,
                 hf_y + hf_h - self.wikimedia_badge.height - pad_in,
+            )
+        elif self.is_vertical_source:
+            self.wikimedia_badge_xy = (
+                safe_r - self.wikimedia_badge.width - pad_in,
+                safe_b - self.wikimedia_badge.height - pad_in,
             )
         else:
             self.wikimedia_badge_xy = (
@@ -1836,7 +1967,7 @@ def _render_wikimedia_frames(
     img_path: Path,
     *,
     seg_frames: int,
-    use_pan: bool,
+    motion_style: str,
     emitted_start: int,
     fps: int,
     width: int,
@@ -1849,9 +1980,10 @@ def _render_wikimedia_frames(
     last_shot_key: str | None,
     enc_stdin: Any,
 ) -> tuple[np.ndarray | None, str]:
-    """Dựng `seg_frames` 60fps Push-In/Pan cho 1 ảnh Wikimedia trong khung kính 16:9."""
+    """Dựng `seg_frames` 60fps xoay vòng 4 kiểu zoom/pan (16:9 kính hoặc full 9:16 dọc)."""
     w_card_w, w_card_h = bank.wikimedia_card_size
-    broll_rgb = _prepare_wikimedia_broll_rgb(img_path, w_card_w, w_card_h)
+    is_vert_cover = bank.is_vertical_source and style.frame_layout == "smart_blur"
+    broll_rgb = _prepare_wikimedia_broll_rgb(img_path, w_card_w, w_card_h, portrait=is_vert_cover)
     broll_shot_key = f"wiki:{img_path}"
     do_dissolve = prev_stage_rgb is not None and broll_shot_key != last_shot_key
     dissolve_len = min(seg_frames // 2, dissolve_max_frames) if do_dissolve else 0
@@ -1860,12 +1992,7 @@ def _render_wikimedia_frames(
         for f_idx in range(seg_frames):
             u = f_idx / max(1.0, float(seg_frames - 1))
             ease = 0.5 - 0.5 * math.cos(math.pi * u)
-            if use_pan:
-                scale_v = 1.07
-                broll_focus = (round(0.42 + 0.16 * ease, 4), 0.5)
-            else:
-                scale_v = round(1.0 + 0.07 * ease, 4)
-                broll_focus = (0.5, 0.5)
+            scale_v, broll_focus = compute_wikimedia_motion_params(motion_style, ease)
 
             frame_img, _ = compose_frame_with_camera(
                 broll_rgb,
@@ -1879,7 +2006,7 @@ def _render_wikimedia_frames(
                 dx=0,
                 dy=0,
                 bg_overlay_rgb=bank.bg_overlay_rgb,
-                bezel_overlay=bank.wikimedia_bezel_overlay or bank.bezel_overlay,
+                bezel_overlay=None if is_vert_cover else bank.wikimedia_bezel_overlay,
             )
             frame_img.paste(
                 bank.wikimedia_badge,
@@ -1934,6 +2061,7 @@ def render_viralls_video_stream(
     brand_dir: Path | None = None,
     topic_text: str = "",
     overlays_used_out: list[str] | None = None,
+    wiki_motions_used_out: list[str] | None = None,
 ) -> Path:
     """Dựng video không tiếng (video-only MP4) bằng pipe NumPy+Pillow -> FFmpeg libx264 clamp."""
     src = Path(source_path)
@@ -2017,6 +2145,11 @@ def render_viralls_video_stream(
     prev_stage_rgb: np.ndarray | None = None
     last_shot_key: str | None = None
     dissolve_max_frames = max(2, int(round(CROSS_DISSOLVE_S * fps)))
+    wiki_motion_seq = 0
+    last_wiki_motion: str | None = None
+    static_motion_seq = 0
+    if wiki_motions_used_out is not None:
+        wiki_motions_used_out.clear()
     try:
         assert enc_proc.stdin is not None
         for beat in plan.beats:
@@ -2042,10 +2175,15 @@ def render_viralls_video_stream(
                         and seg.image_path
                         and Path(seg.image_path).is_file()
                     ):
+                        m_style = select_wikimedia_motion_style(wiki_motion_seq, last_wiki_motion)
+                        wiki_motion_seq += 1
+                        last_wiki_motion = m_style
+                        if wiki_motions_used_out is not None:
+                            wiki_motions_used_out.append(m_style)
                         prev_stage_rgb, last_shot_key = _render_wikimedia_frames(
                             Path(seg.image_path),
                             seg_frames=seg_f,
-                            use_pan=((beat.beat_index + s_i) % 2) == 1,
+                            motion_style=m_style,
                             emitted_start=seg_emitted,
                             fps=fps,
                             width=width,
@@ -2065,6 +2203,12 @@ def render_viralls_video_stream(
                         do_dissolve = prev_stage_rgb is not None and shot_key != last_shot_key
                         dissolve_len = min(seg_f // 2, dissolve_max_frames) if do_dissolve else 0
                         clip_span = max(0.1, clip.src_end - clip.src_start)
+                        seg_is_static, _ = detect_static_source_clip(
+                            src, clip.src_start, clip.src_end
+                        )
+                        seg_static_idx = static_motion_seq
+                        if seg_is_static:
+                            static_motion_seq += 1
                         dec_cmd = [
                             ffmpeg_exe(),
                             "-hide_banner",
@@ -2112,6 +2256,14 @@ def render_viralls_video_stream(
                                         )
                                     else:
                                         eof = True
+                                if seg_is_static:
+                                    u_st = local_cf / max(1.0, float(seg_f - 1))
+                                    ease_st = 0.5 - 0.5 * math.cos(math.pi * u_st)
+                                    st_scale, st_focus = compute_static_micro_motion(
+                                        seg_static_idx, ease_st
+                                    )
+                                else:
+                                    st_scale, st_focus = 1.0, (0.5, 0.5)
                                 frame_img, _ = compose_frame_with_camera(
                                     last_rgb,
                                     width=width,
@@ -2119,8 +2271,8 @@ def render_viralls_video_stream(
                                     frame_layout=style.frame_layout,
                                     headline_bar=bank.headline_bar,
                                     headline_y=bank.headline_y,
-                                    focus_xy=(0.5, 0.5),
-                                    scale=1.0,
+                                    focus_xy=st_focus,
+                                    scale=st_scale,
                                     dx=0,
                                     dy=0,
                                     bg_overlay_rgb=bank.bg_overlay_rgb,
@@ -2161,10 +2313,15 @@ def render_viralls_video_stream(
                 and beat.broll_image_path
                 and Path(beat.broll_image_path).is_file()
             ):
+                m_style = select_wikimedia_motion_style(wiki_motion_seq, last_wiki_motion)
+                wiki_motion_seq += 1
+                last_wiki_motion = m_style
+                if wiki_motions_used_out is not None:
+                    wiki_motions_used_out.append(m_style)
                 prev_stage_rgb, last_shot_key = _render_wikimedia_frames(
                     Path(beat.broll_image_path),
                     seg_frames=beat_frames,
-                    use_pan=(beat.beat_index % 2) == 1,
+                    motion_style=m_style,
                     emitted_start=emitted_frames,
                     fps=fps,
                     width=width,
@@ -2241,6 +2398,13 @@ def render_viralls_video_stream(
                 last_clip_stage_rgb: np.ndarray | None = None
 
                 clip_span = max(0.1, clip.src_end - clip.src_start)
+                clip_is_static = False
+                clip_static_idx = 0
+                if effective_fx == "none" and freeze_count == 0:
+                    clip_is_static, _ = detect_static_source_clip(src, clip.src_start, clip.src_end)
+                    if clip_is_static:
+                        clip_static_idx = static_motion_seq
+                        static_motion_seq += 1
                 dec_cmd = [
                     ffmpeg_exe(),
                     "-hide_banner",
@@ -2327,6 +2491,13 @@ def render_viralls_video_stream(
                             is_frozen=in_freeze,
                             freeze_elapsed_s=freeze_elapsed,
                         )
+                        cur_focus = effective_focus
+                        if clip_is_static and not in_freeze and effective_fx == "none":
+                            u_cs = local_cf / max(1.0, float(clip_frames - 1))
+                            ease_cs = 0.5 - 0.5 * math.cos(math.pi * u_cs)
+                            scale_v, cur_focus = compute_static_micro_motion(
+                                clip_static_idx, ease_cs
+                            )
                         frame_img, projected_focus = compose_frame_with_camera(
                             cur_rgb,
                             width=width,
@@ -2334,7 +2505,7 @@ def render_viralls_video_stream(
                             frame_layout=style.frame_layout,
                             headline_bar=bank.headline_bar,
                             headline_y=bank.headline_y,
-                            focus_xy=effective_focus,
+                            focus_xy=cur_focus,
                             scale=scale_v,
                             dx=dx,
                             dy=dy,

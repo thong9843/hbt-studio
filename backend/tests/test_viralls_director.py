@@ -251,7 +251,8 @@ def test_generate_viralls_script_calls_gemini_3_1_flash_lite_vision(tmp_path: Pa
     p2_url, p2_body = captured_requests[1]
     assert "gemini-3.6-flash:generateContent" in p1_url
     assert "gemini-3.6-flash:generateContent" in p2_url
-    assert all("inlineData" not in p for p in p1_body["contents"][0]["parts"])
+    # Clip ngắn 5.0s + shock_twist (plot_twist_misdirect) gửi kèm Contact Sheet ở Pha 1
+    assert any("inlineData" in p for p in p1_body["contents"][0]["parts"])
     p2_parts = p2_body["contents"][0]["parts"]
     assert any("inlineData" in p and p["inlineData"]["mimeType"] == "image/jpeg" for p in p2_parts)
 
@@ -1387,13 +1388,17 @@ def test_v551_validate_blueprint_misdirect_early_spoiler_and_retry(tmp_path: Pat
 
     call_idx = 0
 
+    pass1_cs_counts: list[int] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal call_idx
         call_idx += 1
         body = json.loads(request.content.decode("utf-8"))
         parts = body["contents"][0]["parts"]
-        is_vision = any("inlineData" in p for p in parts)
-        if not is_vision:
+        prompt_str = str(parts[0].get("text", ""))
+        is_pass2 = "Pha 2/2" in prompt_str
+        if not is_pass2:
+            pass1_cs_counts.append(sum(1 for p in parts if "inlineData" in p))
             return httpx.Response(
                 200,
                 json={
@@ -1440,6 +1445,7 @@ def test_v551_validate_blueprint_misdirect_early_spoiler_and_retry(tmp_path: Pat
         transport=httpx.MockTransport(handler),
     )
     assert call_idx == 3
+    assert pass1_cs_counts and all(c >= 1 for c in pass1_cs_counts)
     assert "S04" not in out.beats[0].shot_ids
     assert out.beats[0].slot_type == "hook_bait"
     assert out.story_blueprint is not None
@@ -1616,3 +1622,170 @@ def test_v551_anaphora_moralizing_density_cap_and_hard_bans() -> None:
         ],
     )
     assert spoiled_o2, "Cụm từ lật bài sớm tại Ô 2 setup_misdirect phải bị bắt lỗi"
+
+
+def test_v552_short_vertical_source_lock_bright_white_cluster_and_closing_overlap(
+    tmp_path: Path,
+) -> None:
+    from hbt.viralls.vision_director import (
+        dedupe_visual_shots,
+        is_bright_white_graphic_tile,
+        should_lock_source_video_only,
+        validate_viral_blueprint,
+    )
+
+    assert should_lock_source_video_only(
+        source_duration_sec=22.0,
+        src_aspect=0.5625,
+        narrative_mode="plot_twist_misdirect",
+    )
+    assert not should_lock_source_video_only(
+        source_duration_sec=65.0,
+        src_aspect=1.777,
+        narrative_mode="truth_decode",
+        original_duration_sec=900.0,
+        selected_story_chapter="Ferrari ban",
+    )
+
+    # 1. Đồ họa 3D nền trắng/off-white chói (>= 40% pixel >= 212) gom chung BRIGHT_WHITE_GRAPHIC
+    white_a = Image.new("RGB", (160, 90), (248, 248, 248))
+    ImageDraw.Draw(white_a).rectangle((55, 25, 105, 65), fill=(210, 25, 25))
+    white_b = Image.new("RGB", (160, 90), (218, 214, 216))
+    ImageDraw.Draw(white_b).ellipse((50, 20, 110, 70), fill=(20, 20, 30))
+    outdoor = Image.new("RGB", (160, 90), (35, 110, 45))
+    assert is_bright_white_graphic_tile(white_a)
+    assert is_bright_white_graphic_tile(white_b)
+    assert not is_bright_white_graphic_tile(outdoor)
+
+    shots_w = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.5, mid=1.25),
+        ShotInfo(shot_id="S02", start=2.5, end=5.0, mid=3.75),
+        ShotInfo(shot_id="S03", start=5.0, end=7.5, mid=6.25),
+    ]
+    clustered = dedupe_visual_shots(None, shots_w, tiles=[white_a, white_b, outdoor])
+    assert clustered[0].visual_cluster_id == "BRIGHT_WHITE_GRAPHIC"
+    assert clustered[1].visual_cluster_id == "BRIGHT_WHITE_GRAPHIC"
+    assert clustered[2].visual_cluster_id != "BRIGHT_WHITE_GRAPHIC"
+
+    # 2. Chống lặp ý >= 60% giữa closing_payoff và beat liền trước
+    dup_close = {
+        "story_blueprint": {
+            "narrative_mode": "truth_decode",
+            "central_subject": "Justin Bieber bị Ferrari cấm mua xe",
+            "false_expectation_setup": "Có tiền là mua được Ferrari.",
+            "verified_facts": [
+                {"id": "F1", "fact": "Bieber độ màu xanh và bodykit.", "source_evidence": "S02"},
+                {
+                    "id": "F2",
+                    "fact": "Ferrari cấm mua xe, Bieber đi Lamborghini.",
+                    "source_evidence": "S04",
+                },
+            ],
+            "real_truth_payoff": "Ferrari cấm cửa vì vi phạm quy chuẩn hình ảnh.",
+            "closing_punch": "Nam ca sĩ chuyển sang Lamborghini.",
+        },
+        "beats": [
+            {
+                "id": "b01",
+                "slot_type": "hook_bait",
+                "voice": "Vì sao Justin Bieber bị Ferrari cấm?",
+            },
+            {
+                "id": "b02",
+                "slot_type": "setup_misdirect",
+                "fact_ids": ["F1"],
+                "voice": "Anh độ lại siêu xe Ý theo ý thích.",
+                "visual_intent": "Xe Ferrari",
+            },
+            {
+                "id": "b03",
+                "slot_type": "tension_clue",
+                "fact_ids": ["F1"],
+                "voice": "Thế nhưng hãng cực kỳ nghiêm ngặt quy chuẩn.",
+                "visual_intent": "Logo hãng",
+            },
+            {
+                "id": "b04",
+                "slot_type": "twist_reveal",
+                "fact_ids": ["F2"],
+                "voice": "Hậu quả là Justin Bieber thoải mái lái siêu xe Lamborghini.",
+                "visual_intent": "Lamborghini",
+            },
+            {
+                "id": "b05",
+                "slot_type": "closing_payoff",
+                "fact_ids": ["F2"],
+                "voice": "Justin Bieber vẫn thoải mái cầm lái siêu xe Lamborghini.",
+                "visual_intent": "Lamborghini",
+            },
+        ],
+    }
+    chk_dup = validate_viral_blueprint(dup_close, narrative_mode="truth_decode")
+    assert chk_dup["ok"] is False
+    assert chk_dup["closing_overlap_ratio"] >= 0.60
+
+    # 3. Clip dọc ngắn 9:16 + plot_twist_misdirect ép 100% source_video khi còn shot sạch
+    vclip = tmp_path / "build" / "short_v.mp4"
+    _make_synthetic_clip(vclip, duration_s=12.0)
+    cs_v = tmp_path / "cs_v.jpg"
+    Image.new("RGB", (640, 360), (40, 80, 50)).save(cs_v)
+    vshots = [
+        ShotInfo(
+            shot_id=f"S0{i}",
+            start=(i - 1) * 2.4,
+            end=i * 2.4,
+            mid=(i - 0.5) * 2.4,
+            visual_cluster_id=f"C0{i}",
+        )
+        for i in range(1, 6)
+    ]
+    vmeta = SourceMeta(
+        url="https://youtube.com/watch?v=vclip",
+        original_title="Clip bẻ lái",
+        duration_sec=12.0,
+        shots=vshots,
+    )
+
+    def lock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        txt = str(body["contents"][0]["parts"][0].get("text", ""))
+        if "Pha 2/2" not in txt:
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(dup_close)}]}}]},
+            )
+        p2 = {
+            "banned_shot_ids": [],
+            "hero_beat_id": "b04",
+            "beats": [
+                {"id": "b01", "visual_source": "source_video", "shot_ids": ["S01"]},
+                {
+                    "id": "b02",
+                    "visual_source": "wikimedia_photo",
+                    "broll_entity_en": "Rural man",
+                    "broll_query": "Rural man",
+                    "shot_ids": [],
+                },
+                {"id": "b03", "visual_source": "source_video", "shot_ids": ["S03"]},
+                {"id": "b04", "visual_source": "source_video", "shot_ids": ["S04"]},
+                {"id": "b05", "visual_source": "source_video", "shot_ids": ["S05"]},
+            ],
+        }
+        return httpx.Response(
+            200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(p2)}]}}]}
+        )
+
+    locked_res = generate_viralls_script(
+        vclip,
+        vmeta,
+        tone="shock_twist",
+        narrative_mode="plot_twist_misdirect",
+        validate_blueprint_retry=False,
+        target_duration_preset="short_30s",
+        reuse_existing_contact_sheet=True,
+        contact_sheet_path=cs_v,
+        api_key="AIzaSyMockKey123456789012345678901234",
+        transport=httpx.MockTransport(lock_handler),
+    )
+    assert all(b.visual_source == "source_video" for b in locked_res.beats)
+    assert all(len(b.shot_ids) >= 1 for b in locked_res.beats)

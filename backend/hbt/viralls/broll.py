@@ -24,6 +24,7 @@ from hbt.shared.online_sources.reference_images import (
 )
 from hbt.viralls.models import ShotInfo, VirallsBeat, WikimediaCredit
 from hbt.viralls.vision_director import (
+    _compute_tile_color_hist,
     _compute_tile_dhash64,
     _dhash_hamming,
     _sample_shot_mid_tile,
@@ -48,7 +49,8 @@ _VINTAGE_ERA_RE = re.compile(
 )
 _NON_SUBJECT_NOISE_RE = re.compile(
     r"(?i)\b(?:church|cathedral|chapel|abbey|mosque|temple|monastery|bridge|river|"
-    r"railway|station|hayabusa|motorcycle|motorbike|chopper|bicycle|bachelors?\s+walk)\b"
+    r"railway|station|hayabusa|motorcycle|motorbike|chopper|bicycle|bachelors?\s+walk|"
+    r"piazza|preziuso|fonatna|fontana|watch|timepiece|fountain|square|monument)\b"
 )
 _AUTO_MODEL_HINT_RE = re.compile(
     r"(?i)\b(?:458|488|360|550|maranello|supercar|sportscar|aventador|huracan|"
@@ -70,6 +72,71 @@ _AUTO_BRANDS: tuple[str, ...] = (
     "audi",
     "maserati",
 )
+
+_BURST_NUM_SUFFIX_RE = re.compile(
+    r"(?:\(\d{4,}\)|[\s_.-](?!19\d\d\b|20\d\d\b)\d{1,3}|[\s_-][A-Za-z])$"
+)
+
+
+def normalize_wikimedia_series_key(title: str, artist: str = "") -> tuple[str, str, bool]:
+    """Chuẩn hóa cặp `(stem, artist, is_burst)` để khử ảnh chụp liên thanh cùng khoảnh khắc."""
+    raw_t = re.sub(r"^file:", "", (title or "").strip(), flags=re.I)
+    base_t = re.sub(r"\.(?:jpe?g|png|webp|gif)$", "", raw_t, flags=re.I).strip()
+    has_burst = bool(_BURST_NUM_SUFFIX_RE.search(base_t) or re.search(r"\(\d{4,}\)", base_t))
+    stripped = re.sub(r"\(\d{4,}\)", " ", base_t)
+    stripped = _BURST_NUM_SUFFIX_RE.sub("", stripped.strip()).strip()
+    # Trường hợp chuỗi như "... in 2018.01" -> bỏ nốt ".01"
+    stripped = re.sub(r"\.\d{1,2}$", "", stripped).strip()
+    stem = " ".join(re.sub(r"[^a-z0-9]+", " ", stripped.lower()).split())
+
+    raw_a = re.sub(r"<[^>]+>", " ", artist or "")
+    raw_a = re.split(r"\bfrom\b|http", raw_a, maxsplit=1, flags=re.I)[0]
+    norm_artist = " ".join(re.sub(r"[^a-z0-9]+", " ", raw_a.lower()).split())
+    return stem, norm_artist, has_burst
+
+
+def _infer_requested_color(voice: str, query: str = "", entity: str = "") -> str | None:
+    """Suy ra 1 màu xe chủ đạo nếu lời beat nêu đích danh (tránh xe đỏ khi nói sơn xanh)."""
+    v_low = (voice or "").lower()
+    hits_v: list[str] = []
+    if any(k in v_low for k in ("màu xanh", "xanh dương", "xanh neon", "xanh biển", "xanh ngọc")):
+        hits_v.append("blue")
+    if any(k in v_low for k in ("màu trắng", "trắng tinh", "sơn trắng")):
+        hits_v.append("white")
+    if any(k in v_low for k in ("màu đỏ", "sơn đỏ")):
+        hits_v.append("red")
+    if len(hits_v) == 1:
+        return hits_v[0]
+    if len(hits_v) > 1:
+        return None
+    q_low = f"{query} {entity}".lower()
+    hits_q: list[str] = []
+    if re.search(r"\b(?:blue|neon blue|light blue|cyan)\b", q_low):
+        hits_q.append("blue")
+    if re.search(r"\b(?:white|pearl white)\b", q_low):
+        hits_q.append("white")
+    if re.search(r"\b(?:red|rosso)\b", q_low):
+        hits_q.append("red")
+    return hits_q[0] if len(hits_q) == 1 else None
+
+
+def _is_image_color_compatible(img: Image.Image, req_color: str | None) -> bool:
+    """Kiểm nhanh histogram pixel: chặn ảnh xe đỏ rực khi beat đang nói màu xanh / trắng."""
+    if not req_color:
+        return True
+    small = img.convert("RGB").resize((96, 64), Image.Resampling.BILINEAR)
+    try:
+        arr = np.asarray(small, dtype=np.int16)
+    finally:
+        small.close()
+    r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
+    red_frac = float(((r > 135) & (r - g > 45) & (r - b > 45)).mean())
+    blue_frac = float(((b > 115) & (b - r > 30)).mean())
+    if req_color == "blue":
+        return not (red_frac > 0.08 and red_frac > blue_frac * 2.0)
+    if req_color == "white":
+        return red_frac <= 0.14
+    return True
 
 
 def _has_person_name_match(entity_or_query: str, cand_blob: str) -> bool:
@@ -96,16 +163,22 @@ def _is_era_and_brand_compatible(
     if _NON_SUBJECT_NOISE_RE.search(cand_blob) and not _NON_SUBJECT_NOISE_RE.search(req_ctx):
         return False
     req_brand_ctx = f"{query} {entity}".lower()
-    req_brands = {b for b in _AUTO_BRANDS if b in req_brand_ctx}
+    voice_brands = {b for b in _AUTO_BRANDS if b in (voice or "").lower()}
+    req_brands = voice_brands or {b for b in _AUTO_BRANDS if b in req_brand_ctx}
     if req_brands:
         cand_brands = {b for b in _AUTO_BRANDS if b in cand_blob}
         if cand_brands and not (cand_brands & req_brands):
             return False
         has_target_brand = bool(cand_brands & req_brands)
         has_model = bool(_AUTO_MODEL_HINT_RE.search(cand_blob))
-        has_person = _has_person_name_match(entity or query, cand_blob)
+        has_person = False if voice_brands else _has_person_name_match(entity or query, cand_blob)
         if not (has_target_brand or has_model or has_person):
             return False
+    req_color = _infer_requested_color(voice, query, entity)
+    if req_color == "blue" and re.search(r"\b(?:red|rosso|yellow|giallo|white)\b", cand_blob):
+        return False
+    if req_color == "white" and re.search(r"\b(?:red|rosso|yellow|giallo|blue)\b", cand_blob):
+        return False
     return True
 
 
@@ -197,6 +270,31 @@ def _format_wikimedia_credit_label(cand: dict[str, Any]) -> str:
     return summary or url or "Wikimedia Commons"
 
 
+def _build_queries_for_beat(
+    query: str, entity: str, voice: str, *, include_brand_year: bool = False
+) -> list[str]:
+    queries: list[str] = []
+    if query:
+        queries.append(query)
+    if entity and entity.lower() != query.lower():
+        queries.append(entity)
+    req_color = _infer_requested_color(voice, query, entity)
+    if req_color and queries and req_color not in queries[0].lower():
+        queries.insert(0, f"{req_color} {queries[0]}")
+    if entity and len(entity.split()) >= 3:
+        two_tok = " ".join(entity.split()[:2])
+        if two_tok.lower() not in {q.lower() for q in queries}:
+            queries.append(two_tok)
+    if include_brand_year:
+        combo_low = f"{query} {entity}".lower()
+        for brand in sorted(_AUTO_BRANDS):
+            if brand in combo_low:
+                for cand_q in (f"{brand} supercar", brand):
+                    if cand_q.lower() not in {q.lower() for q in queries}:
+                        queries.append(cand_q)
+    return queries
+
+
 def _resolve_single_wikimedia_image(
     queries: Sequence[str],
     entity: str,
@@ -207,11 +305,16 @@ def _resolve_single_wikimedia_image(
     seen_urls: set[str],
     seen_titles: set[str],
     *,
+    seen_series_keys: set[tuple[str, str]] | None = None,
+    seen_burst_stems: set[str] | None = None,
+    known_hists: list[tuple[int, np.ndarray]] | None = None,
+    last_series_ref: list[tuple[str, str]] | None = None,
     min_width: int = VIRALLS_BROLL_MIN_WIDTH,
     min_aspect: float = VIRALLS_BROLL_MIN_ASPECT,
     max_aspect: float = VIRALLS_BROLL_MAX_ASPECT,
 ) -> tuple[Path, dict[str, Any]] | None:
-    """Tìm, tải và kiểm định 1 ảnh chụp thật Wikimedia (khử trùng dHash & lọc kỷ nguyên)."""
+    """Tìm, tải và kiểm định ảnh thật Wikimedia (khử trùng dHash, histogram & ảnh liên thanh)."""
+    req_color = _infer_requested_color(voice, queries[0] if queries else "", entity)
     scored: list[tuple[float, dict[str, Any]]] = []
     for q_idx, q in enumerate(queries):
         cand_urls_seen: set[str] = set()
@@ -223,6 +326,22 @@ def _resolve_single_wikimedia_image(
             if not u or u in seen_urls or u in cand_urls_seen or t_low in seen_titles:
                 continue
             cand_urls_seen.add(u)
+            stem, norm_artist, has_burst = normalize_wikimedia_series_key(
+                str(cand.get("title") or ""), str(cand.get("artist") or "")
+            )
+            if seen_series_keys is not None and norm_artist:
+                if (stem, norm_artist) in seen_series_keys:
+                    continue
+                cur_w = set(stem.split())
+                if cur_w and any(
+                    prev_art == norm_artist
+                    and (prev_w := set(prev_stem.split()))
+                    and (len(prev_w & cur_w) / float(min(len(prev_w), len(cur_w)))) >= 0.5
+                    for prev_stem, prev_art in seen_series_keys
+                ):
+                    continue
+            if seen_burst_stems is not None and has_burst and stem and stem in seen_burst_stems:
+                continue
             if not _is_real_photo_candidate(cand, q, entity=entity, voice=voice):
                 continue
             sc = score_candidate_relevance(cand, q, primary_entity_en=use_entity)
@@ -245,7 +364,9 @@ def _resolve_single_wikimedia_image(
                     aspect = raw.width / max(1.0, float(raw.height))
                     if raw.width < min_width or not (min_aspect <= aspect <= max_aspect):
                         continue
-                    if not _is_color_photograph(raw):
+                    if not _is_color_photograph(raw) or not _is_image_color_compatible(
+                        raw, req_color
+                    ):
                         continue
                     rgb = raw.convert("RGB")
                     try:
@@ -258,7 +379,9 @@ def _resolve_single_wikimedia_image(
                 aspect = saved_im.width / max(1.0, float(saved_im.height))
                 if saved_im.width < min_width or not (min_aspect <= aspect <= max_aspect):
                     continue
-                if not _is_color_photograph(saved_im):
+                if not _is_color_photograph(saved_im) or not _is_image_color_compatible(
+                    saved_im, req_color
+                ):
                     continue
                 dhash = _compute_tile_dhash64(saved_im)
                 if any(
@@ -266,10 +389,28 @@ def _resolve_single_wikimedia_image(
                     for prev in known_dhashes
                 ):
                     continue
+                c_hist = _compute_tile_color_hist(saved_im)
+                if known_hists is not None and any(
+                    _dhash_hamming(dhash, prev_d) <= 16
+                    and float(np.minimum(c_hist, prev_h).sum()) >= 0.85
+                    for prev_d, prev_h in known_hists
+                ):
+                    continue
                 known_dhashes.append(dhash)
+                if known_hists is not None:
+                    known_hists.append((dhash, c_hist))
 
             seen_urls.add(url)
             seen_titles.add(str(cand.get("title") or "").strip().lower())
+            stem, norm_artist, has_burst = normalize_wikimedia_series_key(
+                str(cand.get("title") or ""), str(cand.get("artist") or "")
+            )
+            if seen_series_keys is not None and norm_artist and stem:
+                seen_series_keys.add((stem, norm_artist))
+            if seen_burst_stems is not None and has_burst and stem:
+                seen_burst_stems.add(stem)
+            if last_series_ref is not None:
+                last_series_ref.append((stem, norm_artist))
             return dest, cand
         except Exception as exc:
             logger.debug("Bỏ qua ảnh Wikimedia %s (%s)", url, exc)
@@ -305,6 +446,10 @@ def resolve_viralls_wikimedia_broll(
     known_dhashes = _collect_source_shot_dhashes(source_path, beats, shots)
     seen_urls: set[str] = set()
     seen_titles: set[str] = set()
+    seen_series_keys: set[tuple[str, str]] = set()
+    seen_burst_stems: set[str] = set()
+    known_hists: list[tuple[int, np.ndarray]] = []
+    last_series_ref: list[tuple[str, str]] = []
     credits: list[WikimediaCredit] = []
     out_beats: list[VirallsBeat] = []
 
@@ -323,16 +468,7 @@ def resolve_viralls_wikimedia_broll(
 
             query = (beat.broll_query or beat.broll_entity_en or "").strip()
             entity = (beat.broll_entity_en or "").strip()
-            queries: list[str] = []
-            if query:
-                queries.append(query)
-            if entity and entity.lower() != query.lower():
-                queries.append(entity)
-            # Chỉ rút gọn tối đa về 2 từ (tránh tìm 1 tên riêng như "Justin" ra bang Texas)
-            if entity and len(entity.split()) >= 3:
-                two_tok = " ".join(entity.split()[:2])
-                if two_tok.lower() not in {q.lower() for q in queries}:
-                    queries.append(two_tok)
+            queries = _build_queries_for_beat(query, entity, beat.voice or "")
 
             # Nếu beat đã có sẵn ảnh cache hợp lệ trên đĩa -> kiểm tra dHash & giữ nguyên
             resolved_path: Path | None = None
@@ -367,6 +503,10 @@ def resolve_viralls_wikimedia_broll(
                     known_dhashes,
                     seen_urls,
                     seen_titles,
+                    seen_series_keys=seen_series_keys,
+                    seen_burst_stems=seen_burst_stems,
+                    known_hists=known_hists,
+                    last_series_ref=last_series_ref,
                     min_width=min_width,
                     min_aspect=min_aspect,
                     max_aspect=max_aspect,
@@ -420,13 +560,8 @@ def resolve_viralls_wikimedia_broll(
                 and not (sec_path and Path(sec_path).is_file())
                 and queries
             ):
-                sec_queries = list(queries)
-                if entity and len(entity.split()) >= 3:
-                    two_tok = " ".join(entity.split()[:2])
-                    if two_tok.lower() not in {q.lower() for q in sec_queries}:
-                        sec_queries.append(two_tok)
                 sec_picked = _resolve_single_wikimedia_image(
-                    sec_queries,
+                    queries,
                     entity,
                     updated_beat.voice or "",
                     ref_dir,
@@ -434,6 +569,10 @@ def resolve_viralls_wikimedia_broll(
                     known_dhashes,
                     seen_urls,
                     seen_titles,
+                    seen_series_keys=seen_series_keys,
+                    seen_burst_stems=seen_burst_stems,
+                    known_hists=known_hists,
+                    last_series_ref=last_series_ref,
                     min_width=min_width,
                     min_aspect=min_aspect,
                     max_aspect=max_aspect,
@@ -536,15 +675,30 @@ def resolve_secondary_wikimedia_for_long_beats(
     known_dhashes = _collect_source_shot_dhashes(source_path, beats, shots)
     seen_urls: set[str] = set()
     seen_titles: set[str] = set()
+    seen_series_keys: set[tuple[str, str]] = set()
+    seen_burst_stems: set[str] = set()
+    known_hists: list[tuple[int, np.ndarray]] = []
+    last_series_ref: list[tuple[str, str]] = []
     for b in beats:
         for u in (b.broll_url, b.broll_secondary_url):
             if u:
                 seen_urls.add(u.strip())
+        for cr in (b.broll_credit, b.broll_secondary_credit):
+            if cr and " — " in cr:
+                cr_title, cr_rest = cr.split(" — ", 1)
+                cr_artist = cr_rest.split("(", 1)[0].split("|", 1)[0].strip()
+                c_stem, c_art, c_burst = normalize_wikimedia_series_key(cr_title, cr_artist)
+                if c_art and c_stem:
+                    seen_series_keys.add((c_stem, c_art))
+                if c_burst and c_stem:
+                    seen_burst_stems.add(c_stem)
         for p in (b.broll_image_path, b.broll_secondary_image_path):
             if p and Path(p).is_file():
                 try:
                     with Image.open(p) as im:
-                        known_dhashes.append(_compute_tile_dhash64(im))
+                        dh = _compute_tile_dhash64(im)
+                        known_dhashes.append(dh)
+                        known_hists.append((dh, _compute_tile_color_hist(im)))
                 except Exception:
                     pass
 
@@ -561,17 +715,9 @@ def resolve_secondary_wikimedia_for_long_beats(
                 b = out[i]
                 query = (b.broll_query or b.broll_entity_en or "").strip()
                 entity = (b.broll_entity_en or "").strip()
-                queries = [
-                    q for q in (query, entity if entity.lower() != query.lower() else "") if q
-                ]
-                if entity and len(entity.split()) >= 3:
-                    two_tok = " ".join(entity.split()[:2])
-                    if two_tok.lower() not in {q.lower() for q in queries}:
-                        queries.append(two_tok)
-                combo_low = f"{query} {entity}".lower()
-                for brand in sorted(_AUTO_BRANDS):
-                    if brand in combo_low and brand not in {q.lower() for q in queries}:
-                        queries.append(f"{brand} 2015 2020")
+                queries = _build_queries_for_beat(
+                    query, entity, b.voice or "", include_brand_year=True
+                )
                 if not queries:
                     continue
                 picked = _resolve_single_wikimedia_image(
@@ -583,6 +729,10 @@ def resolve_secondary_wikimedia_for_long_beats(
                     known_dhashes,
                     seen_urls,
                     seen_titles,
+                    seen_series_keys=seen_series_keys,
+                    seen_burst_stems=seen_burst_stems,
+                    known_hists=known_hists,
+                    last_series_ref=last_series_ref,
                 )
                 if picked is None:
                     continue
