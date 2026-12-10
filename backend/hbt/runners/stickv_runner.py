@@ -52,9 +52,7 @@ def run_stickv_render(manager: JobManager, job: Job) -> None:
     )
 
     def on_progress(pct: float, msg: str) -> None:
-        stage_lbl, cur_b, tot_b = resolve_stickv_stage(
-            pct, msg, total_beats=job.total_beats
-        )
+        stage_lbl, cur_b, tot_b = resolve_stickv_stage(pct, msg, total_beats=job.total_beats)
         job._progress(
             pct,
             stage_lbl,

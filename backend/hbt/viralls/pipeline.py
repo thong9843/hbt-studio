@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 def _mux_video_audio(raw_video: Path, master_wav: Path, out_mp4: Path, duration_sec: float) -> Path:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_mp4.with_name(f"{out_mp4.stem}.mux.tmp.mp4")
+    v_dur = max(0.1, float(probe_media_info(raw_video).duration_s or duration_sec))
     try:
         run_ffmpeg_low_prio(
             [
@@ -53,6 +54,8 @@ def _mux_video_audio(raw_video: Path, master_wav: Path, out_mp4: Path, duration_
                 "1:a:0",
                 "-c:v",
                 "copy",
+                "-af",
+                f"aresample=48000,apad,atrim=0:{v_dur:.6f}",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -62,7 +65,7 @@ def _mux_video_audio(raw_video: Path, master_wav: Path, out_mp4: Path, duration_
                 "-ac",
                 "2",
                 "-t",
-                f"{max(0.1, float(duration_sec)):.6f}",
+                f"{v_dur:.6f}",
                 "-movflags",
                 "+faststart",
                 str(tmp),

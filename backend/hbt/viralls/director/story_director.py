@@ -564,11 +564,18 @@ def _pass1_write_narrative_script(
         f"- Climax facts:\n{climax_txt}\n- Transcript:\n{clean_tr[:6500] or '(không có)'}\n"
         f"- Ghi chú: {context_notes[:1200] or '(không)'}\n"
         f"- Tham khảo: {reference_snippets[:1200] or '(không)'}\n"
-        "LUẬT: Lập `story_blueprint` (`central_subject`, `false_expectation_setup`, "
-        "`verified_facts` [F1..F5], `real_truth_payoff`, `closing_punch`) TRƯỚC, "
-        "rồi viết 5 ô đúng thứ tự (`hook_bait` == 1 -> `setup_misdirect` -> `tension_clue` "
-        "-> `twist_reveal` >= 1 -> `closing_payoff` == 1, 10–14 từ/beat, "
-        "CẤM văn đạo lý rỗng, CẤM đại từ mù `X này` chưa giới thiệu). "
+        "LUẬT BẮT BUỘC:\n"
+        "1) Lập `story_blueprint` TRƯỚC gồm: `central_subject`, `false_expectation_setup`, "
+        '`verified_facts`: `[{"id":"F1","fact":"sự kiện cụ thể","source_evidence":'
+        '"00:10"}]` (tối thiểu 3 fact thật), `real_truth_payoff`, `closing_punch`.\n'
+        f"2) Viết ĐỦ {cfg['min_beats']}–{cfg['max_beats']} beats (không gộp gọn thành 5 beat "
+        "nếu gói yêu cầu nhiều hơn), phân bổ lần lượt qua 5 ô (`hook_bait` == 1 -> "
+        "`setup_misdirect` >= 1 -> `tension_clue` >= 1 -> `twist_reveal` >= 1 -> "
+        "`closing_payoff` == 1), tổng ~"
+        f"{cfg['target_words']} từ ({cfg['target_sec']}s).\n"
+        "3) Trường `voice` PHẢI là câu lời bình tiếng Việt hoàn chỉnh để MC đọc thành tiếng "
+        "(10–16 từ/beat); TUYỆT ĐỐI CẤM ghi chú thích tông giọng như 'Giọng căng thẳng...'!\n"
+        "4) CẤM văn đạo lý rỗng, CẤM đại từ mù `X này` chưa giới thiệu. "
         f"Tối đa {cfg['max_intensity_5']} beat intensity=5"
         + (", KHÔNG dùng `freeze_red_callout`." if callout_reveal_mode == "off" else ".")
         + "\nTrả JSON object gồm `story_blueprint`, `headline_text`, `thumbnail_hook`, "
@@ -655,7 +662,7 @@ def _pass2_cast_visuals_to_beats(
         "`off_topic_meme_banned_ids`, `spoiler_shot_ids`, `hero_beat_id`, `beats` "
         "(id, visual_source, shot_ids, src_start, src_end, broll_entity_en, broll_query, "
         "visual_match, orig_audio_mode, evidence_mode, impact_fx, focus_shot_id, "
-        "focus_subject, focus_xy)."
+        "focus_subject, focus_xy [0.0..1.0, 0.0..1.0] quanh chủ thể, mặc định [0.5, 0.5])."
     )
     parts: list[dict[str, Any]] = [{"text": prompt}]
     for p in [cs_path, *[ep for ep in extra_sheets if Path(ep).is_file()]]:
@@ -832,6 +839,23 @@ def _build_beats_from_merged(
         if v_src == "wikimedia_photo" and not (b_entity or b_query):
             v_src = "source_video"
 
+        raw_fx = rb.get("focus_xy")
+        fx_pt = (0.5, 0.5)
+        if isinstance(raw_fx, (list, tuple)) and len(raw_fx) == 2:
+            try:
+                fx_x, fx_y = float(raw_fx[0]), float(raw_fx[1])
+                if fx_x > 1.5 or fx_y > 1.5:
+                    fx_x, fx_y = fx_x / 1000.0, fx_y / 1000.0
+                if (fx_x >= 0.92 and fx_y >= 0.92) or (fx_x <= 0.08 and fx_y <= 0.08):
+                    fx_pt = (0.5, 0.5)
+                else:
+                    fx_pt = (
+                        round(max(0.15, min(0.85, fx_x)), 3),
+                        round(max(0.15, min(0.85, fx_y)), 3),
+                    )
+            except Exception:
+                fx_pt = (0.5, 0.5)
+
         out.append(
             VirallsBeat(
                 id=bid,
@@ -845,7 +869,7 @@ def _build_beats_from_merged(
                 impact_offset_ratio=max(
                     0.0, min(1.0, float(rb.get("impact_offset_ratio") or 0.65))
                 ),
-                focus_xy=tuple(rb.get("focus_xy") or (0.5, 0.5)),  # type: ignore[arg-type]
+                focus_xy=fx_pt,
                 callout_text="",
                 sfx_query=rb.get("sfx_query"),
                 shot_ids=[] if v_src == "wikimedia_photo" else sids,

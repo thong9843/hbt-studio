@@ -260,7 +260,7 @@ def scan_channel_or_search(
         ]
         parsed, _ = generate_structured_json(
             f"Bạn là biên tập viên YouTube Shorts tiếng Việt. Chấm tối đa {top_k} video hút view.",
-            f'Ứng viên:\n{json.dumps(items_ai, ensure_ascii=False)}\nTrả JSON: '
+            f"Ứng viên:\n{json.dumps(items_ai, ensure_ascii=False)}\nTrả JSON: "
             '{"ranked":[{"video_id":"...","viral_score":1..100,'
             '"curiosity_hook":"...","reason":"..."}]}',
             model=VIRALLS_AI_MODEL,

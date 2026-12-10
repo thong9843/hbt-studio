@@ -318,9 +318,7 @@ def _pick_bgm_playlist(
         return []
     if mem is not None and pref == "auto":
         seq = mem.current_video_seq()
-        vetted = sorted(
-            vetted, key=lambda f: mem.cooldown_penalty("bgm", f.name, video_seq=seq)
-        )
+        vetted = sorted(vetted, key=lambda f: mem.cooldown_penalty("bgm", f.name, video_seq=seq))
     playlist: list[Path] = []
     acc = 0.0
     i = 0

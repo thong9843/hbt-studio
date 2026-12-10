@@ -114,9 +114,7 @@ def run_hbt_core_images(manager: JobManager, job: Job) -> None:
                 if isinstance(raw, dict) and isinstance(raw.get("segments"), list):
                     core_script_data = raw
                     prompt_by_index = [
-                        str(seg.get("image_prompt") or "").strip()
-                        if isinstance(seg, dict)
-                        else ""
+                        str(seg.get("image_prompt") or "").strip() if isinstance(seg, dict) else ""
                         for seg in raw["segments"]
                     ]
             except Exception:  # noqa: BLE001

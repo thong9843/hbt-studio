@@ -329,6 +329,65 @@ def _emit_subclip_frames(
     return (last_stage.copy() if last_stage is not None else prev_stage_rgb), shot_key
 
 
+def _sample_proc_usage(
+    proc_self: object | None,
+    prev_cpu_s: float,
+    prev_wall: float,
+) -> tuple[float, float, float, float]:
+    """Đo RSS (MB) và %CPU thật của tiến trình hiện tại qua `psutil` hoặc Win32 API."""
+    now_w = time.perf_counter()
+    if proc_self is not None:
+        try:
+            rss_mb = float(proc_self.memory_info().rss) / (1024.0 * 1024.0)  # type: ignore[attr-defined]
+            cpu_p = float(proc_self.cpu_percent(interval=None)) / max(  # type: ignore[attr-defined]
+                1, os.cpu_count() or 1
+            )
+            return rss_mb, cpu_p, prev_cpu_s, now_w
+        except Exception:
+            pass
+    rss_mb = 0.0
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _MemCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _MemCounters()
+            pmc.cb = ctypes.sizeof(_MemCounters)
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi = ctypes.windll.psapi
+            psapi.GetProcessMemoryInfo.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_MemCounters),
+                wintypes.DWORD,
+            ]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                rss_mb = float(pmc.PeakWorkingSetSize or pmc.WorkingSetSize) / (1024.0 * 1024.0)
+        except Exception:
+            rss_mb = 0.0
+    t_now = os.times()
+    cur_cpu = float(t_now.user + t_now.system)
+    dw = max(0.05, now_w - prev_wall)
+    ncpu = max(1, os.cpu_count() or 1)
+    cpu_p = max(0.0, min(100.0, ((cur_cpu - prev_cpu_s) / dw / ncpu) * 100.0))
+    return rss_mb, cpu_p, cur_cpu, now_w
+
+
 def stream_viralls_video(
     media_plan: MediaPlan,
     style: VirallsStyle,
@@ -347,6 +406,9 @@ def stream_viralls_video(
     t0 = time.perf_counter()
     peak_cpu = 0.0
     peak_rss = 0.0
+    t_init = os.times()
+    prev_cpu_s = float(t_init.user + t_init.system)
+    prev_wall = t0
     try:
         import psutil
 
@@ -409,14 +471,11 @@ def stream_viralls_video(
                 seg_emitted += cf
             emitted += beat_frames
 
-            if proc_self is not None:
-                try:
-                    rss_mb = proc_self.memory_info().rss / (1024.0 * 1024.0)
-                    cpu_p = proc_self.cpu_percent(interval=None) / max(1, os.cpu_count() or 1)
-                    peak_rss = max(peak_rss, rss_mb)
-                    peak_cpu = max(peak_cpu, cpu_p)
-                except Exception:
-                    pass
+            rss_mb, cpu_p, prev_cpu_s, prev_wall = _sample_proc_usage(
+                proc_self, prev_cpu_s, prev_wall
+            )
+            peak_rss = max(peak_rss, rss_mb)
+            peak_cpu = max(peak_cpu, cpu_p)
 
         enc_proc.stdin.close()
         stderr = enc_proc.stderr.read().decode("utf-8", errors="replace") if enc_proc.stderr else ""

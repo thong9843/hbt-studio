@@ -42,6 +42,7 @@ def synthesize_vieneu_batch(
         provider.synthesize_many(batch)
     return provider, tts_ok, voices
 
+
 DEFAULT_VOICE_ALIAS = "vienneu_default"
 DEFAULT_VIENEU_VOICE = "Thanh Bình"
 

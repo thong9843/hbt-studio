@@ -360,14 +360,21 @@ def parse_story_blueprint(
     for i, row in enumerate(raw_obj.get("verified_facts") or ()):
         if isinstance(row, VerifiedFact):
             facts.append(row)
-        elif isinstance(row, dict) and str(row.get("fact") or "").strip():
-            facts.append(
-                VerifiedFact(
-                    id=str(row.get("id") or f"F{i + 1}").strip() or f"F{i + 1}",
-                    fact=" ".join(str(row.get("fact") or "").split()).strip(),
-                    source_evidence=" ".join(str(row.get("source_evidence") or "").split()).strip(),
-                )
+        elif isinstance(row, dict):
+            ftext = (
+                row.get("fact") or row.get("claim") or row.get("statement") or row.get("text") or ""
             )
+            if str(ftext).strip():
+                ev = row.get("source_evidence") or row.get("evidence") or ""
+                facts.append(
+                    VerifiedFact(
+                        id=str(row.get("id") or f"F{i + 1}").strip() or f"F{i + 1}",
+                        fact=" ".join(str(ftext).split()).strip(),
+                        source_evidence=" ".join(str(ev).split()).strip(),
+                    )
+                )
+        elif isinstance(row, str) and row.strip():
+            facts.append(VerifiedFact(id=f"F{i + 1}", fact=" ".join(row.split()).strip()))
     bp = StoryBlueprint(
         narrative_mode=mode,
         central_subject=" ".join(str(raw_obj.get("central_subject") or "").split()).strip(),
@@ -437,6 +444,12 @@ def validate_viral_blueprint(
         close_n += int(sl == "closing_payoff")
 
         voice = str(b.get("voice") or "").strip()
+        if re.match(r"(?i)^\s*(?:giọng|tông\s+giọng|nhịp\s+đọc|âm\s+hưởng)\b", voice):
+            issues.append(
+                f"{b.get('id', f'b{i + 1}')} viết chú thích tông giọng thay lời bình: '{voice}'."
+            )
+        elif len(voice.split()) < 5:
+            issues.append(f"{b.get('id', f'b{i + 1}')} `voice` quá ngắn (<5 từ): '{voice}'.")
         if sl in ("setup_misdirect", "tension_clue", "twist_reveal", "closing_payoff"):
             if not str(b.get("visual_intent") or "").strip():
                 issues.append(f"{b.get('id', f'b{i + 1}')} thiếu `visual_intent`.")
