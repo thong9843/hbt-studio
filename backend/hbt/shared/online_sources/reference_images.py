@@ -325,6 +325,7 @@ def _is_text_heavy_document_image(img: Image.Image) -> bool:
 
 
 _is_dense_bw_text_scan = _is_text_heavy_document_image
+is_text_heavy_document_image = _is_text_heavy_document_image
 
 
 def score_candidate_relevance(

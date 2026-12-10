@@ -16,7 +16,6 @@ from hbt.api import (
     assets,
     backgrounds,
     chatting,
-    cinema,
     core,
     files,
     health,
@@ -115,12 +114,6 @@ def create_app(
         except Exception:
             pass
         yield
-        try:
-            from hbt.api.cinema import evict_all_tts_pools
-
-            evict_all_tts_pools()
-        except Exception:
-            pass
         state.jobs.shutdown()  # huỷ việc đang dựng khi tắt server
 
     app = FastAPI(title="HBT Studio", version="0.3.0", lifespan=lifespan)
@@ -164,7 +157,6 @@ def create_app(
         chatting,
         core,
         stickv,
-        cinema,
         viralls,
     ):
         app.include_router(module.router, prefix="/api")

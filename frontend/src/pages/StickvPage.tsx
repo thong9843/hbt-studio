@@ -19,11 +19,9 @@ import type {
   StickvTheme,
 } from '../api/types';
 import { ErrorNote } from '../components/ErrorNote';
-import { CinemaInspectorPanel } from '../components/cinema/CinemaInspectorPanel';
 import {
   ChevronDownIcon,
   CopyIcon,
-  EyeIcon,
   FilmIcon,
   MusicIcon,
   PlusIcon,
@@ -213,7 +211,7 @@ export function StickvPage() {
   const [selectedSlug, setSelectedSlug] = useState<string>(urlSlug);
   const [draft, setDraft] = useState<StickvProject | null>(null);
   const [selectedBeatId, setSelectedBeatId] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<'script' | 'visual' | 'audio' | 'inspect'>('script');
+  const [activeTab, setActiveTab] = useState<'script' | 'visual' | 'audio'>('script');
   const [safeZone, setSafeZone] = useState<SafeZonePlatform>('none');
   const [propPreviewMap, setPropPreviewMap] = useState<Record<string, string>>({});
   const [refPhotoResults, setRefPhotoResults] = useState<
@@ -1039,7 +1037,7 @@ export function StickvPage() {
       }}
       liveBanner={listQuery.isError ? <ErrorNote error={listQuery.error} /> : undefined}
       activeTab={activeTab}
-      onTabChange={(id) => setActiveTab(id as 'script' | 'visual' | 'audio' | 'inspect')}
+      onTabChange={(id) => setActiveTab(id as 'script' | 'visual' | 'audio')}
       tabs={[
         {
           id: 'script',
@@ -1342,26 +1340,11 @@ export function StickvPage() {
             </div>
           ),
         },
-        {
-          id: 'inspect',
-          label: vi.studioShell.tabs.inspect,
-          icon: <EyeIcon size={13} />,
-          content: draft ? (
-            <CinemaInspectorPanel
-              stickvProject={draft}
-              beatId={activeBeat?.id}
-              disabled={job.running}
-            />
-          ) : (
-            <Card className="p-4 text-small text-muted">Chưa có dự án StickV để kiểm định.</Card>
-          ),
-        },
       ]}
       canvas={{
         aspect: currentAspect,
         safeZoneActive: safeZone !== 'none',
         onToggleSafeZone: () => setSafeZone((prev) => (prev === 'none' ? 'tiktok' : 'none')),
-        onOpenContactSheet: () => setActiveTab('inspect'),
         onPlayPreview: () => renderMutation.mutate(true),
         playPreviewLabel: vi.studioShell.canvasPlayBtn,
         children: (
