@@ -111,6 +111,63 @@ _TONE_GUIDES: dict[str, str] = {
     "myth_reveal": "Giọng giải mã bí mật, đặt nghi vấn ngay Beat 1 rồi bóc tách từng bằng chứng.",
     "dramatic_narration": "Giọng tường thuật kịch tính như phim tài liệu ngắn, nhấn bước ngoặt.",
 }
+_OFF_BRAND_TOKENS: tuple[str, ...] = (
+    "vinfast",
+    "vf8",
+    "vf 8",
+    "vf9",
+    "vf 9",
+    "tesla",
+    "byd",
+    "hyundai",
+    "kia",
+    "mazda",
+    "subaru",
+    "nissan",
+    "ford",
+    "toyota",
+    "honda",
+    "bmw",
+    "mercedes",
+    "audi",
+    "porsche",
+    "lamborghini",
+    "bugatti",
+    "ferrari",
+    "mclaren",
+    "koenigsegg",
+    "pagani",
+    "maserati",
+)
+
+
+def detect_off_brand_transcript_shots(
+    shots: Sequence[ShotInfo],
+    story_text: str,
+) -> list[str]:
+    """Bắt tất cả shot có transcript nhắc thương hiệu lạ không xuất hiện trong `story_text`."""
+    if not shots:
+        return []
+    story_low = (story_text or "").lower()
+    off_idxs: set[int] = set()
+    for idx, sh in enumerate(shots):
+        tr = (sh.source_transcript or "").lower()
+        if not tr:
+            continue
+        for brand in _OFF_BRAND_TOKENS:
+            if re.search(rf"(?<![a-z0-9]){re.escape(brand)}(?![a-z0-9])", tr) and not re.search(
+                rf"(?<![a-z0-9]){re.escape(brand)}(?![a-z0-9])", story_low
+            ):
+                off_idxs.add(idx)
+                break
+    # Lan sang shot liền kề (±2) nếu cùng nhắc 'xe điện' lệch chủ đề với brand vừa bắt
+    if off_idxs and "xe điện" not in story_low:
+        for idx, sh in enumerate(shots):
+            if "xe điện" in (sh.source_transcript or "").lower() and any(
+                abs(idx - oi) <= 2 for oi in off_idxs
+            ):
+                off_idxs.add(idx)
+    return [shots[i].shot_id.upper() for i in sorted(off_idxs)]
 
 
 def _clean_text(text: str, max_chars: int = 240) -> str:
@@ -650,6 +707,9 @@ def _pass2_cast_visuals_to_beats(
         f"Beats Pha 1:\n{json.dumps(compact, ensure_ascii=False)}\n"
         "LUẬT: Liệt kê `banned_shot_ids` (host/slide trắng), `burned_in_text_banned_ids` "
         "(chữ lệch đề), `off_topic_meme_banned_ids` (hoạt hình/meme), "
+        "`off_topic_brand_banned_ids` (QUAN TRỌNG: mọi shot hiển thị logo, biển số, mẫu xe "
+        "hoặc thương hiệu KHÁC không có trong Beats Pha 1 — vd VinFast VF 8, xe điện/SUV "
+        "hãng khác, hoặc đoạn tai nạn/chủ đề ngoài kịch bản được kênh gốc nhắc ké cuối clip), "
         "`spoiler_shot_ids` (lộ đáp án). "
         + (
             "KHÓA 100% `visual_source='source_video'` cho toàn bộ beat.\n"
@@ -659,7 +719,8 @@ def _pass2_cast_visuals_to_beats(
         )
         + ("KHÔNG dùng `freeze_red_callout`. " if callout_reveal_mode == "off" else "")
         + "Trả JSON object gồm `banned_shot_ids`, `burned_in_text_banned_ids`, "
-        "`off_topic_meme_banned_ids`, `spoiler_shot_ids`, `hero_beat_id`, `beats` "
+        "`off_topic_meme_banned_ids`, `off_topic_brand_banned_ids`, `spoiler_shot_ids`, "
+        "`hero_beat_id`, `beats` "
         "(id, visual_source, shot_ids, src_start, src_end, broll_entity_en, broll_query, "
         "visual_match, orig_audio_mode, evidence_mode, impact_fx, focus_shot_id, "
         "focus_subject, focus_xy [0.0..1.0, 0.0..1.0] quanh chủ thể, mặc định [0.5, 0.5])."
@@ -1099,11 +1160,25 @@ def generate_viralls_script(
 
     burned = _upper_ids(p2.get("burned_in_text_banned_ids"))
     meme = _upper_ids(p2.get("off_topic_meme_banned_ids"))
+    story_txt_all = " ".join(
+        [
+            str(p1.get("headline_text") or ""),
+            *(str(b.get("voice") or "") for b in merged_raw),
+        ]
+    )
+    off_brand = list(
+        dict.fromkeys(
+            [
+                *_upper_ids(p2.get("off_topic_brand_banned_ids")),
+                *detect_off_brand_transcript_shots(shots, story_txt_all),
+            ]
+        )
+    )
     spoiler = _upper_ids(p2.get("spoiler_shot_ids"))
     base_ban = _upper_ids(p2.get("banned_shot_ids"))
     auto_ban = [s.upper() for s in cs_meta.auto_banned_shot_ids]
-    all_ban = list(dict.fromkeys([*base_ban, *burned, *meme, *auto_ban]))
-    hard_ban = set(burned) | set(meme) | set(auto_ban)
+    all_ban = list(dict.fromkeys([*base_ban, *burned, *meme, *off_brand, *auto_ban]))
+    hard_ban = set(burned) | set(meme) | set(off_brand) | set(auto_ban)
 
     beats, fb_hero = _build_beats_from_merged(
         merged_raw,
@@ -1148,6 +1223,7 @@ def generate_viralls_script(
         banned_shot_ids=all_ban,
         burned_in_text_banned_ids=burned,
         off_topic_meme_banned_ids=meme,
+        off_topic_brand_banned_ids=off_brand,
         story_blueprint=bp,
         model=model_used,
         director_model_used=model_used,
@@ -1194,6 +1270,26 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
                 evidence_mode=b.evidence_mode,
             )
         )
+    story_txt = " ".join(
+        [
+            project.style.headline_text or "",
+            *(b.voice or "" for b in project.beats),
+        ]
+    )
+    det_off_brand = detect_off_brand_transcript_shots(project.source.shots, story_txt)
+    hard_ban = tuple(
+        dict.fromkeys(
+            [
+                *(s.upper() for s in project.script_meta.burned_in_text_banned_ids),
+                *(s.upper() for s in project.script_meta.off_topic_meme_banned_ids),
+                *(s.upper() for s in project.script_meta.off_topic_brand_banned_ids),
+                *det_off_brand,
+            ]
+        )
+    )
+    all_ban = tuple(
+        dict.fromkeys([*(s.upper() for s in project.source.banned_shot_ids), *hard_ban])
+    )
     return StoryPlan(
         slug=project.slug,
         headline_text=project.style.headline_text,
@@ -1202,8 +1298,8 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
         preset=project.style.target_duration_preset,
         blueprint=project.script_meta.story_blueprint,
         beats=tuple(specs),
-        banned_shot_ids=tuple(s.upper() for s in project.source.banned_shot_ids),
-        hard_banned_shot_ids=(),
+        banned_shot_ids=all_ban,
+        hard_banned_shot_ids=hard_ban,
         spoiler_shot_ids=(),
         director_model_used=project.script_meta.director_model_used or project.style.director_model,
     )

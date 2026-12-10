@@ -20,6 +20,7 @@ from hbt.viralls.director.blueprint import (
     validate_viral_blueprint,
 )
 from hbt.viralls.director.story_director import (
+    detect_off_brand_transcript_shots,
     generate_viralls_script,
     normalize_updated_beats,
     story_plan_from_project,
@@ -346,3 +347,114 @@ def test_generate_viralls_script_two_pass_and_frozen_story_plan(tmp_path: Path) 
     assert clamped[0].src_start == 0.0 and clamped[0].src_end == 16.0
     assert sum(1 for b in clamped if b.intensity == 5) == 2
     assert clamped[1].impact_fx == "freeze_red_callout"
+
+
+def test_off_topic_brand_banned_ids_propagate_to_hard_ban(tmp_path: Path) -> None:
+    src = _make_sample_video(tmp_path / "ferrari.mp4", duration=12.0)
+    shots = [
+        ShotInfo(
+            shot_id="S01",
+            start=0.0,
+            end=3.0,
+            mid=1.5,
+            source_transcript="Ferrari luôn nổi tiếng với thiết kế Pininfarina.",
+        ),
+        ShotInfo(
+            shot_id="S02",
+            start=3.0,
+            end=6.0,
+            mid=4.5,
+            source_transcript="Studio tạo nên những mẫu xe điện tương lai.",
+        ),
+        ShotInfo(
+            shot_id="S03",
+            start=6.0,
+            end=9.0,
+            mid=7.5,
+            source_transcript="Như mẫu xe điện VinFast VF 8 chạy ngoài đường.",
+        ),
+    ]
+    assert detect_off_brand_transcript_shots(shots, "Sự thật thiết kế Ferrari") == ["S02", "S03"]
+
+    pass1 = {
+        "headline_text": "SỰ THẬT THIẾT KẾ FERRARI",
+        "story_blueprint": {
+            "narrative_mode": "truth_decode",
+            "central_subject": "Ferrari",
+            "verified_facts": [{"id": "F1", "fact": "Ferrari tự thiết kế."}],
+            "real_truth_payoff": "Ferrari Styling Center.",
+            "closing_punch": "Độc lập hoàn toàn.",
+        },
+        "beats": [
+            {
+                "id": "b01",
+                "slot_type": "hook_bait",
+                "beat_role": "hook",
+                "voice": "Vì sao Ferrari thay đổi thiết kế?",
+                "visual_intent": "Ferrari",
+            },
+            {
+                "id": "b02",
+                "slot_type": "twist_reveal",
+                "beat_role": "twist",
+                "fact_ids": ["F1"],
+                "voice": "Ferrari lập trung tâm riêng.",
+                "visual_intent": "Ferrari",
+            },
+            {
+                "id": "b03",
+                "slot_type": "closing_payoff",
+                "beat_role": "payoff",
+                "voice": "Kỷ nguyên mới của Ferrari.",
+                "visual_intent": "Ferrari",
+            },
+        ],
+    }
+    pass2 = {
+        "off_topic_brand_banned_ids": ["S03"],
+        "beats": [
+            {"id": "b01", "shot_ids": ["S01"], "visual_source": "source_video"},
+            {"id": "b02", "shot_ids": ["S03"], "visual_source": "source_video"},
+            {"id": "b03", "shot_ids": ["S02"], "visual_source": "source_video"},
+        ],
+    }
+    calls: list[int] = []
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        payload = pass1 if len(calls) == 1 else pass2
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]},
+        )
+
+    res = generate_viralls_script(
+        src,
+        SourceMeta(url="https://youtube.com/watch?v=fer", duration_sec=12.0, shots=shots),
+        tone="myth_reveal",
+        narrative_mode="truth_decode",
+        validate_blueprint_retry=False,
+        contact_sheet_path=tmp_path / "cs.jpg",
+        api_key="AIzaSyTestKey123456789012345678901234",
+        transport=httpx.MockTransport(handler),
+    )
+    assert "S03" in res.off_topic_brand_banned_ids
+    assert "S02" in res.off_topic_brand_banned_ids
+    proj = VirallsProject(
+        slug="fer-ban",
+        source=SourceMeta(
+            url="https://youtube.com/watch?v=fer",
+            duration_sec=12.0,
+            shots=shots,
+            banned_shot_ids=res.banned_shot_ids,
+        ),
+        style=VirallsStyle(headline_text=res.headline_text, narrative_mode="truth_decode"),
+        script_meta=ScriptMeta(
+            story_blueprint=res.story_blueprint,
+            off_topic_brand_banned_ids=res.off_topic_brand_banned_ids,
+        ),
+        beats=res.beats,
+    )
+    sp = story_plan_from_project(proj)
+    assert "S03" in sp.hard_banned_shot_ids
+    assert "S02" in sp.hard_banned_shot_ids

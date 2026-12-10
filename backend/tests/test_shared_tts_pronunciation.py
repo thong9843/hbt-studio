@@ -11,7 +11,7 @@ from hbt.shared.tts_pronunciation import analyze_pronunciation, normalize_tts_te
     ("raw", "expected"),
     [
         ("Lamborghini", "lam bô ghi ni"),
-        ("Ferrari", "phê ra ri"),
+        ("Ferrari", "phê ra-ri"),
         ("Bugatti", "bu ga ti"),
         ("Koenigsegg", "cơ ních zếch"),
         ("Miswak", "mít goắc"),
@@ -45,3 +45,8 @@ def test_analyze_pronunciation_keeps_1_to_1_monotonic_token_map() -> None:
         assert hi <= len(res.spoken_syllables)
         prev_hi = hi
     assert prev_hi == len(res.spoken_syllables)
+
+    sc_res = analyze_pronunciation("Ferrari Styling Center")
+    assert sc_res.display_tokens[0] == "Ferrari"
+    assert sc_res.spoken_syllables[:3] == ("phê", "ra", "ri")
+    assert sc_res.token_map[0] == (0, 3)

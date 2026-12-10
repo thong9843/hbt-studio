@@ -325,6 +325,9 @@ class ScriptMeta(BaseModel):
     director_model_used: str = ""
     fallback_reason: str = ""
     story_blueprint: StoryBlueprint | None = None
+    burned_in_text_banned_ids: list[str] = Field(default_factory=list)
+    off_topic_meme_banned_ids: list[str] = Field(default_factory=list)
+    off_topic_brand_banned_ids: list[str] = Field(default_factory=list)
 
 
 class VirallsProject(BaseModel):
@@ -403,6 +406,7 @@ class VirallsScriptResult(BaseModel):
     banned_shot_ids: list[str] = Field(default_factory=list)
     burned_in_text_banned_ids: list[str] = Field(default_factory=list)
     off_topic_meme_banned_ids: list[str] = Field(default_factory=list)
+    off_topic_brand_banned_ids: list[str] = Field(default_factory=list)
     story_blueprint: StoryBlueprint | None = None
     model: str = VIRALLS_AI_MODEL
     director_model_used: str = ""

@@ -79,7 +79,7 @@ def _affine_crop_stage_rgb(
         (stage_w, stage_h),
         Image.Transform.AFFINE,
         (crop_w / float(stage_w), 0.0, x0, 0.0, crop_h / float(stage_h), y0),
-        resample=Image.Resampling.BICUBIC,
+        resample=Image.Resampling.BILINEAR,
     )
     try:
         return np.asarray(out, dtype=np.uint8).copy()
@@ -314,10 +314,14 @@ def _emit_subclip_frames(
             src_img.close()
         return (last_stage.copy() if last_stage is not None else prev_stage_rgb), last_scale
 
-    # Nhánh 2: Video nguồn có chuyển động thật -> cắt khít `<= src_end - 0.04` (0 bleed shot sau)
-    pad_k = min(1.10, 1280.0 / max(1, sw), 2160.0 / max(1, sh))
-    dec_w = max(320, int(round(sw * pad_k)) & ~1)
-    dec_h = max(240, int(round(sh * pad_k)) & ~1)
+    # Nhánh 2: Video nguồn có chuyển động thật -> passthrough nhanh 60fps, chỉ AFFINE khi FX/EOF
+    needs_camera_affine = beat.impact_fx in ("punch_zoom_shake", "slow_push_in")
+    if needs_camera_affine:
+        pad_k = min(1.10, 1280.0 / max(1, sw), 2160.0 / max(1, sh))
+        dec_w = max(320, int(round(sw * pad_k)) & ~1)
+        dec_h = max(240, int(round(sh * pad_k)) & ~1)
+    else:
+        dec_w, dec_h = sw, sh
     frame_bytes = dec_w * dec_h * 3
     clip_span = max(0.10, (sc.src_end - sc.src_start) - 0.04)
     dec_cmd = [
@@ -391,34 +395,38 @@ def _emit_subclip_frames(
                 cur_rgb = last_rgb
 
             u = cf / max(1.0, float(seg_frames - 1))
-            scale_v, pan_x, focus_xy = _resolve_subclip_camera(
-                sc,
-                beat,
-                u,
-                is_static=False,
-                continuous_from_prev=continuous_from_prev,
-                prev_end_scale=prev_end_scale,
-            )
-            # Nếu chạm EOF hoặc đang callout ngắn -> giữ camera AFFINE mượt (0 đứng hình)
-            if eof_start_cf is not None and not in_freeze:
-                eof_u = (cf - eof_start_cf) / max(1.0, float(seg_frames - eof_start_cf))
-                scale_v = max(
-                    scale_v, min(1.09, scale_v + 0.055 * (0.5 - 0.5 * math.cos(math.pi * eof_u)))
+            if needs_camera_affine or eof_start_cf is not None:
+                scale_v, pan_x, focus_xy = _resolve_subclip_camera(
+                    sc,
+                    beat,
+                    u,
+                    is_static=False,
+                    continuous_from_prev=continuous_from_prev,
+                    prev_end_scale=prev_end_scale,
                 )
-            last_scale = scale_v
+                if eof_start_cf is not None and not in_freeze:
+                    eof_u = (cf - eof_start_cf) / max(1.0, float(seg_frames - eof_start_cf))
+                    scale_v = max(
+                        scale_v,
+                        min(1.09, scale_v + 0.055 * (0.5 - 0.5 * math.cos(math.pi * eof_u))),
+                    )
+                last_scale = scale_v
 
-            cur_img = Image.fromarray(cur_rgb, mode="RGB")
-            try:
-                stage_arr = _affine_crop_stage_rgb(
-                    cur_img,
-                    stage_w=sw,
-                    stage_h=sh,
-                    focus_xy=focus_xy,
-                    scale=scale_v,
-                    pan_x_frac=pan_x,
-                )
-            finally:
-                cur_img.close()
+                cur_img = Image.fromarray(cur_rgb, mode="RGB")
+                try:
+                    stage_arr = _affine_crop_stage_rgb(
+                        cur_img,
+                        stage_w=sw,
+                        stage_h=sh,
+                        focus_xy=focus_xy,
+                        scale=scale_v,
+                        pan_x_frac=pan_x,
+                    )
+                finally:
+                    cur_img.close()
+            else:
+                last_scale = 1.0
+                stage_arr = cur_rgb
 
             if trans_len > 0 and cf < trans_len and prev_stage_rgb is not None:
                 stage_arr = apply_stage_transition(

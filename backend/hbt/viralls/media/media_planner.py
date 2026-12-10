@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -41,6 +42,55 @@ MOTION_CYCLE: tuple[str, ...] = (
     "smooth_pan_left",
 )
 _PRE_TWIST_SLOTS = frozenset({"hook_bait", "setup_misdirect", "tension_clue"})
+_PRIMARY_BRANDS = (
+    "Ferrari",
+    "Lamborghini",
+    "Bugatti",
+    "Porsche",
+    "McLaren",
+    "Koenigsegg",
+    "Pagani",
+    "Maserati",
+    "Aston Martin",
+)
+_MODEL_HINT_RE = re.compile(
+    r"(?i)\b(SF90(?:\s+Stradale)?|296\s+GTB|458(?:\s+Italia)?|488(?:\s+GTB)?|"
+    r"F8\s+Tributo|F40|F50|Enzo|LaFerrari|250\s+GTO?|Testarossa|Roma|Purosangue|"
+    r"Daytona|Pininfarina|Chiron|Veyron|Mistral|Tourbillon|Aventador|Huracan|Revuelto)\b"
+)
+_QUERY_NOISE_WORDS = frozenset(
+    {
+        "cinematic",
+        "dark",
+        "blur",
+        "fast",
+        "driving",
+        "street",
+        "lighting",
+        "modern",
+        "closeup",
+        "close",
+        "up",
+        "motion",
+        "speeding",
+        "away",
+        "highway",
+        "detail",
+        "lines",
+        "body",
+        "curves",
+        "normal",
+        "sketch",
+        "digital",
+        "tablet",
+        "wireframe",
+        "cad",
+        "blueprints",
+        "showroom",
+        "vintage",
+        "classic",
+    }
+)
 
 
 def compute_max_visual_cluster_hold_s(plan: MediaPlan) -> float:
@@ -304,6 +354,74 @@ def _pick_forward_shot(
     return candidates[0]
 
 
+def _build_wiki_query_candidates(
+    *,
+    entity: str,
+    query: str,
+    voice: str,
+    story_subject: str,
+    part_index: int = 0,
+) -> list[tuple[str, str]]:
+    """Tạo danh sách `(entity, query)` Wikimedia ưu tiên model nêu trong lời thoại."""
+    hay = f"{voice} {entity} {query} {story_subject}"
+    primary_brand = next((b for b in _PRIMARY_BRANDS if b.lower() in hay.lower()), "")
+    models = list(
+        dict.fromkeys(m.strip() for m in _MODEL_HINT_RE.findall(voice or "") if m.strip())
+    )
+    if not models:
+        models = list(
+            dict.fromkeys(
+                m.strip() for m in _MODEL_HINT_RE.findall(f"{entity} {query}") if m.strip()
+            )
+        )
+
+    model_cands: list[tuple[str, str]] = []
+    for mdl in models:
+        q_m = (
+            mdl
+            if (not primary_brand or primary_brand.lower() in mdl.lower())
+            else f"{primary_brand} {mdl}"
+        )
+        model_cands.append((q_m, q_m))
+    if len(model_cands) > 1 and part_index > 0:
+        shift = part_index % len(model_cands)
+        model_cands = model_cands[shift:] + model_cands[:shift]
+
+    cands: list[tuple[str, str]] = list(model_cands)
+    raw_q = (query or entity or story_subject).strip()
+    raw_e = (entity or primary_brand or raw_q).strip()
+    if raw_q:
+        cands.append((raw_e, raw_q))
+
+    cleaned_toks = [
+        t
+        for t in re.split(r"[\s,]+", f"{entity} {query}")
+        if t.isascii() and t.isalnum() and t.lower() not in _QUERY_NOISE_WORDS
+    ]
+    if primary_brand and primary_brand.lower() not in [t.lower() for t in cleaned_toks]:
+        cleaned_toks.insert(0, primary_brand)
+    clean_q = " ".join(dict.fromkeys(cleaned_toks[:4])).strip()
+    if clean_q:
+        cands.append((primary_brand or clean_q, clean_q))
+
+    if primary_brand:
+        cands.extend(
+            [
+                (primary_brand, f"{primary_brand} supercar"),
+                (primary_brand, primary_brand),
+            ]
+        )
+
+    seen_q: set[str] = set()
+    uniq: list[tuple[str, str]] = []
+    for ent, qq in cands:
+        key = qq.lower().strip()
+        if key and key not in seen_q:
+            seen_q.add(key)
+            uniq.append((ent, qq))
+    return uniq
+
+
 def _resolve_wiki_fallback(
     *,
     beat_id: str,
@@ -316,38 +434,19 @@ def _resolve_wiki_fallback(
     used_wiki_urls: set[str],
     used_wiki_series: set[tuple[str, str]],
     transport: httpx.BaseTransport | None,
+    part_index: int = 0,
 ) -> tuple[Path, WikimediaCredit] | None:
-    eff_entity = (entity or story_subject).strip()
-    eff_query = (query or eff_entity or story_subject).strip()
-    if not eff_query:
-        return None
-    res = resolve_wikimedia_for_beat(
-        beat_id=beat_id,
-        entity=eff_entity,
-        query=eff_query,
+    for cand_ent, cand_q in _build_wiki_query_candidates(
+        entity=entity,
+        query=query,
         voice=voice,
         story_subject=story_subject,
-        cache_dir=wiki_cache_dir,
-        seen_hashes=seen_wiki_hashes,
-        used_urls=used_wiki_urls,
-        used_series=used_wiki_series,
-        transport=transport,
-    )
-    if res is not None:
-        return res
-
-    # Fallback thứ 2: rút thực thể/thương hiệu ASCII sạch từ `story_subject` nếu query quá cụ thể
-    ascii_tokens = [
-        t
-        for t in (story_subject or "").replace("-", " ").split()
-        if t.isascii() and t.isalnum() and t.lower() not in {"dark", "cinematic", "fast", "blur"}
-    ]
-    subj_q = " ".join(ascii_tokens[:3]).strip()
-    if subj_q and subj_q.lower() != eff_query.lower():
-        return resolve_wikimedia_for_beat(
+        part_index=part_index,
+    ):
+        res = resolve_wikimedia_for_beat(
             beat_id=beat_id,
-            entity=subj_q,
-            query=subj_q,
+            entity=cand_ent,
+            query=cand_q,
             voice=voice,
             story_subject=story_subject,
             cache_dir=wiki_cache_dir,
@@ -356,6 +455,8 @@ def _resolve_wiki_fallback(
             used_series=used_wiki_series,
             transport=transport,
         )
+        if res is not None:
+            return res
     return None
 
 
@@ -594,6 +695,7 @@ def build_media_plan(
                     used_wiki_urls=used_wiki_urls,
                     used_wiki_series=used_wiki_series,
                     transport=transport,
+                    part_index=p_i,
                 )
                 if wiki_res is not None:
                     dest_p, cred = wiki_res
@@ -634,6 +736,58 @@ def build_media_plan(
                 spoiler_banned=spoiler_for_beat,
                 allow_soft=False,
             )
+            # Nếu lời beat nêu đích danh model xe (vd SF90 Stradale / 296 GTB) mà shot xuôi
+            # chỉ là fallback không khớp preferred_shot_id -> lấy ảnh Wikimedia đúng model
+            want_exact_model_wiki = (
+                allow_online_assets
+                and bool(_MODEL_HINT_RE.search(sb.voice or ""))
+                and (
+                    sh is None
+                    or (
+                        sb.preferred_shot_id is not None
+                        and sh.shot_id.upper() != sb.preferred_shot_id.upper()
+                    )
+                )
+            )
+            if want_exact_model_wiki:
+                wiki_res = _resolve_wiki_fallback(
+                    beat_id=f"{sb.beat_id}_p{p_i + 1}_mdl",
+                    entity=sb.broll_entity_en,
+                    query=sb.broll_query or sb.visual_intent,
+                    voice=sb.voice,
+                    story_subject=story_subject,
+                    wiki_cache_dir=wiki_cache_dir,
+                    seen_wiki_hashes=seen_wiki_hashes,
+                    used_wiki_urls=used_wiki_urls,
+                    used_wiki_series=used_wiki_series,
+                    transport=transport,
+                    part_index=p_i,
+                )
+                if wiki_res is not None:
+                    dest_p, cred = wiki_res
+                    beat_credit = cred
+                    if cred.url not in credit_urls:
+                        credits.append(cred)
+                        credit_urls.add(cred.url)
+                    cid = f"WIKI_{dest_p.stem}"
+                    used_clusters.add(cid)
+                    prev_cluster_id = cid
+                    subclips.append(
+                        MediaSubClip(
+                            visual_source="wikimedia_photo",
+                            shot_id="",
+                            src_start=0.0,
+                            src_end=p_dur,
+                            speed_factor=1.0,
+                            image_path=str(dest_p),
+                            timeline_dur=p_dur,
+                            motion_style=motion,
+                            visual_cluster_id=cid,
+                            is_static_clip=True,
+                        )
+                    )
+                    continue
+
             if sh is not None:
                 su = sh.shot_id.upper()
                 cid = sh.visual_cluster_id or su
@@ -661,7 +815,7 @@ def build_media_plan(
                 )
                 continue
 
-            # Hết shot sạch xuôi chiều -> tự bù bằng Wikimedia dương tính trước
+            # Hết shot sạch khớp chủ thể -> tự bù bằng Wikimedia dương tính theo model trong voice
             if allow_online_assets:
                 wiki_res = _resolve_wiki_fallback(
                     beat_id=f"{sb.beat_id}_p{p_i + 1}_fb",
@@ -674,6 +828,7 @@ def build_media_plan(
                     used_wiki_urls=used_wiki_urls,
                     used_wiki_series=used_wiki_series,
                     transport=transport,
+                    part_index=p_i,
                 )
                 if wiki_res is not None:
                     dest_p, cred = wiki_res
@@ -700,49 +855,7 @@ def build_media_plan(
                     )
                     continue
 
-            # Thử lại soft_banned nhưng VẪN khóa 1 chiều xuôi & không trùng cụm cảnh
-            sh_soft = _pick_forward_shot(
-                shots,
-                src_cursor=src_cursor,
-                preferred_id=None,
-                remaining_subs_needed=remaining_subs,
-                allow_online_assets=allow_online_assets,
-                used_shot_ids=used_shot_ids,
-                used_clusters=used_clusters,
-                prev_cluster_id=prev_cluster_id,
-                hard_banned=hard_banned,
-                soft_banned=soft_banned,
-                spoiler_banned=spoiler_for_beat,
-                allow_soft=True,
-            )
-            if sh_soft is not None:
-                su = sh_soft.shot_id.upper()
-                cid = sh_soft.visual_cluster_id or su
-                used_shot_ids.add(su)
-                used_clusters.add(cid)
-                prev_cluster_id = cid
-                eff_s = max(src_cursor, sh_soft.start)
-                span = max(0.3, sh_soft.end - eff_s)
-                take, spd = _fit_shot_speed(span, p_dur)
-                eff_e = round(min(src_dur, eff_s + take), 3)
-                src_cursor = max(src_cursor, sh_soft.end)
-                subclips.append(
-                    MediaSubClip(
-                        visual_source="source_video",
-                        shot_id=sh_soft.shot_id,
-                        src_start=round(eff_s, 3),
-                        src_end=eff_e,
-                        speed_factor=spd,
-                        image_path=None,
-                        timeline_dur=p_dur,
-                        motion_style=motion,
-                        visual_cluster_id=cid,
-                        is_static_clip=static_map.get(su, span < 1.2),
-                    )
-                )
-                continue
-
-            # Dự phòng offline cuối cùng: cắt lát xuôi chưa từng dùng trên phần đuôi
+            # Dự phòng offline cuối cùng (TUYỆT ĐỐI không xả banned_shot_ids / hãng lạ):
             win_s = min(max(0.0, src_cursor), max(0.0, src_dur - 0.04))
             tail_avail = max(0.1, src_dur - win_s)
             take, spd = _fit_shot_speed(min(tail_avail, p_dur * MAX_SPEED), p_dur)

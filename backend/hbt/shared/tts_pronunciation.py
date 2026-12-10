@@ -103,7 +103,7 @@ _BRAND_PHONETIC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])250\s+gt(?![A-Za-z0-9À-ỹ])", re.I), "hai trăm năm mươi gờ tê"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])gt-?r(?![A-Za-z0-9À-ỹ])", re.I), "gờ tê e rờ"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])w-?16(?![A-Za-z0-9À-ỹ])", re.I), "vê kép mười sáu"),
-    (re.compile(r"(?<![A-Za-z0-9À-ỹ])ferrari(?![A-Za-z0-9À-ỹ])", re.I), "phê ra ri"),
+    (re.compile(r"(?<![A-Za-z0-9À-ỹ])ferrari(?![A-Za-z0-9À-ỹ])", re.I), "phê ra-ri"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])bugatti(?![A-Za-z0-9À-ỹ])", re.I), "bu ga ti"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])mistral(?![A-Za-z0-9À-ỹ])", re.I), "mít tờ ran"),
     (re.compile(r"(?<![A-Za-z0-9À-ỹ])chiron(?![A-Za-z0-9À-ỹ])", re.I), "si rông"),
@@ -273,7 +273,7 @@ def _convert_single_token_to_spoken(raw_tok: str) -> str:
 
 
 def _split_syllables_for_whisper(spoken_piece: str) -> list[str]:
-    clean = re.sub(r"[,.;:!?…\"“”'‘’()]+", " ", spoken_piece)
+    clean = re.sub(r"[-,.;:!?…\"“”'‘’()]+", " ", spoken_piece)
     return [tok for tok in clean.split() if tok]
 
 

@@ -229,7 +229,8 @@ def align_viralls_karaoke(
     if voice_full_wav.is_file():
         h.update(voice_full_wav.read_bytes())
     h.update("|".join(" ".join(d) for _, _, d, _, _ in speaking).encode("utf-8"))
-    h.update(b"|v6arch_phonetic_map")
+    h.update("|".join(" ".join(s) for _, _, _, s, _ in speaking).encode("utf-8"))
+    h.update(b"|v611_phonetic_map")
     cache_key = h.hexdigest()
 
     if cache_file.is_file():

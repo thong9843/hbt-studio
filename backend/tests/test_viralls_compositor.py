@@ -237,3 +237,62 @@ def test_affine_subpixel_camera_motion_and_uniform_transitions() -> None:
     )
     assert float(np.mean(first_9x16)) < 40.0
     assert float(np.mean(last_9x16)) > 210.0
+
+
+def test_dynamic_moving_footage_skips_per_frame_affine_crop(tmp_path: Path, monkeypatch) -> None:
+    from hbt.viralls.compositor import stream_renderer
+    from hbt.viralls.contracts import MediaBeatSpec, MediaPlan, MediaSubClip
+
+    src = _make_source_mp4(tmp_path / "dyn.mp4", width=360, height=640, dur=2.0)
+    lay = compute_layout_spec(width=360, height=640, frame_layout="smart_blur", src_aspect=9 / 16)
+    style = VirallsStyle(frame_layout="smart_blur", include_outro=False)
+    bd = bake_static_backdrop(style, lay, brand_dir=tmp_path / "no_brand", topic_text="Twist")
+
+    calls = [0]
+    orig_affine = stream_renderer._affine_crop_stage_rgb
+
+    def spy_affine(*args, **kwargs):
+        calls[0] += 1
+        return orig_affine(*args, **kwargs)
+
+    monkeypatch.setattr(stream_renderer, "_affine_crop_stage_rgb", spy_affine)
+    plan = MediaPlan(
+        source_path=src,
+        source_width=360,
+        source_height=640,
+        source_duration_sec=2.0,
+        total_duration_sec=1.0,
+        locked_source_video_only=True,
+        beats=(
+            MediaBeatSpec(
+                beat_id="b01",
+                beat_index=0,
+                slot_type="hook_bait",
+                beat_role="hook",
+                intensity=3,
+                timeline_start=0.0,
+                timeline_end=1.0,
+                duration_sec=1.0,
+                voice_dur_sec=0.8,
+                visual_source="source_video",
+                subclips=(
+                    MediaSubClip(
+                        visual_source="source_video",
+                        shot_id="S01_P1",
+                        src_start=0.0,
+                        src_end=1.2,
+                        speed_factor=1.0,
+                        image_path=None,
+                        timeline_dur=1.0,
+                        motion_style="smooth_push_in",
+                        visual_cluster_id="FWD_01",
+                        is_static_clip=False,
+                    ),
+                ),
+            ),
+        ),
+    )
+    out_mp4 = tmp_path / "out_dyn.mp4"
+    stream_renderer.stream_viralls_video(plan, style, out_mp4, layout=lay, backdrop=bd, fps=15)
+    assert out_mp4.is_file()
+    assert calls[0] == 0

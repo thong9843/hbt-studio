@@ -17,7 +17,14 @@ from hbt.viralls.media.wikimedia_filter import (
     normalize_wikimedia_series_key,
     resolve_wikimedia_for_beat,
 )
-from hbt.viralls.models import ShotInfo, SourceMeta, VirallsBeat, VirallsProject, VirallsStyle
+from hbt.viralls.models import (
+    ScriptMeta,
+    ShotInfo,
+    SourceMeta,
+    VirallsBeat,
+    VirallsProject,
+    VirallsStyle,
+)
 
 
 def _make_video(path: Path, *, width: int = 360, height: int = 640, duration: float = 12.0) -> Path:
@@ -402,3 +409,92 @@ def test_twist_forward_5_slots_block_early_spoiler_and_tail_rewind(tmp_path: Pat
     # Ô 1–2 không vượt 40% (9.6s), Ô 5 nằm ở đoạn kết >= 18.0s (không tua ngược về giữa)
     assert plan.beats[1].subclips[-1].src_end <= 24.0 * 0.40 + 0.05
     assert plan.beats[4].subclips[0].src_start >= 24.0 * 0.78
+
+
+def test_banned_off_brand_tail_routes_to_exact_model_wikimedia(tmp_path: Path) -> None:
+    src = _make_video(tmp_path / "fer169.mp4", width=640, height=360, duration=8.0)
+    shots = [
+        ShotInfo(shot_id="S01", start=0.0, end=2.5, mid=1.25, visual_cluster_id="C1"),
+        ShotInfo(
+            shot_id="S02",
+            start=2.5,
+            end=5.5,
+            mid=4.0,
+            visual_cluster_id="C2",
+            source_transcript="Như mẫu xe điện VinFast VF 8 trên đường phố.",
+        ),
+    ]
+    proj = VirallsProject(
+        slug="fer-wiki-fb",
+        source=SourceMeta(
+            url="https://youtube.com/watch?v=fer",
+            duration_sec=8.0,
+            shots=shots,
+            banned_shot_ids=["S02"],
+        ),
+        style=VirallsStyle(narrative_mode="truth_decode", target_duration_preset="short_30s"),
+        script_meta=ScriptMeta(off_topic_brand_banned_ids=["S02"]),
+        beats=[
+            VirallsBeat(
+                id="b01",
+                slot_type="hook_bait",
+                beat_role="hook",
+                shot_ids=["S01"],
+                src_start=0.0,
+                src_end=2.5,
+                voice="Siêu xe Ferrari kinh điển.",
+            ),
+            VirallsBeat(
+                id="b02",
+                slot_type="closing_payoff",
+                beat_role="payoff",
+                shot_ids=["S02"],
+                src_start=2.5,
+                src_end=5.5,
+                voice="Mẫu Ferrari SF90 Stradale ra đời hoàn toàn từ nội bộ.",
+                broll_entity_en="ferrari showroom modern",
+                broll_query="ferrari supercar showroom",
+            ),
+        ],
+    )
+    img_bytes = _make_photo_bytes()
+    seen_queries: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "commons.wikimedia.org" in str(req.url):
+            seen_queries.append(str(req.url))
+            pages = {
+                "1": {
+                    "title": "File:Ferrari SF90 Stradale 2020.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://upload.example.org/sf90_real.jpg",
+                            "mime": "image/jpeg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:SF90",
+                            "width": 1200,
+                            "height": 800,
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "CC BY 4.0"},
+                                "Artist": {"value": "AutoSpot"},
+                            },
+                        }
+                    ],
+                }
+            }
+            return httpx.Response(200, json={"query": {"pages": pages}})
+        return httpx.Response(200, content=img_bytes)
+
+    sp = story_plan_from_project(proj)
+    plan = build_media_plan(
+        sp,
+        proj,
+        src,
+        voice_durations={"b01": 1.8, "b02": 2.0},
+        library_dir=tmp_path / "lib",
+        allow_online_assets=True,
+        transport=httpx.MockTransport(handler),
+    )
+    used_shots = [sc.shot_id for mb in plan.beats for sc in mb.subclips if sc.shot_id]
+    assert "S02" not in used_shots
+    assert plan.beats[1].subclips[0].visual_source == "wikimedia_photo"
+    assert any("SF90" in q for q in seen_queries)

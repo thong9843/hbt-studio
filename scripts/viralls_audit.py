@@ -399,13 +399,14 @@ def _prepare_project_for_case(
     fresh_ingest: bool = False,
 ) -> tuple[VirallsProject, Path]:
     cfg = AUDIT_CASES[case_name]
-    slug = f"_v61_{case_name}"
+    slug = f"_v611_{case_name}"
     pdir = ws / "viralls" / slug
     (pdir / "build").mkdir(parents=True, exist_ok=True)
     cache_src_dir = next(
         (
             d
             for d in (
+                ws / "viralls" / f"_v61_{case_name}",
                 ws / "viralls" / f"_v6_{case_name}",
                 ws / "viralls" / f"_v552_{case_name}",
                 ws / "viralls" / f"_v551_{case_name}",
@@ -473,6 +474,7 @@ def _prepare_project_for_case(
             fallback_reason=script_res.fallback_reason,
             burned_in_text_banned_ids=script_res.burned_in_text_banned_ids,
             off_topic_meme_banned_ids=script_res.off_topic_meme_banned_ids,
+            off_topic_brand_banned_ids=script_res.off_topic_brand_banned_ids,
             story_blueprint=script_res.story_blueprint,
         ),
         thumbnail=script_res.thumbnail
@@ -517,7 +519,7 @@ def run_single_audit(
         )
         final_src = res.output_path
 
-    out_mp4 = audit_dir / f"v61_{case_name}_final.mp4"
+    out_mp4 = audit_dir / f"v611_{case_name}_final.mp4"
     if final_src.resolve() != out_mp4.resolve():
         shutil.copy2(final_src, out_mp4)
 
@@ -544,7 +546,7 @@ def run_single_audit(
         streams["video_dur_s"],
         proj,
         res,
-        audit_dir / f"v61_{case_name}_audit_grid.png",
+        audit_dir / f"v611_{case_name}_audit_grid.png",
         is_full_bleed=bool(is_vert),
     )
     sr = tuple(geom["stage_rect"] or (0, 0, 1080, 1920))
@@ -572,7 +574,7 @@ def run_single_audit(
     report = {
         "case": case_name,
         "mp4_path": str(out_mp4),
-        "grid_path": str(audit_dir / f"v61_{case_name}_audit_grid.png"),
+        "grid_path": str(audit_dir / f"v611_{case_name}_audit_grid.png"),
         "geometry": geom,
         "continuity": {
             "monotonic_timeline_violations": res.monotonic_timeline_violations
@@ -692,7 +694,7 @@ def run_single_audit(
     }
     report["checks"] = checks
     report["all_pass"] = all(checks.values())
-    (audit_dir / f"v61_{case_name}_report.json").write_text(
+    (audit_dir / f"v611_{case_name}_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return report
@@ -700,7 +702,7 @@ def run_single_audit(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="HBT Studio Viralls V6.1 Unified Audit"
+        description="HBT Studio Viralls V6.1.1 Unified Audit"
     )
     parser.add_argument("--only", choices=("ferrari", "twist"), default=None)
     parser.add_argument("--project", default=None)
@@ -717,7 +719,7 @@ def main() -> int:
         )
         failed = [k for k, v in rep["checks"].items() if not v]
         print(
-            f"[V6.1-AUDIT:{cname}] all_pass={rep['all_pass']} failed={failed} "
+            f"[V6.1.1-AUDIT:{cname}] all_pass={rep['all_pass']} failed={failed} "
             f"wall={rep['performance_mp4']['render_wall_s']}s "
             f"fps={rep['performance_mp4']['render_fps']}"
         )
