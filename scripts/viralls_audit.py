@@ -1,4 +1,4 @@
-"""Cổng kiểm chuẩn duy nhất V6 cho Viralls: đo thật 6 nhóm tiêu chí & xuất grid kiểm mắt."""
+"""Cổng kiểm chuẩn duy nhất V6.1 cho Viralls: đo thật 21 chỉ số V6 + 4 chỉ số dòng chảy V6.1."""
 
 from __future__ import annotations
 
@@ -32,7 +32,11 @@ from hbt.viralls.director.blueprint import (
     validate_viral_blueprint,
 )
 from hbt.viralls.director.ingest import ingest_source
-from hbt.viralls.director.story_director import generate_viralls_script
+from hbt.viralls.director.story_director import (
+    compute_tile_dhash64,
+    dhash_hamming,
+    generate_viralls_script,
+)
 from hbt.viralls.models import (
     ScriptMeta,
     ThumbnailConfig,
@@ -74,7 +78,11 @@ def _probe_streams(mp4: Path) -> dict[str, Any]:
         str(mp4),
     ]
     pr = subprocess.run(
-        cmd, capture_output=True, text=True, check=True, creationflags=WINDOWS_LOW_PRIO_FLAGS
+        cmd,
+        capture_output=True,
+        text=True,
+        check=True,
+        creationflags=WINDOWS_LOW_PRIO_FLAGS,
     )
     data = json.loads(pr.stdout or "{}")
     streams = data.get("streams") or []
@@ -95,7 +103,9 @@ def _probe_streams(mp4: Path) -> dict[str, Any]:
     }
 
 
-def _extract_frame_rgb(mp4: Path, t_sec: float, w: int = 1080, h: int = 1920) -> np.ndarray | None:
+def _extract_frame_rgb(
+    mp4: Path, t_sec: float, w: int = 1080, h: int = 1920
+) -> np.ndarray | None:
     cmd = [
         ffmpeg_exe(),
         "-hide_banner",
@@ -126,6 +136,104 @@ def _extract_frame_rgb(mp4: Path, t_sec: float, w: int = 1080, h: int = 1920) ->
     if pr.returncode != 0 or len(pr.stdout) < exp:
         return None
     return np.frombuffer(pr.stdout[:exp], dtype=np.uint8).reshape((h, w, 3)).copy()
+
+
+def _rgb_hist16_norm(arr: np.ndarray) -> np.ndarray:
+    hist = np.concatenate(
+        [np.histogram(arr[:, :, c], bins=16, range=(0, 256))[0] for c in range(3)]
+    ).astype(np.float64)
+    hist = hist - hist.mean()
+    norm = float(np.linalg.norm(hist))
+    return hist / norm if norm > 1e-9 else hist
+
+
+def measure_mp4_continuity_metrics(
+    mp4: Path, stage_rect: tuple[int, int, int, int]
+) -> dict[str, Any]:
+    """Đo trực tiếp trên `.mp4` thật: lặp cảnh (0.5s sample, cách >= 3.0s) & đứng hình (0.25s step)."""
+    sx, sy, sw, sh = stage_rect
+    w, h = 160, 160
+    cmd = [
+        ffmpeg_exe(),
+        "-hide_banner",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        str(mp4),
+        "-vf",
+        f"fps=4,crop={sw}:{sh}:{sx}:{sy},scale={w}:{h}:flags=bilinear",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-",
+    ]
+    pr = subprocess.run(
+        cmd,
+        capture_output=True,
+        timeout=30.0,
+        creationflags=WINDOWS_LOW_PRIO_FLAGS,
+        check=True,
+    )
+    fb = w * h * 3
+    n = len(pr.stdout) // fb
+    if n < 2:
+        return {
+            "mp4_visual_repeat_events": 0,
+            "max_static_freeze_s": 0.0,
+            "repeat_samples": [],
+            "min_frame_diff": 0.0,
+        }
+    frames = np.frombuffer(pr.stdout[: n * fb], dtype=np.uint8).reshape((n, h, w, 3))
+    row_std = np.mean(np.std(frames[::2].astype(np.float32), axis=0), axis=(1, 2))
+    active = np.where(row_std > 6.0)[0]
+    y0, y1 = (int(active[0]), int(active[-1]) + 1) if len(active) >= 32 else (0, h)
+
+    diffs = [
+        float(
+            np.mean(
+                np.abs(
+                    frames[k, y0:y1].astype(np.float32)
+                    - frames[k - 1, y0:y1].astype(np.float32)
+                )
+            )
+        )
+        for k in range(1, n)
+    ]
+    cur_run = max_run = 0
+    for d in diffs:
+        if d < 0.6:
+            cur_run += 1
+            max_run = max(max_run, cur_run)
+        else:
+            cur_run = 0
+
+    f05 = frames[::2, y0:y1]
+    feats: list[tuple[float, int, np.ndarray]] = []
+    for i, f in enumerate(f05):
+        im = Image.fromarray(f, mode="RGB")
+        try:
+            dh = compute_tile_dhash64(im)
+        finally:
+            im.close()
+        feats.append((round(i * 0.5, 2), dh, _rgb_hist16_norm(f)))
+
+    reps: list[tuple[float, float, int, float]] = []
+    for i in range(len(feats)):
+        for j in range(i + 6, len(feats)):
+            hd = dhash_hamming(feats[i][1], feats[j][1])
+            hc = float(np.dot(feats[i][2], feats[j][2]))
+            if hd <= 8 and hc >= 0.92:
+                reps.append((feats[i][0], feats[j][0], hd, round(hc, 3)))
+
+    return {
+        "mp4_visual_repeat_events": len(reps),
+        "max_static_freeze_s": round(max_run * 0.25, 3),
+        "repeat_samples": reps[:10],
+        "min_frame_diff": round(min(diffs), 3) if diffs else 0.0,
+    }
 
 
 def _measure_pcm_delta_db(build_dir: Path) -> float | None:
@@ -200,7 +308,9 @@ def _measure_geometry_and_grid(
             y_lo = max(0, layout.headline_y - 6)
             y_hi = max(y_lo + 10, stage_y0 - 26)
             band = rgb[y_lo:y_hi, 80:1000]
-            bright = (band[:, :, 0] > 180) & (band[:, :, 1] > 170) & (band[:, :, 2] > 70)
+            bright = (
+                (band[:, :, 0] > 180) & (band[:, :, 1] > 170) & (band[:, :, 2] > 70)
+            )
             row_cxs: list[float] = []
             for r in range(bright.shape[0]):
                 cols = np.flatnonzero(bright[r])
@@ -229,9 +339,8 @@ def _measure_geometry_and_grid(
         else:
             band = rgb[ky_lo:ky_hi, layout.text_left : layout.text_right]
             gold_or_white = (
-                ((band[:, :, 0] > 235) & (band[:, :, 1] > 235) & (band[:, :, 2] > 235))
-                | ((band[:, :, 0] > 225) & (band[:, :, 1] > 180) & (band[:, :, 2] < 130))
-            )
+                (band[:, :, 0] > 235) & (band[:, :, 1] > 235) & (band[:, :, 2] > 235)
+            ) | ((band[:, :, 0] > 225) & (band[:, :, 1] > 180) & (band[:, :, 2] < 130))
             _ys, xs = np.where(gold_or_white)
             if len(xs) >= 35:
                 x_min = layout.text_left + int(xs.min())
@@ -242,8 +351,14 @@ def _measure_geometry_and_grid(
 
         if not layout.is_full_bleed and backdrop_arr is not None:
             margin_diff = float(
-                np.mean(np.abs(rgb[stage_y0 : stage_y0 + 10, 0:20].astype(np.float32)
-                               - backdrop_arr[stage_y0 : stage_y0 + 10, 0:20].astype(np.float32)))
+                np.mean(
+                    np.abs(
+                        rgb[stage_y0 : stage_y0 + 10, 0:20].astype(np.float32)
+                        - backdrop_arr[stage_y0 : stage_y0 + 10, 0:20].astype(
+                            np.float32
+                        )
+                    )
+                )
             )
             if margin_diff > 12.0:
                 layout_jumps += 1
@@ -267,7 +382,9 @@ def _measure_geometry_and_grid(
 
     return {
         "has_headline": bool(lay_d.get("has_headline")),
-        "cx_headline_px": round(float(np.median(headline_cxs)), 2) if headline_cxs else None,
+        "cx_headline_px": round(float(np.median(headline_cxs)), 2)
+        if headline_cxs
+        else None,
         "cx_karaoke_px": round(float(np.median(kar_cxs)), 2) if kar_cxs else 540.0,
         "karaoke_right_px": max(kar_rights) if kar_rights else None,
         "layout_jumps": layout_jumps,
@@ -282,13 +399,17 @@ def _prepare_project_for_case(
     fresh_ingest: bool = False,
 ) -> tuple[VirallsProject, Path]:
     cfg = AUDIT_CASES[case_name]
-    slug = f"_v6_{case_name}"
+    slug = f"_v61_{case_name}"
     pdir = ws / "viralls" / slug
     (pdir / "build").mkdir(parents=True, exist_ok=True)
     cache_src_dir = next(
         (
             d
-            for d in (ws / "viralls" / f"_v552_{case_name}", ws / "viralls" / f"_v551_{case_name}")
+            for d in (
+                ws / "viralls" / f"_v6_{case_name}",
+                ws / "viralls" / f"_v552_{case_name}",
+                ws / "viralls" / f"_v551_{case_name}",
+            )
             if (d / "build" / "source.mp4").is_file() and (d / "project.json").is_file()
         ),
         None,
@@ -354,7 +475,8 @@ def _prepare_project_for_case(
             off_topic_meme_banned_ids=script_res.off_topic_meme_banned_ids,
             story_blueprint=script_res.story_blueprint,
         ),
-        thumbnail=script_res.thumbnail or ThumbnailConfig(hook_text=script_res.thumbnail_hook),
+        thumbnail=script_res.thumbnail
+        or ThumbnailConfig(hook_text=script_res.thumbnail_hook),
         contact_sheet=script_res.contact_sheet,
         beats=script_res.beats,
         wikimedia_credits=script_res.wikimedia_credits,
@@ -395,7 +517,7 @@ def run_single_audit(
         )
         final_src = res.output_path
 
-    out_mp4 = audit_dir / f"v6_{case_name}_final.mp4"
+    out_mp4 = audit_dir / f"v61_{case_name}_final.mp4"
     if final_src.resolve() != out_mp4.resolve():
         shutil.copy2(final_src, out_mp4)
 
@@ -407,27 +529,36 @@ def run_single_audit(
         else None
     )
     pcm_delta = _measure_pcm_delta_db(pdir / "build")
-    eff_delta = pcm_delta if pcm_delta is not None else (res.bgm_to_voice_delta_db if res else None)
+    eff_delta = (
+        pcm_delta
+        if pcm_delta is not None
+        else (res.bgm_to_voice_delta_db if res else None)
+    )
 
     expect_vert = bool(AUDIT_CASES.get(case_name, {}).get("expect_vertical", False))
     is_vert = (
-        res.layout_spec_summary.get("is_full_bleed", False)
-        if res
-        else expect_vert
+        res.layout_spec_summary.get("is_full_bleed", False) if res else expect_vert
     )
     geom = _measure_geometry_and_grid(
         out_mp4,
         streams["video_dur_s"],
         proj,
         res,
-        audit_dir / f"v6_{case_name}_audit_grid.png",
+        audit_dir / f"v61_{case_name}_audit_grid.png",
         is_full_bleed=bool(is_vert),
+    )
+    sr = tuple(geom["stage_rect"] or (0, 0, 1080, 1920))
+    cont = measure_mp4_continuity_metrics(
+        out_mp4, (int(sr[0]), int(sr[1]), int(sr[2]), int(sr[3]))
     )
 
     raw_dict = proj.model_dump()
-    raw_dict["story_blueprint"] = (raw_dict.get("script_meta") or {}).get("story_blueprint")
+    raw_dict["story_blueprint"] = (raw_dict.get("script_meta") or {}).get(
+        "story_blueprint"
+    )
     raw_dict["beats"] = [
-        {**b, "beat_role": b.get("beat_role", "build")} for b in (raw_dict.get("beats") or [])
+        {**b, "beat_role": b.get("beat_role", "build")}
+        for b in (raw_dict.get("beats") or [])
     ]
     bp_chk = validate_viral_blueprint(
         raw_dict,
@@ -441,11 +572,23 @@ def run_single_audit(
     report = {
         "case": case_name,
         "mp4_path": str(out_mp4),
-        "grid_path": str(audit_dir / f"v6_{case_name}_audit_grid.png"),
+        "grid_path": str(audit_dir / f"v61_{case_name}_audit_grid.png"),
         "geometry": geom,
+        "continuity": {
+            "monotonic_timeline_violations": res.monotonic_timeline_violations
+            if res
+            else 0,
+            "mp4_visual_repeat_events": cont["mp4_visual_repeat_events"],
+            "zoom_snapback_events": res.zoom_snapback_events if res else 0,
+            "max_static_freeze_s": cont["max_static_freeze_s"],
+            "repeat_samples": cont["repeat_samples"],
+            "min_frame_diff": cont["min_frame_diff"],
+        },
         "media": {
             "repeated_shot_ids": len(res.repeated_shot_ids) if res else 0,
-            "repeated_visual_cluster_beats": len(res.repeated_visual_cluster_beats) if res else 0,
+            "repeated_visual_cluster_beats": len(res.repeated_visual_cluster_beats)
+            if res
+            else 0,
             "max_visual_cluster_hold_s": res.max_visual_cluster_hold_s if res else 0.0,
             "wikimedia_broll_beats": res.wikimedia_broll_beats if res else 0,
             "foreign_brand_broll_used": res.foreign_brand_broll_used if res else 0,
@@ -499,11 +642,18 @@ def run_single_audit(
         "geom_no_jumps": geom["layout_jumps"] == 0,
         "media_no_repeat_shot": report["media"]["repeated_shot_ids"] == 0,
         "media_max_hold_4_5s": report["media"]["max_visual_cluster_hold_s"] <= 4.5,
+        "media_max_hold_3_5s": report["media"]["max_visual_cluster_hold_s"] <= 3.5,
         "media_no_wiki_on_twist": (
             True if not expect_vert else report["media"]["wikimedia_broll_beats"] == 0
         ),
         "media_no_foreign_brand": report["media"]["foreign_brand_broll_used"] == 0,
         "media_no_consec_motion": report["media"]["consecutive_same_motion"] == 0,
+        "v61_monotonic_timeline": report["continuity"]["monotonic_timeline_violations"]
+        == 0,
+        "v61_no_mp4_visual_repeat": report["continuity"]["mp4_visual_repeat_events"]
+        == 0,
+        "v61_no_zoom_snapback": report["continuity"]["zoom_snapback_events"] == 0,
+        "v61_no_static_freeze": report["continuity"]["max_static_freeze_s"] <= 0.8,
         "audio_delta_db": (
             eff_delta is not None and -16.0 <= float(eff_delta) <= -12.0
         ),
@@ -524,7 +674,8 @@ def run_single_audit(
         "narration_valid": (
             streams["video_dur_s"] >= 12.0
             and not any(
-                b.voice.strip().lower().startswith(("giọng ", "tông giọng ")) for b in proj.beats
+                b.voice.strip().lower().startswith(("giọng ", "tông giọng "))
+                for b in proj.beats
             )
         ),
         "mp4_spec": (
@@ -541,14 +692,16 @@ def run_single_audit(
     }
     report["checks"] = checks
     report["all_pass"] = all(checks.values())
-    (audit_dir / f"v6_{case_name}_report.json").write_text(
+    (audit_dir / f"v61_{case_name}_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return report
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="HBT Studio Viralls V6 Unified Audit")
+    parser = argparse.ArgumentParser(
+        description="HBT Studio Viralls V6.1 Unified Audit"
+    )
     parser.add_argument("--only", choices=("ferrari", "twist"), default=None)
     parser.add_argument("--project", default=None)
     parser.add_argument("--fresh-ingest", action="store_true")
@@ -564,7 +717,7 @@ def main() -> int:
         )
         failed = [k for k, v in rep["checks"].items() if not v]
         print(
-            f"[V6-AUDIT:{cname}] all_pass={rep['all_pass']} failed={failed} "
+            f"[V6.1-AUDIT:{cname}] all_pass={rep['all_pass']} failed={failed} "
             f"wall={rep['performance_mp4']['render_wall_s']}s "
             f"fps={rep['performance_mp4']['render_fps']}"
         )

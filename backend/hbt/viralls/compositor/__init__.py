@@ -13,6 +13,13 @@ from hbt.viralls.compositor.layout_spec import (
     compute_layout_spec,
 )
 from hbt.viralls.compositor.stream_renderer import stream_viralls_video
+from hbt.viralls.compositor.transitions import (
+    TRANSITION_9X16_SEC,
+    TRANSITION_16X9_SEC,
+    apply_stage_transition,
+    cubic_ease_in_out,
+    transition_frame_count,
+)
 
 __all__ = [
     "CANVAS_H",
@@ -21,10 +28,15 @@ __all__ = [
     "TEXT_LEFT",
     "TEXT_MAX_W",
     "TEXT_RIGHT",
+    "TRANSITION_9X16_SEC",
+    "TRANSITION_16X9_SEC",
     "BakedBackdrop",
     "KaraokePillCache",
     "LayoutSpec",
+    "apply_stage_transition",
     "bake_static_backdrop",
     "compute_layout_spec",
+    "cubic_ease_in_out",
     "stream_viralls_video",
+    "transition_frame_count",
 ]

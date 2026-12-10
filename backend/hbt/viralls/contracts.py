@@ -73,7 +73,7 @@ class StoryPlan:
 
 @dataclass(frozen=True)
 class MediaSubClip:
-    """Một phân đoạn hình ảnh độc lập trong 1 beat (tối đa 4.5s/cụm)."""
+    """Một phân đoạn hình ảnh độc lập trong 1 beat (tối đa 3.5s/cụm)."""
 
     visual_source: VisualSource
     shot_id: str
@@ -84,6 +84,7 @@ class MediaSubClip:
     timeline_dur: float
     motion_style: str
     visual_cluster_id: str
+    is_static_clip: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,8 @@ class MediaPlan:
     repeated_visual_cluster_beats: tuple[str, ...] = ()
     consecutive_same_motion: int = 0
     foreign_brand_broll_used: int = 0
+    monotonic_timeline_violations: int = 0
+    zoom_snapback_events: int = 0
 
 
 @dataclass(frozen=True)
@@ -237,6 +240,8 @@ class VirallsRenderResult(BaseModel):
     repeated_visual_cluster_beats: list[str] = Field(default_factory=list)
     consecutive_same_motion: int = 0
     foreign_brand_broll_used: int = 0
+    monotonic_timeline_violations: int = 0
+    zoom_snapback_events: int = 0
     layout_spec_summary: dict[str, Any] = Field(default_factory=dict)
     render_wall_s: float = 0.0
     render_fps: float = 0.0

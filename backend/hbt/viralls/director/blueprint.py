@@ -93,6 +93,61 @@ SLOT_ORDER: dict[ViralSlotType, int] = {
     "closing_payoff": 4,
 }
 
+_FORWARD_SLOT_RANGES: dict[ViralSlotType, tuple[float, float]] = {
+    "hook_bait": (0.00, 0.22),
+    "setup_misdirect": (0.22, 0.40),
+    "tension_clue": (0.42, 0.60),
+    "twist_reveal": (0.60, 0.80),
+    "closing_payoff": (0.80, 1.00),
+}
+
+
+def compute_forward_slot_windows(
+    slot_types: Sequence[ViralSlotType],
+    src_dur: float,
+    *,
+    narrative_mode: str = "",
+    weights: Sequence[float] | None = None,
+) -> list[tuple[float, float]]:
+    """Chia dòng thời gian gốc `[0, src_dur]` 1 chiều xuôi khớp 5 ô (chặn spoil trước Ô 4)."""
+    n = len(slot_types)
+    if n == 0:
+        return []
+    dur = max(0.5, float(src_dur))
+    w_list = [
+        max(0.1, float(weights[i])) if weights and i < len(weights) else 1.0 for i in range(n)
+    ]
+
+    if narrative_mode == "plot_twist_misdirect" and dur >= 8.0:
+        by_slot: dict[ViralSlotType, list[int]] = {}
+        for idx, sl in enumerate(slot_types):
+            by_slot.setdefault(sl, []).append(idx)
+        windows: list[tuple[float, float]] = [(0.0, dur)] * n
+        for sl, idxs in by_slot.items():
+            lo_r, hi_r = _FORWARD_SLOT_RANGES.get(sl, (0.0, 1.0))
+            lo_s, hi_s = round(lo_r * dur, 3), round(hi_r * dur, 3)
+            tot_w = sum(w_list[i] for i in idxs) or float(len(idxs))
+            cur = lo_s
+            for pos, idx in enumerate(idxs):
+                end = (
+                    hi_s
+                    if pos == len(idxs) - 1
+                    else round(cur + (hi_s - lo_s) * (w_list[idx] / tot_w), 3)
+                )
+                windows[idx] = (cur, max(cur + 0.1, end))
+                cur = windows[idx][1]
+        return windows
+
+    tot_w = sum(w_list) or float(n)
+    out: list[tuple[float, float]] = []
+    cur = 0.0
+    for i in range(n):
+        end = dur if i == n - 1 else round(cur + dur * (w_list[i] / tot_w), 3)
+        out.append((round(cur, 3), round(max(cur + 0.1, end), 3)))
+        cur = out[-1][1]
+    return out
+
+
 _EMPTY_MORALIZING_RE = re.compile(
     r"(?i)(?:cú\s+ngã\s+đau\s+đớn|không\s+hề\s+bất\s+bại|không\s+ai\s+bất\s+bại|"
     r"bài\s+học\s+đắt\s+giá|giáng\s+đòn\s+mạnh\s+vào\s+uy\s+tín|nhìn\s+lại\s+toàn\s+bộ\s+sự\s+việc|"

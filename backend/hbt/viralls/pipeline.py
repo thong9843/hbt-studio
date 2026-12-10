@@ -244,8 +244,8 @@ def render_viralls(
     voice_durs = {bid: dur for bid, (_p, dur) in tts_res.items()}
     voice_wavs = {bid: wp for bid, (wp, _d) in tts_res.items()}
 
-    # Tầng 2: MediaPlanner -> MediaPlan bất biến (source_video, Wikimedia, split <= 4.5s)
-    _emit(22.0, "Media", "Đang khóa MediaPlan & chia sub-clip <= 4.5s...")
+    # Tầng 2: MediaPlanner -> MediaPlan bất biến (source_video, Wikimedia, split <= 3.5s)
+    _emit(22.0, "Media", "Đang khóa MediaPlan xuôi chiều & chia sub-clip <= 3.5s...")
     media_plan = build_media_plan(
         story_plan,
         project,
@@ -409,6 +409,8 @@ def render_viralls(
         repeated_visual_cluster_beats=list(media_plan.repeated_visual_cluster_beats),
         consecutive_same_motion=media_plan.consecutive_same_motion,
         foreign_brand_broll_used=media_plan.foreign_brand_broll_used,
+        monotonic_timeline_violations=media_plan.monotonic_timeline_violations,
+        zoom_snapback_events=media_plan.zoom_snapback_events,
         layout_spec_summary=layout.summary(),
         render_wall_s=manifest.render_wall_s,
         render_fps=manifest.render_fps,

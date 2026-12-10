@@ -1,28 +1,45 @@
-"""Tầng 2 — MediaPlanner bất biến: 1 nơi duy nhất khóa `source_video`, chia <= 4.5s & chống lặp."""
+"""Tầng 2 — MediaPlanner bất biến V6.1: khóa dòng chảy 1 chiều xuôi, cụm toàn cục & <= 3.5s."""
 
 from __future__ import annotations
 
 import math
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
 import httpx
+import numpy as np
+from PIL import Image
 
-from hbt.shared.ffmpeg_utils import probe_media_info
+from hbt.pipeline.ffutil import ffmpeg_exe
+from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS, probe_media_info
 from hbt.viralls.contracts import (
     MediaBeatSpec,
     MediaPlan,
     MediaSubClip,
     StoryPlan,
 )
-from hbt.viralls.director.blueprint import should_lock_source_video_only
+from hbt.viralls.director.blueprint import (
+    compute_forward_slot_windows,
+    should_lock_source_video_only,
+)
+from hbt.viralls.director.story_director import compute_tile_dhash64, dhash_hamming
 from hbt.viralls.media.wikimedia_filter import resolve_wikimedia_for_beat
 from hbt.viralls.models import ShotInfo, VirallsProject, WikimediaCredit
 
-MAX_VISUAL_CLUSTER_HOLD_S = 4.5
+MAX_VISUAL_CLUSTER_HOLD_S = 3.5
+SUBCLIP_SPLIT_THRESHOLD_S = 2.90
 MIN_SPEED = 0.75
 MAX_SPEED = 1.35
-MOTION_CYCLE: tuple[str, ...] = ("slow_push_in", "pan_right", "slow_pull_out", "pan_left")
+DHASH_CLUSTER_THRESHOLD = 14
+RGB_HIST_CORR_THRESHOLD = 0.86
+STATIC_CLIP_DIFF_THRESHOLD = 7.5
+MOTION_CYCLE: tuple[str, ...] = (
+    "smooth_push_in",
+    "smooth_pan_right",
+    "smooth_pull_out",
+    "smooth_pan_left",
+)
 _PRE_TWIST_SLOTS = frozenset({"hook_bait", "setup_misdirect", "tension_clue"})
 
 
@@ -45,6 +62,178 @@ def compute_max_visual_cluster_hold_s(plan: MediaPlan) -> float:
     return round(max(max_hold, cur_dur), 3)
 
 
+def count_monotonic_timeline_violations(plan: MediaPlan) -> int:
+    """Đếm số lần `source_video` tua ngược về đoạn đã chiếu (`src_start < prev_end - 0.05`)."""
+    violations = 0
+    prev_end: float | None = None
+    for beat in plan.beats:
+        for sc in beat.subclips:
+            if sc.visual_source != "source_video":
+                continue
+            if prev_end is not None and sc.src_start < prev_end - 0.05:
+                violations += 1
+            prev_end = sc.src_end if prev_end is None else max(prev_end, sc.src_end)
+    return violations
+
+
+def count_zoom_snapback_events(plan: MediaPlan) -> int:
+    """Đếm số cặp sub-clip liên tiếp dùng chung cụm cảnh hoặc chung nguồn ảnh/shot."""
+    events = 0
+    prev: MediaSubClip | None = None
+    for beat in plan.beats:
+        for sc in beat.subclips:
+            if prev is not None:
+                same_cluster = bool(
+                    sc.visual_cluster_id and sc.visual_cluster_id == prev.visual_cluster_id
+                )
+                same_shot = (
+                    sc.visual_source == "source_video"
+                    and prev.visual_source == "source_video"
+                    and bool(sc.shot_id)
+                    and sc.shot_id == prev.shot_id
+                )
+                same_img = (
+                    sc.visual_source == "wikimedia_photo"
+                    and prev.visual_source == "wikimedia_photo"
+                    and bool(sc.image_path)
+                    and sc.image_path == prev.image_path
+                )
+                if same_cluster or same_shot or same_img:
+                    events += 1
+            prev = sc
+    return events
+
+
+def _rgb_hist8_norm(arr: np.ndarray) -> np.ndarray:
+    hist = np.concatenate(
+        [np.histogram(arr[:, :, c], bins=8, range=(0, 256))[0] for c in range(3)]
+    ).astype(np.float64)
+    hist = hist - hist.mean()
+    norm = float(np.linalg.norm(hist))
+    return hist / norm if norm > 1e-9 else hist
+
+
+def _analyze_source_shots(
+    source_path: Path,
+    shots: Sequence[ShotInfo],
+    src_dur: float,
+) -> tuple[dict[str, str], dict[str, bool]]:
+    """Phân cụm toàn cục (`dHash <= 14` & `hist >= 0.50` hoặc `>= 0.86`) & đo `is_static_clip`."""
+    if not shots:
+        return {}, {}
+    ordered = sorted(shots, key=lambda s: (s.start, s.end))
+    clusters_out: dict[str, str] = {
+        s.shot_id.upper(): (s.visual_cluster_id or f"G{i + 1:02d}") for i, s in enumerate(ordered)
+    }
+    static_out: dict[str, bool] = {s.shot_id.upper(): ((s.end - s.start) < 1.2) for s in ordered}
+    if not source_path.is_file():
+        return clusters_out, static_out
+
+    sample_fps = min(4.0, max(1.0, 480.0 / max(1.0, src_dur)))
+    w, h = 96, 96
+    frame_bytes = w * h * 3
+    cmd = [
+        ffmpeg_exe(),
+        "-hide_banner",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        str(source_path),
+        "-vf",
+        f"fps={sample_fps:.3f},scale={w}:{h}:flags=bilinear",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-",
+    ]
+    try:
+        pr = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=25.0,
+            creationflags=WINDOWS_LOW_PRIO_FLAGS,
+            check=False,
+        )
+    except Exception:
+        return clusters_out, static_out
+
+    n_frames = len(pr.stdout) // frame_bytes
+    if pr.returncode != 0 or n_frames <= 0:
+        return clusters_out, static_out
+    frames = np.frombuffer(pr.stdout[: n_frames * frame_bytes], dtype=np.uint8).reshape(
+        (n_frames, h, w, 3)
+    )
+
+    def _frame_at(t: float) -> np.ndarray:
+        idx = min(n_frames - 1, max(0, int(round(max(0.0, t) * sample_fps))))
+        return frames[idx]
+
+    triples: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for sh in ordered:
+        span = max(0.05, sh.end - sh.start)
+        t0 = min(sh.end - 0.02, sh.start + 0.15 * span)
+        tm = min(sh.end, max(sh.start, sh.mid))
+        t1 = max(sh.start + 0.02, sh.start + 0.85 * span)
+        triples.append((_frame_at(t0), _frame_at(tm), _frame_at(t1)))
+
+    # Khử viền/banner tĩnh (nếu có trên clip 9:16) trước khi tính dHash & histogram
+    mid_stack = np.stack([t[1] for t in triples], axis=0).astype(np.float32)
+    row_std = np.mean(np.std(mid_stack, axis=0), axis=(1, 2))
+    active_rows = np.where(row_std > 6.0)[0]
+    y0, y1 = (int(active_rows[0]), int(active_rows[-1]) + 1) if len(active_rows) >= 24 else (0, h)
+
+    dhashes: list[int] = []
+    hists: list[np.ndarray] = []
+    for sh, (a0, am, a1) in zip(ordered, triples, strict=True):
+        r0 = a0[y0:y1].astype(np.float32)
+        rm_u8 = am[y0:y1]
+        rm = rm_u8.astype(np.float32)
+        r1 = a1[y0:y1].astype(np.float32)
+        mdiff = max(float(np.mean(np.abs(rm - r0))), float(np.mean(np.abs(r1 - rm))))
+        static_out[sh.shot_id.upper()] = (mdiff < STATIC_CLIP_DIFF_THRESHOLD) or (
+            (sh.end - sh.start) < 1.2
+        )
+        im_roi = Image.fromarray(rm_u8, mode="RGB")
+        try:
+            dhashes.append(compute_tile_dhash64(im_roi))
+        finally:
+            im_roi.close()
+        hists.append(_rgb_hist8_norm(rm_u8))
+
+    # Union-Find gộp mọi shot giống nhau về dHash hoặc tương quan histogram RGB
+    n_s = len(ordered)
+    parent = list(range(n_s))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(n_s):
+        for j in range(i + 1, n_s):
+            hd = dhash_hamming(dhashes[i], dhashes[j])
+            hc = float(np.dot(hists[i], hists[j]))
+            if (hd <= DHASH_CLUSTER_THRESHOLD and hc >= 0.50) or hc >= RGB_HIST_CORR_THRESHOLD:
+                ri, rj = _find(i), _find(j)
+                if ri != rj:
+                    if ri < rj:
+                        parent[rj] = ri
+                    else:
+                        parent[ri] = rj
+
+    root_to_cid: dict[int, str] = {}
+    for i, sh in enumerate(ordered):
+        root = _find(i)
+        if root not in root_to_cid:
+            root_to_cid[root] = f"G{len(root_to_cid) + 1:02d}"
+        clusters_out[sh.shot_id.upper()] = root_to_cid[root]
+    return clusters_out, static_out
+
+
 def _fit_shot_speed(shot_span: float, target_dur: float) -> tuple[float, float]:
     if target_dur <= 0.05:
         return min(shot_span, 0.5), 1.0
@@ -56,45 +245,6 @@ def _fit_shot_speed(shot_span: float, target_dur: float) -> tuple[float, float]:
     return shot_span, round(raw_spd, 4)
 
 
-def _pick_unused_shot(
-    shots: Sequence[ShotInfo],
-    *,
-    preferred_id: str | None,
-    used_shot_ids: set[str],
-    used_clusters: set[str],
-    hard_banned: set[str],
-    soft_banned: set[str],
-    spoiler_banned: set[str],
-) -> ShotInfo | None:
-    if preferred_id:
-        for sh in shots:
-            su = sh.shot_id.upper()
-            if (
-                su == preferred_id.upper()
-                and su not in used_shot_ids
-                and su not in hard_banned
-                and su not in spoiler_banned
-                and su not in soft_banned
-            ):
-                if not sh.visual_cluster_id or sh.visual_cluster_id not in used_clusters:
-                    return sh
-    for tier_allow_soft, tier_allow_cluster in ((False, False), (True, False), (True, True)):
-        for sh in shots:
-            su = sh.shot_id.upper()
-            if su in used_shot_ids or su in hard_banned or su in spoiler_banned:
-                continue
-            if not tier_allow_soft and su in soft_banned:
-                continue
-            if (
-                not tier_allow_cluster
-                and sh.visual_cluster_id
-                and sh.visual_cluster_id in used_clusters
-            ):
-                continue
-            return sh
-    return None
-
-
 def _next_motion(motion_seq: list[int], last_motion: list[str | None]) -> str:
     cand = MOTION_CYCLE[motion_seq[0] % len(MOTION_CYCLE)]
     if cand == last_motion[0]:
@@ -103,6 +253,110 @@ def _next_motion(motion_seq: list[int], last_motion: list[str | None]) -> str:
     motion_seq[0] += 1
     last_motion[0] = cand
     return cand
+
+
+def _pick_forward_shot(
+    shots: Sequence[ShotInfo],
+    *,
+    src_cursor: float,
+    preferred_id: str | None,
+    remaining_subs_needed: int,
+    allow_online_assets: bool,
+    used_shot_ids: set[str],
+    used_clusters: set[str],
+    prev_cluster_id: str | None,
+    hard_banned: set[str],
+    soft_banned: set[str],
+    spoiler_banned: set[str],
+    allow_soft: bool = False,
+) -> ShotInfo | None:
+    """Chọn shot 1 chiều xuôi (`start >= src_cursor - 0.05`), tuyệt đối không lặp cụm cảnh."""
+    candidates: list[ShotInfo] = []
+    for sh in shots:
+        su = sh.shot_id.upper()
+        cid = sh.visual_cluster_id or su
+        if sh.start < src_cursor - 0.05:
+            continue
+        if su in used_shot_ids or su in hard_banned or su in spoiler_banned:
+            continue
+        if not allow_soft and su in soft_banned:
+            continue
+        if cid in used_clusters or cid == prev_cluster_id:
+            continue
+        candidates.append(sh)
+
+    if not candidates:
+        return None
+
+    if preferred_id and not allow_soft:
+        pref_u = preferred_id.upper()
+        for idx, sh in enumerate(candidates):
+            if sh.shot_id.upper() != pref_u:
+                continue
+            rem_clusters = len(
+                {(c.visual_cluster_id or c.shot_id.upper()) for c in candidates[idx + 1 :]}
+            )
+            min_needed = max(0, remaining_subs_needed)
+            if rem_clusters >= min_needed:
+                return sh
+            break
+
+    return candidates[0]
+
+
+def _resolve_wiki_fallback(
+    *,
+    beat_id: str,
+    entity: str,
+    query: str,
+    voice: str,
+    story_subject: str,
+    wiki_cache_dir: Path,
+    seen_wiki_hashes: list[int],
+    used_wiki_urls: set[str],
+    used_wiki_series: set[tuple[str, str]],
+    transport: httpx.BaseTransport | None,
+) -> tuple[Path, WikimediaCredit] | None:
+    eff_entity = (entity or story_subject).strip()
+    eff_query = (query or eff_entity or story_subject).strip()
+    if not eff_query:
+        return None
+    res = resolve_wikimedia_for_beat(
+        beat_id=beat_id,
+        entity=eff_entity,
+        query=eff_query,
+        voice=voice,
+        story_subject=story_subject,
+        cache_dir=wiki_cache_dir,
+        seen_hashes=seen_wiki_hashes,
+        used_urls=used_wiki_urls,
+        used_series=used_wiki_series,
+        transport=transport,
+    )
+    if res is not None:
+        return res
+
+    # Fallback thứ 2: rút thực thể/thương hiệu ASCII sạch từ `story_subject` nếu query quá cụ thể
+    ascii_tokens = [
+        t
+        for t in (story_subject or "").replace("-", " ").split()
+        if t.isascii() and t.isalnum() and t.lower() not in {"dark", "cinematic", "fast", "blur"}
+    ]
+    subj_q = " ".join(ascii_tokens[:3]).strip()
+    if subj_q and subj_q.lower() != eff_query.lower():
+        return resolve_wikimedia_for_beat(
+            beat_id=beat_id,
+            entity=subj_q,
+            query=subj_q,
+            voice=voice,
+            story_subject=story_subject,
+            cache_dir=wiki_cache_dir,
+            seen_hashes=seen_wiki_hashes,
+            used_urls=used_wiki_urls,
+            used_series=used_wiki_series,
+            transport=transport,
+        )
+    return None
 
 
 def build_media_plan(
@@ -116,7 +370,7 @@ def build_media_plan(
     max_duration_sec: float | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> MediaPlan:
-    """Lập `MediaPlan` bất biến 100% ở 1 chỗ duy nhất (không bao giờ xóa beat)."""
+    """Lập `MediaPlan` bất biến xuôi chiều 1 chiều, khóa cụm toàn cục & <= 3.5s/cảnh."""
     src = Path(source_path)
     info = probe_media_info(src) if src.is_file() else None
     src_w = info.width if info and info.width > 0 else 720
@@ -139,7 +393,15 @@ def build_media_plan(
         selected_story_chapter=project.source.selected_story_chapter,
     )
 
-    shots = list(project.source.shots or ())
+    raw_shots = sorted(project.source.shots or (), key=lambda s: (s.start, s.end))
+    cluster_map, static_map = _analyze_source_shots(src, raw_shots, src_dur)
+    shots = [
+        sh.model_copy(
+            update={"visual_cluster_id": cluster_map.get(sh.shot_id.upper(), sh.visual_cluster_id)}
+        )
+        for sh in raw_shots
+    ]
+
     hard_banned = set(story_plan.hard_banned_shot_ids)
     soft_banned = set(story_plan.banned_shot_ids) - hard_banned
     spoiler_all = set(story_plan.spoiler_shot_ids)
@@ -157,6 +419,55 @@ def build_media_plan(
     )
     existing_beats = {b.id: b for b in project.beats}
 
+    # Tính trước thời lượng & số sub-clip (<= 2.90s/subclip) cho toàn bộ beat
+    beat_specs: list[tuple[int, object, float, list[float]]] = []
+    pre_cursor = 0.0
+    for idx, sb in enumerate(story_plan.beats):
+        if max_duration_sec is not None and pre_cursor >= float(max_duration_sec):
+            break
+        v_dur = float(voice_durations.get(sb.beat_id, 0.0) or 0.0)
+        if sb.orig_audio_mode == "pause_listen" or sb.evidence_mode == "sfx_evidence":
+            target_dur = max(1.6, min(4.2, sb.src_end - sb.src_start))
+        else:
+            pad = 0.14 if idx < len(story_plan.beats) - 1 else 0.20
+            target_dur = max(1.3, v_dur + pad)
+        if max_duration_sec is not None:
+            rem = float(max_duration_sec) - pre_cursor
+            if rem <= 0.25:
+                break
+            target_dur = min(target_dur, rem)
+        target_dur = round(target_dur, 3)
+
+        n_parts = (
+            max(2, math.ceil(target_dur / 2.85)) if target_dur > SUBCLIP_SPLIT_THRESHOLD_S else 1
+        )
+        part_durs = [round(target_dur / n_parts, 3) for _ in range(n_parts)]
+        part_durs[-1] = round(max(0.4, target_dur - sum(part_durs[:-1])), 3)
+        beat_specs.append((idx, sb, target_dur, part_durs))
+        pre_cursor = round(pre_cursor + target_dur, 3)
+
+    slot_windows: list[tuple[float, float]] = []
+    if lock_src and beat_specs:
+        slot_windows = compute_forward_slot_windows(
+            [sb.slot_type for _, sb, _, _ in beat_specs],  # type: ignore[misc]
+            src_dur,
+            narrative_mode=story_plan.narrative_mode,
+            weights=[td for _, _, td, _ in beat_specs],
+        )
+        # Cắt bỏ đoạn đuôi bị cấm (vd sticker outro S13 ở cuối clip ngắn) nếu phần sạch đủ dài
+        clean_end = max(
+            (sh.end for sh in shots if sh.shot_id.upper() not in (hard_banned | soft_banned)),
+            default=src_dur,
+        )
+        if 0.72 * src_dur <= clean_end < src_dur:
+            slot_windows = [
+                (min(lo, clean_end - 0.15), min(hi, clean_end)) for lo, hi in slot_windows
+            ]
+
+    total_subclips = sum(len(pd) for _, _, _, pd in beat_specs)
+    subclip_counter = 0
+    src_cursor = 0.0
+    prev_cluster_id: str | None = None
     motion_seq = [0]
     last_motion: list[str | None] = [None]
     locked_beats: list[MediaBeatSpec] = []
@@ -168,29 +479,9 @@ def build_media_plan(
     consec_same_motion = 0
     prev_global_motion: str | None = None
 
-    for idx, sb in enumerate(story_plan.beats):
-        if max_duration_sec is not None and cursor >= float(max_duration_sec):
-            break
-        v_dur = float(voice_durations.get(sb.beat_id, 0.0) or 0.0)
-        if sb.orig_audio_mode == "pause_listen" or sb.evidence_mode == "sfx_evidence":
-            target_dur = max(1.6, min(4.2, sb.src_end - sb.src_start))
-        else:
-            pad = 0.14 if idx < len(story_plan.beats) - 1 else 0.20
-            target_dur = max(1.3, v_dur + pad)
-        if max_duration_sec is not None:
-            rem = float(max_duration_sec) - cursor
-            if rem <= 0.25:
-                break
-            target_dur = min(target_dur, rem)
-        target_dur = round(target_dur, 3)
-
-        # Số sub-clip bắt buộc để giữ mỗi cụm cảnh <= 4.5s (kể cả beat cuối!)
-        n_parts = (
-            max(1, math.ceil(target_dur / 4.2)) if target_dur > MAX_VISUAL_CLUSTER_HOLD_S else 1
-        )
-        part_durs = [round(target_dur / n_parts, 3) for _ in range(n_parts)]
-        part_durs[-1] = round(max(0.4, target_dur - sum(part_durs[:-1])), 3)
-
+    for b_pos, (idx, sb_obj, target_dur, part_durs) in enumerate(beat_specs):
+        sb = story_plan.beats[idx]
+        _ = sb_obj
         spoiler_for_beat = (
             spoiler_all
             if (
@@ -211,16 +502,70 @@ def build_media_plan(
 
         subclips: list[MediaSubClip] = []
         beat_credit: WikimediaCredit | None = None
+        beat_win_lo, beat_win_hi = slot_windows[b_pos] if lock_src else (0.0, src_dur)
+        beat_tot_dur = max(0.1, sum(part_durs))
+
         for p_i, p_dur in enumerate(part_durs):
             motion = _next_motion(motion_seq, last_motion)
             if prev_global_motion == motion:
                 consec_same_motion += 1
             prev_global_motion = motion
+            subclip_counter += 1
+            remaining_subs = max(0, total_subclips - subclip_counter)
+
+            if lock_src:
+                # Luồng 1 chiều xuôi khớp 5 ô cho clip dọc / twist ngắn (0% tua ngược)
+                sub_frac_end = sum(part_durs[: p_i + 1]) / beat_tot_dur
+                win_start = max(src_cursor, beat_win_lo)
+                win_target_end = beat_win_lo + (beat_win_hi - beat_win_lo) * sub_frac_end
+                # Bỏ qua shot cấm/spoiler hoặc phần đuôi < 0.25s của shot trước tại đầu beat
+                for sh in shots:
+                    su = sh.shot_id.upper()
+                    if sh.start <= win_start < sh.end and sh.end < beat_win_hi - 0.35:
+                        if (
+                            su in hard_banned
+                            or su in spoiler_for_beat
+                            or (p_i == 0 and (sh.end - win_start) < 0.25)
+                        ):
+                            win_start = max(win_start, sh.end)
+                avail_span = max(0.25, max(win_target_end, win_start + 0.25) - win_start)
+                take, spd = _fit_shot_speed(min(avail_span, p_dur * MAX_SPEED), p_dur)
+                w_end = round(min(src_dur, win_start + take), 3)
+                src_cursor = max(src_cursor, w_end)
+
+                ov_shots = [
+                    sh for sh in shots if sh.end > win_start + 0.02 and sh.start < w_end - 0.02
+                ]
+                is_static = (
+                    all(static_map.get(sh.shot_id.upper(), False) for sh in ov_shots)
+                    if ov_shots
+                    else ((w_end - win_start) < p_dur * 0.65)
+                )
+                base_sid = ov_shots[0].shot_id if ov_shots else f"SEG_{sb.beat_id}"
+                sid = f"{base_sid}_P{subclip_counter}"
+                cid = f"FWD_{subclip_counter:02d}"
+                prev_cluster_id = cid
+                subclips.append(
+                    MediaSubClip(
+                        visual_source="source_video",
+                        shot_id=sid,
+                        src_start=round(win_start, 3),
+                        src_end=w_end,
+                        speed_factor=spd,
+                        image_path=None,
+                        timeline_dur=p_dur,
+                        motion_style=motion,
+                        visual_cluster_id=cid,
+                        is_static_clip=is_static,
+                    )
+                )
+                continue
 
             if want_wiki and p_i == 0 and pre_wiki_path is not None:
                 wiki_key = f"WIKI_{Path(pre_wiki_path).stem}"
-                if wiki_key not in used_clusters:
+                if wiki_key not in used_clusters and wiki_key != prev_cluster_id:
                     used_clusters.add(wiki_key)
+                    prev_cluster_id = wiki_key
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -232,21 +577,22 @@ def build_media_plan(
                             timeline_dur=p_dur,
                             motion_style=motion,
                             visual_cluster_id=wiki_key,
+                            is_static_clip=True,
                         )
                     )
                     continue
 
             if want_wiki and allow_online_assets and (p_i == 0 or not shots):
-                wiki_res = resolve_wikimedia_for_beat(
+                wiki_res = _resolve_wiki_fallback(
                     beat_id=f"{sb.beat_id}_p{p_i + 1}",
                     entity=sb.broll_entity_en,
                     query=sb.broll_query,
                     voice=sb.voice,
                     story_subject=story_subject,
-                    cache_dir=wiki_cache_dir,
-                    seen_hashes=seen_wiki_hashes,
-                    used_urls=used_wiki_urls,
-                    used_series=used_wiki_series,
+                    wiki_cache_dir=wiki_cache_dir,
+                    seen_wiki_hashes=seen_wiki_hashes,
+                    used_wiki_urls=used_wiki_urls,
+                    used_wiki_series=used_wiki_series,
                     transport=transport,
                 )
                 if wiki_res is not None:
@@ -255,6 +601,9 @@ def build_media_plan(
                     if cred.url not in credit_urls:
                         credits.append(cred)
                         credit_urls.add(cred.url)
+                    cid = f"WIKI_{dest_p.stem}"
+                    used_clusters.add(cid)
+                    prev_cluster_id = cid
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -265,58 +614,156 @@ def build_media_plan(
                             image_path=str(dest_p),
                             timeline_dur=p_dur,
                             motion_style=motion,
-                            visual_cluster_id=f"WIKI_{dest_p.stem}",
+                            visual_cluster_id=cid,
+                            is_static_clip=True,
                         )
                     )
                     continue
 
-            sh = _pick_unused_shot(
+            sh = _pick_forward_shot(
                 shots,
+                src_cursor=src_cursor,
                 preferred_id=sb.preferred_shot_id if p_i == 0 else None,
+                remaining_subs_needed=remaining_subs,
+                allow_online_assets=allow_online_assets,
                 used_shot_ids=used_shot_ids,
                 used_clusters=used_clusters,
+                prev_cluster_id=prev_cluster_id,
                 hard_banned=hard_banned,
                 soft_banned=soft_banned,
                 spoiler_banned=spoiler_for_beat,
+                allow_soft=False,
             )
             if sh is not None:
-                used_shot_ids.add(sh.shot_id.upper())
-                if sh.visual_cluster_id:
-                    used_clusters.add(sh.visual_cluster_id)
-                span = max(0.3, sh.end - sh.start)
+                su = sh.shot_id.upper()
+                cid = sh.visual_cluster_id or su
+                used_shot_ids.add(su)
+                used_clusters.add(cid)
+                prev_cluster_id = cid
+                eff_s = max(src_cursor, sh.start)
+                span = max(0.3, sh.end - eff_s)
                 take, spd = _fit_shot_speed(span, p_dur)
+                eff_e = round(min(src_dur, eff_s + take), 3)
+                src_cursor = max(src_cursor, sh.end)
                 subclips.append(
                     MediaSubClip(
                         visual_source="source_video",
                         shot_id=sh.shot_id,
-                        src_start=round(sh.start, 3),
-                        src_end=round(min(src_dur, sh.start + take), 3),
+                        src_start=round(eff_s, 3),
+                        src_end=eff_e,
                         speed_factor=spd,
                         image_path=None,
                         timeline_dur=p_dur,
                         motion_style=motion,
-                        visual_cluster_id=sh.visual_cluster_id or sh.shot_id,
+                        visual_cluster_id=cid,
+                        is_static_clip=static_map.get(su, span < 1.2),
                     )
                 )
-            else:
-                # Fallback dùng lát thời gian trên video nguồn (không bao giờ xóa beat!)
-                win_s = max(0.0, min(src_dur - 0.5, sb.src_start + p_i * 2.0))
-                take, spd = _fit_shot_speed(
-                    max(0.5, min(src_dur - win_s, sb.src_end - win_s or p_dur)), p_dur
+                continue
+
+            # Hết shot sạch xuôi chiều -> tự bù bằng Wikimedia dương tính trước
+            if allow_online_assets:
+                wiki_res = _resolve_wiki_fallback(
+                    beat_id=f"{sb.beat_id}_p{p_i + 1}_fb",
+                    entity=sb.broll_entity_en,
+                    query=sb.broll_query or sb.visual_intent,
+                    voice=sb.voice,
+                    story_subject=story_subject,
+                    wiki_cache_dir=wiki_cache_dir,
+                    seen_wiki_hashes=seen_wiki_hashes,
+                    used_wiki_urls=used_wiki_urls,
+                    used_wiki_series=used_wiki_series,
+                    transport=transport,
                 )
+                if wiki_res is not None:
+                    dest_p, cred = wiki_res
+                    beat_credit = cred
+                    if cred.url not in credit_urls:
+                        credits.append(cred)
+                        credit_urls.add(cred.url)
+                    cid = f"WIKI_{dest_p.stem}"
+                    used_clusters.add(cid)
+                    prev_cluster_id = cid
+                    subclips.append(
+                        MediaSubClip(
+                            visual_source="wikimedia_photo",
+                            shot_id="",
+                            src_start=0.0,
+                            src_end=p_dur,
+                            speed_factor=1.0,
+                            image_path=str(dest_p),
+                            timeline_dur=p_dur,
+                            motion_style=motion,
+                            visual_cluster_id=cid,
+                            is_static_clip=True,
+                        )
+                    )
+                    continue
+
+            # Thử lại soft_banned nhưng VẪN khóa 1 chiều xuôi & không trùng cụm cảnh
+            sh_soft = _pick_forward_shot(
+                shots,
+                src_cursor=src_cursor,
+                preferred_id=None,
+                remaining_subs_needed=remaining_subs,
+                allow_online_assets=allow_online_assets,
+                used_shot_ids=used_shot_ids,
+                used_clusters=used_clusters,
+                prev_cluster_id=prev_cluster_id,
+                hard_banned=hard_banned,
+                soft_banned=soft_banned,
+                spoiler_banned=spoiler_for_beat,
+                allow_soft=True,
+            )
+            if sh_soft is not None:
+                su = sh_soft.shot_id.upper()
+                cid = sh_soft.visual_cluster_id or su
+                used_shot_ids.add(su)
+                used_clusters.add(cid)
+                prev_cluster_id = cid
+                eff_s = max(src_cursor, sh_soft.start)
+                span = max(0.3, sh_soft.end - eff_s)
+                take, spd = _fit_shot_speed(span, p_dur)
+                eff_e = round(min(src_dur, eff_s + take), 3)
+                src_cursor = max(src_cursor, sh_soft.end)
                 subclips.append(
                     MediaSubClip(
                         visual_source="source_video",
-                        shot_id=f"SEG_{sb.beat_id}_{p_i}",
-                        src_start=round(win_s, 3),
-                        src_end=round(min(src_dur, win_s + take), 3),
+                        shot_id=sh_soft.shot_id,
+                        src_start=round(eff_s, 3),
+                        src_end=eff_e,
                         speed_factor=spd,
                         image_path=None,
                         timeline_dur=p_dur,
                         motion_style=motion,
-                        visual_cluster_id=f"SEG_{sb.beat_id}_{p_i}",
+                        visual_cluster_id=cid,
+                        is_static_clip=static_map.get(su, span < 1.2),
                     )
                 )
+                continue
+
+            # Dự phòng offline cuối cùng: cắt lát xuôi chưa từng dùng trên phần đuôi
+            win_s = min(max(0.0, src_cursor), max(0.0, src_dur - 0.04))
+            tail_avail = max(0.1, src_dur - win_s)
+            take, spd = _fit_shot_speed(min(tail_avail, p_dur * MAX_SPEED), p_dur)
+            win_e = round(min(src_dur, win_s + take), 3)
+            src_cursor = max(src_cursor, win_e)
+            cid = f"SEG_{sb.beat_id}_{p_i}"
+            prev_cluster_id = cid
+            subclips.append(
+                MediaSubClip(
+                    visual_source="source_video",
+                    shot_id=cid,
+                    src_start=round(win_s, 3),
+                    src_end=win_e,
+                    speed_factor=spd,
+                    image_path=None,
+                    timeline_dur=p_dur,
+                    motion_style=motion,
+                    visual_cluster_id=cid,
+                    is_static_clip=(tail_avail < 0.5),
+                )
+            )
 
         for sc in subclips:
             if sc.shot_id and not sc.shot_id.startswith("SEG_"):
@@ -331,7 +778,7 @@ def build_media_plan(
         freeze_at: float | None = None
         eff_fx = sb.impact_fx if len(subclips) == 1 else "none"
         if eff_fx == "freeze_red_callout" and target_dur >= 1.4:
-            freeze_dur = min(1.0, round(target_dur * 0.28, 3))
+            freeze_dur = min(0.75, round(target_dur * 0.25, 3))
             freeze_at = round(max(0.15, (target_dur - freeze_dur) * sb.impact_offset_ratio), 3)
 
         t_start = round(cursor, 3)
@@ -379,6 +826,8 @@ def build_media_plan(
         foreign_brand_broll_used=0,
     )
     max_hold = compute_max_visual_cluster_hold_s(tmp_plan)
+    mono_viol = count_monotonic_timeline_violations(tmp_plan)
+    snap_ev = count_zoom_snapback_events(tmp_plan)
     return MediaPlan(
         source_path=tmp_plan.source_path,
         source_width=tmp_plan.source_width,
@@ -393,4 +842,6 @@ def build_media_plan(
         repeated_visual_cluster_beats=tmp_plan.repeated_visual_cluster_beats,
         consecutive_same_motion=tmp_plan.consecutive_same_motion,
         foreign_brand_broll_used=0,
+        monotonic_timeline_violations=mono_viol,
+        zoom_snapback_events=snap_ev,
     )

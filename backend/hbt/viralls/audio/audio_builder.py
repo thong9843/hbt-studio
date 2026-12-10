@@ -130,7 +130,7 @@ def synthesize_story_voices(
     allow_fallback: bool = True,
     strict_tts: bool = False,
 ) -> tuple[dict[str, tuple[Path, float]], bool]:
-    """Sinh WAV VieNeu-TTS theo `StoryBeatSpec.spoken_text` (cache SHA-256 `v6arch`)."""
+    """Sinh WAV VieNeu-TTS theo `StoryBeatSpec.spoken_text` (cache SHA-256 `v61pron`)."""
     tdir = Path(out_dir)
     tdir.mkdir(parents=True, exist_ok=True)
     provider = voice_provider or create_vieneu_provider(models_dir or load_settings().models_dir)
@@ -162,7 +162,7 @@ def synthesize_story_voices(
         wav_p = tdir / f"voice_{sb.beat_id}.wav"
         h_p = tdir / f"voice_{sb.beat_id}.sha256"
         sig = hashlib.sha256(
-            f"{sb.spoken_text}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}|v6arch".encode()
+            f"{sb.spoken_text}|{chosen_voice}|{voice_speed:.3f}|{int(tts_ok)}|v61pron".encode()
         ).hexdigest()
         if (
             wav_p.is_file()

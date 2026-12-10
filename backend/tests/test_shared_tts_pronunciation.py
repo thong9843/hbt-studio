@@ -11,7 +11,7 @@ from hbt.shared.tts_pronunciation import analyze_pronunciation, normalize_tts_te
     ("raw", "expected"),
     [
         ("Lamborghini", "lam bô ghi ni"),
-        ("Ferrari", "fe ra ri"),
+        ("Ferrari", "phê ra ri"),
         ("Bugatti", "bu ga ti"),
         ("Koenigsegg", "cơ ních zếch"),
         ("Miswak", "mít goắc"),

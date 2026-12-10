@@ -1,4 +1,4 @@
-"""StreamRenderer — Chỉ đọc (MediaPlan + WhisperTimings + LayoutSpec) để xuất 60fps nhẹ RAM."""
+"""StreamRenderer — Chỉ đọc (MediaPlan + WhisperTimings + LayoutSpec) để xuất 60fps mượt nhẹ RAM."""
 
 from __future__ import annotations
 
@@ -18,6 +18,10 @@ from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS, open_rawvideo_encode
 from hbt.viralls.compositor.backdrop_baker import BakedBackdrop
 from hbt.viralls.compositor.karaoke_cache import KaraokePillCache
 from hbt.viralls.compositor.layout_spec import LayoutSpec
+from hbt.viralls.compositor.transitions import (
+    apply_stage_transition,
+    transition_frame_count,
+)
 from hbt.viralls.contracts import (
     KaraokePhrase,
     MediaBeatSpec,
@@ -29,57 +33,58 @@ from hbt.viralls.models import VirallsStyle
 
 logger = logging.getLogger(__name__)
 
-CROSS_DISSOLVE_S = 0.10
+
+def _motion_params(motion_style: str, ease: float, *, is_static: bool) -> tuple[float, float]:
+    """Trả về `(scale, pan_x_frac)` liên tục từ `ease ∈ [0, 1]` (0 snap-back)."""
+    if not is_static:
+        return 1.00 + 0.03 * ease, 0.0
+    if motion_style in ("smooth_pan_right", "pan_right"):
+        return 1.09, -0.035 + 0.070 * ease
+    if motion_style in ("smooth_pull_out", "slow_pull_out"):
+        return 1.085 - 0.085 * ease, 0.0
+    if motion_style in ("smooth_pan_left", "pan_left"):
+        return 1.09, 0.035 - 0.070 * ease
+    return 1.00 + 0.085 * ease, 0.0
 
 
-def _motion_params(motion_style: str, ease: float) -> tuple[float, tuple[float, float]]:
-    if motion_style == "pan_right":
-        return 1.07, (0.42 + 0.16 * ease, 0.50)
-    if motion_style == "slow_pull_out":
-        return 1.09 - 0.08 * ease, (0.50, 0.50)
-    if motion_style == "pan_left":
-        return 1.07, (0.58 - 0.16 * ease, 0.50)
-    return 1.00 + 0.08 * ease, (0.50, 0.50)
-
-
-def _crop_stage_rgb(
-    src_rgb: np.ndarray,
+def _affine_crop_stage_rgb(
+    src_img: Image.Image,
     *,
     stage_w: int,
     stage_h: int,
     focus_xy: tuple[float, float],
     scale: float,
+    pan_x_frac: float = 0.0,
 ) -> np.ndarray:
-    """Cover-crop trên `src_rgb` quanh `focus_xy` và scale vừa khít `(stage_w, stage_h)`."""
-    sh, sw = src_rgb.shape[:2]
+    """Sub-pixel AFFINE BICUBIC cover-crop quanh `focus_xy` với tọa độ thực float (khử rung)."""
+    sw_in, sh_in = src_img.size
     stg_asp = stage_w / max(1, stage_h)
-    src_asp = sw / max(1, sh)
+    src_asp = sw_in / max(1, sh_in)
     if src_asp >= stg_asp:
-        base_h = float(sh)
+        base_h = float(sh_in)
         base_w = base_h * stg_asp
     else:
-        base_w = float(sw)
+        base_w = float(sw_in)
         base_h = base_w / stg_asp
 
     eff_s = max(1.0, float(scale))
-    crop_w = max(8.0, min(float(sw), base_w / eff_s))
-    crop_h = max(8.0, min(float(sh), base_h / eff_s))
-    cx = max(0.0, min(1.0, float(focus_xy[0]))) * sw
-    cy = max(0.0, min(1.0, float(focus_xy[1]))) * sh
-    x0 = int(round(max(0.0, min(sw - crop_w, cx - crop_w * 0.5))))
-    y0 = int(round(max(0.0, min(sh - crop_h, cy - crop_h * 0.5))))
-    x1 = min(sw, max(x0 + 4, int(round(x0 + crop_w))))
-    y1 = min(sh, max(y0 + 4, int(round(y0 + crop_h))))
+    crop_w = max(8.0, min(float(sw_in), base_w / eff_s))
+    crop_h = max(8.0, min(float(sh_in), base_h / eff_s))
+    cx = max(0.0, min(1.0, float(focus_xy[0]))) * float(sw_in) + float(pan_x_frac) * base_w
+    cy = max(0.0, min(1.0, float(focus_xy[1]))) * float(sh_in)
+    x0 = max(0.0, min(float(sw_in) - crop_w, cx - crop_w * 0.5))
+    y0 = max(0.0, min(float(sh_in) - crop_h, cy - crop_h * 0.5))
 
-    im = Image.fromarray(src_rgb[y0:y1, x0:x1], mode="RGB")
+    out = src_img.transform(
+        (stage_w, stage_h),
+        Image.Transform.AFFINE,
+        (crop_w / float(stage_w), 0.0, x0, 0.0, crop_h / float(stage_h), y0),
+        resample=Image.Resampling.BICUBIC,
+    )
     try:
-        resized = im.resize((stage_w, stage_h), Image.Resampling.BILINEAR)
-        try:
-            return np.asarray(resized, dtype=np.uint8).copy()
-        finally:
-            resized.close()
+        return np.asarray(out, dtype=np.uint8).copy()
     finally:
-        im.close()
+        out.close()
 
 
 def _compose_stage_into_frame(
@@ -140,36 +145,88 @@ def _compose_stage_into_frame(
     return frame
 
 
-def _blend_cross_dissolve(prev_rgb: np.ndarray, cur_rgb: np.ndarray, alpha: float) -> np.ndarray:
-    w1 = int(round(max(0.0, min(1.0, alpha)) * 256.0))
-    if w1 <= 0:
-        return prev_rgb
-    if w1 >= 256:
-        return cur_rgb
-    w0 = 256 - w1
-    return ((prev_rgb.astype(np.uint16) * w0 + cur_rgb.astype(np.uint16) * w1) >> 8).astype(
-        np.uint8
-    )
-
-
-def _prepare_wikimedia_rgb(img_path: Path, stage_w: int, stage_h: int) -> np.ndarray:
-    pad_w = int(round(stage_w * 1.15))
-    pad_h = int(round(stage_h * 1.15))
+def _prepare_wikimedia_image(img_path: Path, stage_w: int, stage_h: int) -> Image.Image:
+    pad_w = max(320, int(round(stage_w * 1.15)) & ~1)
+    pad_h = max(240, int(round(stage_h * 1.15)) & ~1)
     with Image.open(img_path) as im:
         rgb = im.convert("RGB")
         try:
             scale = max(pad_w / max(1, rgb.width), pad_h / max(1, rgb.height))
-            nw, nh = (
-                max(pad_w, int(round(rgb.width * scale))),
-                max(pad_h, int(round(rgb.height * scale))),
-            )
-            resized = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
-            try:
-                return np.asarray(resized, dtype=np.uint8).copy()
-            finally:
-                resized.close()
+            nw = max(pad_w, int(round(rgb.width * scale)))
+            nh = max(pad_h, int(round(rgb.height * scale)))
+            return rgb.resize((nw, nh), Image.Resampling.LANCZOS)
         finally:
             rgb.close()
+
+
+def _extract_static_shot_image(
+    source_path: Path, t_sec: float, stage_w: int, stage_h: int
+) -> Image.Image:
+    """Trích 1 khung hình sắc nét cho cảnh tĩnh để chạy AFFINE 60fps không giật/không bleed."""
+    pad_w = max(320, int(round(stage_w * 1.15)) & ~1)
+    pad_h = max(240, int(round(stage_h * 1.15)) & ~1)
+    exp = pad_w * pad_h * 3
+    for attempt_t in (max(0.0, float(t_sec)), max(0.0, float(t_sec) - 0.5)):
+        cmd = [
+            ffmpeg_exe(),
+            "-hide_banner",
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-ss",
+            f"{attempt_t:.3f}",
+            "-i",
+            str(source_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            (
+                f"scale={pad_w}:{pad_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={pad_w}:{pad_h}"
+            ),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ]
+        try:
+            pr = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=10.0,
+                creationflags=WINDOWS_LOW_PRIO_FLAGS,
+                check=False,
+            )
+            if pr.returncode == 0 and len(pr.stdout) >= exp:
+                return Image.frombytes("RGB", (pad_w, pad_h), pr.stdout[:exp])
+        except Exception:
+            pass
+    return Image.new("RGB", (pad_w, pad_h), (18, 22, 30))
+
+
+def _resolve_subclip_camera(
+    sc: MediaSubClip,
+    beat: MediaBeatSpec,
+    u: float,
+    *,
+    is_static: bool,
+    continuous_from_prev: bool,
+    prev_end_scale: float,
+) -> tuple[float, float, tuple[float, float]]:
+    ease = 0.5 - 0.5 * math.cos(math.pi * u)
+    if continuous_from_prev and not is_static:
+        base_s = max(1.0, prev_end_scale)
+        return min(1.055, base_s + 0.015 * ease), 0.0, beat.focus_xy
+    if beat.impact_fx == "punch_zoom_shake":
+        mono_ease = 1.0 - (1.0 - u) ** 3
+        return 1.00 + 0.095 * mono_ease, 0.0, beat.focus_xy
+    scale_v, pan_x = _motion_params(sc.motion_style, ease, is_static=is_static)
+    focus_xy = (
+        beat.focus_xy if beat.impact_fx in ("slow_push_in", "freeze_red_callout") else (0.5, 0.5)
+    )
+    return scale_v, pan_x, focus_xy
 
 
 def _emit_subclip_frames(
@@ -184,45 +241,85 @@ def _emit_subclip_frames(
     backdrop: BakedBackdrop,
     k_cache: KaraokePillCache,
     phrases: Sequence[KaraokePhrase],
-    dissolve_max: int,
     prev_stage_rgb: np.ndarray | None,
-    last_shot_key: str | None,
+    prev_sc: MediaSubClip | None,
+    prev_end_scale: float,
     enc_stdin,
-) -> tuple[np.ndarray | None, str]:
+) -> tuple[np.ndarray | None, float]:
     _, _, sw, sh = layout.stage_rect
-    shot_key = (
-        f"wiki:{sc.image_path}" if sc.visual_source == "wikimedia_photo" else f"vid:{sc.shot_id}"
+    is_wiki = (
+        sc.visual_source == "wikimedia_photo"
+        and bool(sc.image_path)
+        and Path(sc.image_path).is_file()
     )
-    do_dissolve = prev_stage_rgb is not None and shot_key != last_shot_key
-    dissolve_len = min(seg_frames // 2, dissolve_max) if do_dissolve else 0
+    continuous_from_prev = (
+        prev_sc is not None
+        and prev_sc.visual_source == "source_video"
+        and sc.visual_source == "source_video"
+        and not prev_sc.is_static_clip
+        and not sc.is_static_clip
+        and abs(sc.src_start - prev_sc.src_end) <= 0.08
+    )
+    do_trans = prev_stage_rgb is not None and not continuous_from_prev
+    trans_len = (
+        transition_frame_count(fps, is_full_bleed=layout.is_full_bleed, seg_frames=seg_frames)
+        if do_trans
+        else 0
+    )
     last_stage: np.ndarray | None = None
+    last_scale = 1.0
 
-    if sc.visual_source == "wikimedia_photo" and sc.image_path and Path(sc.image_path).is_file():
-        src_rgb = _prepare_wikimedia_rgb(Path(sc.image_path), sw, sh)
-        for cf in range(seg_frames):
-            u = cf / max(1.0, float(seg_frames - 1))
-            ease = 0.5 - 0.5 * math.cos(math.pi * u)
-            scale_v, focus_xy = _motion_params(sc.motion_style, ease)
-            stage_arr = _crop_stage_rgb(
-                src_rgb, stage_w=sw, stage_h=sh, focus_xy=focus_xy, scale=scale_v
-            )
-            if dissolve_len > 0 and cf < dissolve_len and prev_stage_rgb is not None:
-                alpha = 0.5 - 0.5 * math.cos(math.pi * ((cf + 1) / float(dissolve_len + 1)))
-                stage_arr = _blend_cross_dissolve(prev_stage_rgb, stage_arr, alpha)
-            last_stage = stage_arr
-            frame = _compose_stage_into_frame(
-                stage_arr, backdrop=backdrop, layout=layout, is_wikimedia=True
-            )
-            k_cache.blit_at_time(frame, phrases, (emitted_start + cf) / float(fps))
-            enc_stdin.write(frame.tobytes())
-        return (last_stage.copy() if last_stage is not None else prev_stage_rgb), shot_key
+    # Nhánh 1: Ảnh Wikimedia hoặc shot tĩnh (`is_static_clip=True`) -> 1 ảnh gốc + AFFINE 60fps
+    if is_wiki or sc.is_static_clip:
+        if is_wiki and sc.image_path:
+            src_img = _prepare_wikimedia_image(Path(sc.image_path), sw, sh)
+        else:
+            t_mid = (sc.src_start + sc.src_end) * 0.5
+            src_img = _extract_static_shot_image(media_plan.source_path, t_mid, sw, sh)
+        try:
+            for cf in range(seg_frames):
+                u = cf / max(1.0, float(seg_frames - 1))
+                scale_v, pan_x, focus_xy = _resolve_subclip_camera(
+                    sc,
+                    beat,
+                    u,
+                    is_static=True,
+                    continuous_from_prev=False,
+                    prev_end_scale=prev_end_scale,
+                )
+                last_scale = scale_v
+                stage_arr = _affine_crop_stage_rgb(
+                    src_img,
+                    stage_w=sw,
+                    stage_h=sh,
+                    focus_xy=focus_xy,
+                    scale=scale_v,
+                    pan_x_frac=pan_x,
+                )
+                if trans_len > 0 and cf < trans_len and prev_stage_rgb is not None:
+                    stage_arr = apply_stage_transition(
+                        prev_stage_rgb,
+                        stage_arr,
+                        frame_idx=cf,
+                        total_trans_frames=trans_len,
+                        is_full_bleed=layout.is_full_bleed,
+                    )
+                last_stage = stage_arr
+                frame = _compose_stage_into_frame(
+                    stage_arr, backdrop=backdrop, layout=layout, is_wikimedia=is_wiki
+                )
+                k_cache.blit_at_time(frame, phrases, (emitted_start + cf) / float(fps))
+                enc_stdin.write(frame.tobytes())
+        finally:
+            src_img.close()
+        return (last_stage.copy() if last_stage is not None else prev_stage_rgb), last_scale
 
-    # Giải mã đoạn video nguồn giữ đúng tỷ lệ gốc (không bóp méo dọc/ngang)
+    # Nhánh 2: Video nguồn có chuyển động thật -> cắt khít `<= src_end - 0.04` (0 bleed shot sau)
     pad_k = min(1.10, 1280.0 / max(1, sw), 2160.0 / max(1, sh))
     dec_w = max(320, int(round(sw * pad_k)) & ~1)
     dec_h = max(240, int(round(sh * pad_k)) & ~1)
     frame_bytes = dec_w * dec_h * 3
-    clip_span = max(0.25, (sc.src_end - sc.src_start) + 0.25)
+    clip_span = max(0.10, (sc.src_end - sc.src_start) - 0.04)
     dec_cmd = [
         ffmpeg_exe(),
         "-hide_banner",
@@ -259,6 +356,7 @@ def _emit_subclip_frames(
     )
     last_rgb = np.zeros((dec_h, dec_w, 3), dtype=np.uint8)
     eof = False
+    eof_start_cf: int | None = None
     freeze_cnt = (
         min(seg_frames, max(0, int(round(beat.freeze_dur_s * fps))))
         if (beat.impact_fx == "freeze_red_callout" and beat.freeze_dur_s > 0)
@@ -289,26 +387,47 @@ def _emit_subclip_frames(
                         last_rgb = np.frombuffer(chunk, dtype=np.uint8).reshape((dec_h, dec_w, 3))
                     else:
                         eof = True
+                        eof_start_cf = cf
                 cur_rgb = last_rgb
 
             u = cf / max(1.0, float(seg_frames - 1))
-            ease = 0.5 - 0.5 * math.cos(math.pi * u)
-            if beat.impact_fx == "punch_zoom_shake":
-                scale_v, focus_xy = (
-                    1.0 + 0.12 * math.sin(math.pi * min(1.0, u * 1.4)),
-                    beat.focus_xy,
-                )
-            else:
-                scale_v, focus_xy = _motion_params(sc.motion_style, ease)
-                if beat.impact_fx == "slow_push_in":
-                    focus_xy = beat.focus_xy
-
-            stage_arr = _crop_stage_rgb(
-                cur_rgb, stage_w=sw, stage_h=sh, focus_xy=focus_xy, scale=scale_v
+            scale_v, pan_x, focus_xy = _resolve_subclip_camera(
+                sc,
+                beat,
+                u,
+                is_static=False,
+                continuous_from_prev=continuous_from_prev,
+                prev_end_scale=prev_end_scale,
             )
-            if dissolve_len > 0 and cf < dissolve_len and prev_stage_rgb is not None:
-                alpha = 0.5 - 0.5 * math.cos(math.pi * ((cf + 1) / float(dissolve_len + 1)))
-                stage_arr = _blend_cross_dissolve(prev_stage_rgb, stage_arr, alpha)
+            # Nếu chạm EOF hoặc đang callout ngắn -> giữ camera AFFINE mượt (0 đứng hình)
+            if eof_start_cf is not None and not in_freeze:
+                eof_u = (cf - eof_start_cf) / max(1.0, float(seg_frames - eof_start_cf))
+                scale_v = max(
+                    scale_v, min(1.09, scale_v + 0.055 * (0.5 - 0.5 * math.cos(math.pi * eof_u)))
+                )
+            last_scale = scale_v
+
+            cur_img = Image.fromarray(cur_rgb, mode="RGB")
+            try:
+                stage_arr = _affine_crop_stage_rgb(
+                    cur_img,
+                    stage_w=sw,
+                    stage_h=sh,
+                    focus_xy=focus_xy,
+                    scale=scale_v,
+                    pan_x_frac=pan_x,
+                )
+            finally:
+                cur_img.close()
+
+            if trans_len > 0 and cf < trans_len and prev_stage_rgb is not None:
+                stage_arr = apply_stage_transition(
+                    prev_stage_rgb,
+                    stage_arr,
+                    frame_idx=cf,
+                    total_trans_frames=trans_len,
+                    is_full_bleed=layout.is_full_bleed,
+                )
             last_stage = stage_arr
             frame = _compose_stage_into_frame(
                 stage_arr,
@@ -326,7 +445,7 @@ def _emit_subclip_frames(
         if dec_proc.poll() is None:
             dec_proc.kill()
         dec_proc.wait()
-    return (last_stage.copy() if last_stage is not None else prev_stage_rgb), shot_key
+    return (last_stage.copy() if last_stage is not None else prev_stage_rgb), last_scale
 
 
 def _sample_proc_usage(
@@ -421,12 +540,12 @@ def stream_viralls_video(
     enc_proc = open_rawvideo_encoder_pipe(
         tmp_out, width=layout.width, height=layout.height, fps=fps
     )
-    dissolve_max = max(2, int(round(CROSS_DISSOLVE_S * fps)))
     k_cache = KaraokePillCache(layout)
 
     emitted = 0
     prev_stage: np.ndarray | None = None
-    last_shot_key: str | None = None
+    prev_sc: MediaSubClip | None = None
+    prev_end_scale = 1.0
     try:
         assert enc_proc.stdin is not None
         for beat in media_plan.beats:
@@ -452,7 +571,7 @@ def stream_viralls_video(
             for sc, cf in zip(beat.subclips, counts, strict=True):
                 if cf <= 0:
                     continue
-                prev_stage, last_shot_key = _emit_subclip_frames(
+                prev_stage, prev_end_scale = _emit_subclip_frames(
                     sc,
                     beat,
                     seg_frames=cf,
@@ -463,11 +582,12 @@ def stream_viralls_video(
                     backdrop=backdrop,
                     k_cache=k_cache,
                     phrases=karaoke_phrases,
-                    dissolve_max=dissolve_max,
                     prev_stage_rgb=prev_stage,
-                    last_shot_key=last_shot_key,
+                    prev_sc=prev_sc,
+                    prev_end_scale=prev_end_scale,
                     enc_stdin=enc_proc.stdin,
                 )
+                prev_sc = sc
                 seg_emitted += cf
             emitted += beat_frames
 

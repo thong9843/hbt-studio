@@ -10,6 +10,16 @@ from hbt.shared.ffmpeg_utils import probe_media_info
 from hbt.viralls.compositor.backdrop_baker import bake_static_backdrop
 from hbt.viralls.compositor.karaoke_cache import KaraokePillCache
 from hbt.viralls.compositor.layout_spec import compute_layout_spec
+from hbt.viralls.compositor.stream_renderer import (
+    _affine_crop_stage_rgb,
+    _extract_static_shot_image,
+    _motion_params,
+)
+from hbt.viralls.compositor.transitions import (
+    apply_stage_transition,
+    cubic_ease_in_out,
+    transition_frame_count,
+)
 from hbt.viralls.contracts import KaraokePhrase, KaraokeWord
 from hbt.viralls.models import ShotInfo, SourceMeta, VirallsBeat, VirallsProject, VirallsStyle
 from hbt.viralls.pipeline import render_viralls
@@ -107,6 +117,14 @@ def test_backdrop_baker_and_end_to_end_render_smoke(tmp_path: Path) -> None:
     pdir = tmp_path / "workspace" / "viralls" / "smoke"
     src = _make_source_mp4(pdir / "build" / "source.mp4", width=640, height=360, dur=3.0)
     assert src.is_file()
+    import numpy as np
+
+    for sample_t in (0.5, 2.99):
+        static_im = _extract_static_shot_image(src, sample_t, 320, 180)
+        try:
+            assert float(np.std(np.asarray(static_im))) > 5.0
+        finally:
+            static_im.close()
     proj = VirallsProject(
         slug="smoke",
         source=SourceMeta(
@@ -158,3 +176,64 @@ def test_backdrop_baker_and_end_to_end_render_smoke(tmp_path: Path) -> None:
     assert res.layout_spec_summary["center_x"] == 540
     assert res.source_cleaned is True
     assert not src.exists()
+
+
+def test_affine_subpixel_camera_motion_and_uniform_transitions() -> None:
+    import math
+
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    im = Image.new("RGB", (640, 360), (24, 32, 48))
+    d = ImageDraw.Draw(im)
+    for x in range(0, 640, 40):
+        d.rectangle((x, 40, x + 20, 320), fill=(210, 80, 90))
+    d.ellipse((240, 100, 400, 260), fill=(246, 200, 95))
+
+    for mstyle in ("smooth_push_in", "smooth_pan_right", "smooth_pull_out", "smooth_pan_left"):
+        frames = []
+        scales = []
+        for cf in range(8):
+            ease = 0.5 - 0.5 * math.cos(math.pi * (cf / 7.0))
+            sc, px = _motion_params(mstyle, ease, is_static=True)
+            scales.append(sc)
+            frames.append(
+                _affine_crop_stage_rgb(
+                    im, stage_w=320, stage_h=180, focus_xy=(0.5, 0.5), scale=sc, pan_x_frac=px
+                )
+            )
+        diffs = [
+            float(np.mean(np.abs(frames[i].astype(np.float32) - frames[i - 1].astype(np.float32))))
+            for i in range(1, len(frames))
+        ]
+        assert all(df > 0.05 for df in diffs), f"{mstyle} bị đứng khung: {diffs}"
+        if mstyle == "smooth_push_in":
+            assert scales == sorted(scales)
+        elif mstyle == "smooth_pull_out":
+            assert scales == sorted(scales, reverse=True)
+    im.close()
+
+    # Kiểm tra transitions.py (Cubic Ease-In-Out 60fps: 14 frame 16:9 / 10 frame 9:16)
+    assert cubic_ease_in_out(0.0) == 0.0
+    assert cubic_ease_in_out(0.5) == 0.5
+    assert cubic_ease_in_out(1.0) == 1.0
+    assert transition_frame_count(60, is_full_bleed=False, seg_frames=60) == 14
+    assert transition_frame_count(60, is_full_bleed=True, seg_frames=60) == 10
+
+    prev_rgb = np.full((180, 320, 3), 30, dtype=np.uint8)
+    cur_rgb = np.full((180, 320, 3), 220, dtype=np.uint8)
+    out_16x9 = apply_stage_transition(
+        prev_rgb, cur_rgb, frame_idx=6, total_trans_frames=14, is_full_bleed=False
+    )
+    assert out_16x9.shape == (180, 320, 3)
+    assert 40 < float(np.mean(out_16x9)) < 210
+
+    # 9:16 Quick Zoom-Whip: đầu/cuối không nhòe bóng ma (alpha=0 ở frame 0, alpha=1 ở frame cuối)
+    first_9x16 = apply_stage_transition(
+        prev_rgb, cur_rgb, frame_idx=0, total_trans_frames=10, is_full_bleed=True
+    )
+    last_9x16 = apply_stage_transition(
+        prev_rgb, cur_rgb, frame_idx=9, total_trans_frames=10, is_full_bleed=True
+    )
+    assert float(np.mean(first_9x16)) < 40.0
+    assert float(np.mean(last_9x16)) > 210.0
