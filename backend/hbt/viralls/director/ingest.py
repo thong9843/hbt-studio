@@ -72,6 +72,12 @@ _BROLL_CHAPTER_RE = re.compile(
     r"sản xuất|nội thất|công nghệ|đường đua|thử nghiệm|design|engine|speed|record|factory|"
     r"build|test|hypercar|siêu xe)"
 )
+_TOPIC_FILLER_RE = re.compile(
+    r"(?i)\b(?:hãy|giúp\s+tôi|làm\s+video(?:\s+ngắn)?(?:\s+về)?|tạo\s+video(?:\s+về)?|"
+    r"viết\s+kịch\s+bản(?:\s+về)?|về\s+sự\s+thật|sự\s+thật(?:\s+về)?|vì\s+sao|tại\s+sao|"
+    r"trở\s+nên|và\s+được|người\s+dùng|ưu\s+tiên|lựa\s+chọn|như\s+thế\s+nào|có\s+nên\s+không|"
+    r"review\s+chi\s+tiết|của|cho|tôi|nhé|nha|với)\b"
+)
 _PTS_TIME_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 
 _SEGMENT_PRESET_BUDGETS: dict[TargetDurationPreset, dict[str, Any]] = {
@@ -151,35 +157,7 @@ def _count_transcript_words(transcript: str) -> int:
     return len(re.findall(r"[^\W_]+", clean))
 
 
-def scan_channel_or_search(
-    target: str,
-    limit: int = 25,
-    *,
-    top_k: int = 5,
-    api_key: str | None = None,
-    transport: httpx.BaseTransport | None = None,
-) -> list[ViralCandidate]:
-    """Quét kênh / `@handle` / từ khóa bằng `--flat-playlist` (0 MB video) và chấm Top 5."""
-    clean = (target or "").strip()
-    if not clean:
-        raise ValueError("Thiếu URL kênh, @handle hoặc từ khóa tìm kiếm")
-    if re.match(r"^https?://", clean, re.IGNORECASE):
-        normalized = clean
-    elif clean.startswith("@"):
-        normalized = f"https://www.youtube.com/{clean.split('/', 1)[0].strip()}/shorts"
-    else:
-        normalized = f"ytsearch{max(1, int(limit))}:{clean}"
-
-    base_args = [
-        "--flat-playlist",
-        "--dump-single-json",
-        "--playlist-end",
-        str(max(1, int(limit))),
-        "--no-warnings",
-        "--ignore-errors",
-    ]
-    payload = json.loads(_run_yt_dlp([*base_args, normalized], timeout=60.0) or "{}")
-
+def _extract_candidates_from_playlist(payload: dict[str, Any], limit: int) -> list[ViralCandidate]:
     def _flatten(items: Any) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         if not isinstance(items, list):
@@ -227,73 +205,118 @@ def scan_channel_or_search(
         )
         if len(candidates) >= max(1, int(limit)):
             break
+    return candidates
+
+
+def _rank_candidates_with_gemini(
+    candidates: list[ViralCandidate],
+    *,
+    system_prompt: str,
+    prompt_context: str,
+    top_k: int,
+    api_key: str | None,
+    transport: httpx.BaseTransport | None,
+) -> list[ViralCandidate] | None:
+    items_ai = [
+        {
+            "video_id": c.video_id,
+            "title": c.title,
+            "channel": c.channel,
+            "duration_sec": c.duration_sec,
+            "view_count": c.view_count,
+        }
+        for c in candidates
+    ]
+    parsed, _ = generate_structured_json(
+        system_prompt,
+        f"{prompt_context}\nỨng viên:\n{json.dumps(items_ai, ensure_ascii=False)}\nTrả JSON: "
+        '{"ranked":[{"video_id":"...","viral_score":1..100,'
+        '"curiosity_hook":"...","reason":"..."}]}',
+        model=VIRALLS_AI_MODEL,
+        models=[VIRALLS_AI_MODEL],
+        api_key=api_key,
+        temperature=0.3,
+        timeout=25.0,
+        transport=transport,
+    )
+    by_id = {c.video_id: c for c in candidates}
+    ranked: list[ViralCandidate] = []
+    seen: set[str] = set()
+    for row in parsed.get("ranked") or []:
+        if not isinstance(row, dict):
+            continue
+        vid = str(row.get("video_id") or "").strip()
+        if vid not in by_id or vid in seen:
+            continue
+        seen.add(vid)
+        ranked.append(
+            by_id[vid].model_copy(
+                update={
+                    "viral_score": max(1, min(100, int(row.get("viral_score") or 75))),
+                    "curiosity_hook": str(row.get("curiosity_hook") or "").strip()
+                    or by_id[vid].title[:60],
+                    "reason": str(row.get("reason") or "").strip() or "AI đề xuất",
+                }
+            )
+        )
+        if len(ranked) >= top_k:
+            break
+    return sorted(ranked, key=lambda item: item.viral_score, reverse=True) if ranked else None
+
+
+def scan_channel_or_search(
+    target: str,
+    limit: int = 25,
+    *,
+    top_k: int = 5,
+    api_key: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> list[ViralCandidate]:
+    """Quét kênh / `@handle` / từ khóa bằng `--flat-playlist` (0 MB video) và chấm Top 5."""
+    clean = (target or "").strip()
+    if not clean:
+        raise ValueError("Thiếu URL kênh, @handle hoặc từ khóa tìm kiếm")
+    if re.match(r"^https?://", clean, re.IGNORECASE):
+        normalized = clean
+    elif clean.startswith("@"):
+        normalized = f"https://www.youtube.com/{clean.split('/', 1)[0].strip()}/shorts"
+    else:
+        normalized = f"ytsearch{max(1, int(limit))}:{clean}"
+
+    base_args = [
+        "--flat-playlist",
+        "--dump-single-json",
+        "--playlist-end",
+        str(max(1, int(limit))),
+        "--no-warnings",
+        "--ignore-errors",
+    ]
+    payload = json.loads(_run_yt_dlp([*base_args, normalized], timeout=60.0) or "{}")
+    candidates = _extract_candidates_from_playlist(payload, int(limit))
 
     if not candidates and clean.startswith("@") and normalized.endswith("/shorts"):
         alt = json.loads(
             _run_yt_dlp([*base_args, normalized[: -len("/shorts")] + "/videos"], timeout=60.0)
             or "{}"
         )
-        for e in _flatten(alt.get("entries"))[:limit]:
-            vid = str(e.get("id") or "").strip()
-            if vid:
-                candidates.append(
-                    ViralCandidate(
-                        video_id=vid,
-                        url=f"https://www.youtube.com/watch?v={vid}",
-                        title=str(e.get("title") or vid),
-                    )
-                )
+        candidates = _extract_candidates_from_playlist(alt, int(limit))
 
     if not candidates:
         return []
 
     try:
-        items_ai = [
-            {
-                "video_id": c.video_id,
-                "title": c.title,
-                "channel": c.channel,
-                "duration_sec": c.duration_sec,
-                "view_count": c.view_count,
-            }
-            for c in candidates
-        ]
-        parsed, _ = generate_structured_json(
-            f"Bạn là biên tập viên YouTube Shorts tiếng Việt. Chấm tối đa {top_k} video hút view.",
-            f"Ứng viên:\n{json.dumps(items_ai, ensure_ascii=False)}\nTrả JSON: "
-            '{"ranked":[{"video_id":"...","viral_score":1..100,'
-            '"curiosity_hook":"...","reason":"..."}]}',
-            model=VIRALLS_AI_MODEL,
-            models=[VIRALLS_AI_MODEL],
+        ranked = _rank_candidates_with_gemini(
+            candidates,
+            system_prompt=(
+                f"Bạn là biên tập viên YouTube Shorts tiếng Việt. Chấm tối đa {top_k} video."
+            ),
+            prompt_context=f"Truy vấn: {clean}",
+            top_k=top_k,
             api_key=api_key,
-            temperature=0.35,
-            timeout=25.0,
             transport=transport,
         )
-        by_id = {c.video_id: c for c in candidates}
-        ranked: list[ViralCandidate] = []
-        seen: set[str] = set()
-        for row in parsed.get("ranked") or []:
-            if not isinstance(row, dict):
-                continue
-            vid = str(row.get("video_id") or "").strip()
-            if vid not in by_id or vid in seen:
-                continue
-            seen.add(vid)
-            ranked.append(
-                by_id[vid].model_copy(
-                    update={
-                        "viral_score": max(1, min(100, int(row.get("viral_score") or 70))),
-                        "curiosity_hook": str(row.get("curiosity_hook") or "").strip()
-                        or by_id[vid].title[:60],
-                        "reason": str(row.get("reason") or "").strip() or "AI Radar đề xuất",
-                    }
-                )
-            )
-            if len(ranked) >= top_k:
-                break
         if ranked:
-            return sorted(ranked, key=lambda item: item.viral_score, reverse=True)
+            return ranked
     except Exception as exc:
         logger.info("Channel Radar dùng fallback offline (%s)", exc)
 
@@ -325,6 +348,102 @@ def scan_channel_or_search(
                 ),
                 "curiosity_hook": c.curiosity_hook or c.title[:60],
                 "reason": c.reason or f"{c.view_count:,} lượt xem, {c.duration_sec:.0f}s",
+            }
+        )
+        for i, c in enumerate(ordered)
+    ]
+
+
+def build_topic_search_query(topic_prompt: str) -> str:
+    """Rút truy vấn YouTube gọn sắc từ câu chat tự nhiên của người dùng."""
+    stripped = _TOPIC_FILLER_RE.sub(" ", topic_prompt or "")
+    cleaned = " ".join(re.findall(r"[^\W_]+(?:[-][^\W_]+)?", stripped))
+    if len(cleaned) < 4:
+        cleaned = " ".join((topic_prompt or "").split()[:10])
+    tokens = cleaned.split()[:8]
+    q = " ".join(tokens).strip()
+    if q and "đánh giá" not in q.lower() and "review" not in q.lower() and len(tokens) <= 6:
+        q = f"{q} đánh giá review thực tế"
+    return q or (topic_prompt or "").strip()[:80]
+
+
+def discover_sources_for_topic(
+    topic_prompt: str,
+    *,
+    limit: int = 6,
+    top_k: int = 2,
+    api_key: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> list[ViralCandidate]:
+    """Tự tìm 1-2 video review/thực tế uy tín trên YouTube (0 MB tải trước) cho Topic-Chat."""
+    clean_topic = (topic_prompt or "").strip()
+    if not clean_topic:
+        raise ValueError("Thiếu chủ đề / câu chat để tìm nguồn YouTube")
+    n_fetch = max(2, min(10, int(limit)))
+    search_query = build_topic_search_query(clean_topic)
+    base_args = [
+        "--flat-playlist",
+        "--dump-single-json",
+        "--playlist-end",
+        str(n_fetch),
+        "--no-warnings",
+        "--ignore-errors",
+    ]
+    payload = json.loads(
+        _run_yt_dlp([*base_args, f"ytsearch{n_fetch}:{search_query}"], timeout=60.0) or "{}"
+    )
+    candidates = _extract_candidates_from_playlist(payload, n_fetch)
+    if not candidates:
+        return []
+
+    non_live = [c for c in candidates if c.duration_sec >= 25.0] or candidates
+    reviews = [c for c in non_live if 60.0 <= c.duration_sec <= 1500.0]
+    pool = reviews if len(reviews) >= 2 else non_live
+
+    try:
+        ranked = _rank_candidates_with_gemini(
+            pool,
+            system_prompt=(
+                "Bạn là biên tập viên tìm nguồn video tư liệu thực tế (review/phân tích uy tín) "
+                "khớp đúng chủ đề để làm YouTube Shorts. "
+                "Tránh video quảng cáo sáo rỗng, ca nhạc hoặc tiêu đề câu view."
+            ),
+            prompt_context=(
+                f"Chủ đề người dùng yêu cầu: {clean_topic}\n"
+                f"Chọn tối đa {top_k} video giàu hình ảnh thực tế và thông tin xác thực nhất."
+            ),
+            top_k=max(1, int(top_k)),
+            api_key=api_key,
+            transport=transport,
+        )
+        if ranked:
+            return ranked
+    except Exception as exc:
+        logger.info("Topic source discovery dùng fallback offline (%s)", exc)
+
+    max_v = max((c.view_count for c in pool), default=1) or 1
+    ordered = sorted(
+        pool,
+        key=lambda c: (
+            (c.view_count / max_v)
+            + (
+                0.35
+                if 120.0 <= c.duration_sec <= 1200.0
+                else (0.15 if c.duration_sec >= 45.0 else 0.0)
+            ),
+            c.view_count,
+        ),
+        reverse=True,
+    )[: max(1, int(top_k))]
+    return [
+        c.model_copy(
+            update={
+                "viral_score": max(
+                    60, min(98, int(round(68 + (c.view_count / max_v) * 24 - i * 3)))
+                ),
+                "curiosity_hook": c.title[:70],
+                "reason": c.reason
+                or f"Nguồn review phù hợp ({c.duration_sec:.0f}s, {c.view_count:,} views)",
             }
         )
         for i, c in enumerate(ordered)
@@ -754,6 +873,67 @@ def _build_single_chapter_segments(
     )
 
 
+def _ensure_multi_window_spread(
+    segs: list[SelectedSegment],
+    chapters: Sequence[dict[str, Any]],
+    entries: Sequence[tuple[float, str]],
+    main_end: float,
+    dur: float,
+    *,
+    max_total_s: float,
+    context_notes: str = "",
+) -> list[SelectedSegment]:
+    """Đảm bảo video dài >180s lấy đủ 3–4 lát cảnh trải từ 10% đến 85%, tránh intro/outro."""
+    if dur <= 180.0 or main_end <= 120.0:
+        return segs
+    has_spread = (
+        len(segs) >= 3
+        and max(s.orig_end for s in segs) >= main_end * 0.50
+        and any(s.orig_start >= main_end * 0.10 for s in segs)
+    )
+    if has_spread:
+        return segs
+
+    n_win = 4 if max_total_s >= 75.0 else 3
+    seg_len = min(22.0, max(16.0, round((max_total_s * 0.72) / n_win, 1)))
+    lo_bound = max(8.0, main_end * 0.10)
+    hi_bound = max(lo_bound + seg_len * n_win, min(main_end - seg_len, dur * 0.85 - seg_len))
+    span = max(seg_len, hi_bound - lo_bound)
+    keywords = {
+        tok for tok in re.findall(r"[^\W_]+", (context_notes or "").lower()) if len(tok) >= 3
+    }
+
+    rows: list[dict[str, Any]] = []
+    for idx in range(n_win):
+        band_lo = lo_bound + (span * idx) / n_win
+        band_hi = lo_bound + (span * (idx + 1)) / n_win
+        target_t = lo_bound + (span * idx) / max(1, n_win - 1)
+        if entries and keywords:
+            best_t, best_hits = target_t, 0
+            for t_sec, txt in entries:
+                if band_lo <= t_sec <= min(band_hi, hi_bound):
+                    hits = sum(1 for kw in keywords if kw in txt.lower())
+                    if hits > best_hits:
+                        best_t, best_hits = t_sec, hits
+            if best_hits > 0:
+                target_t = best_t
+        ch_t = _find_chapter(target_t + seg_len * 0.5, chapters)
+        if ch_t and _SPONSOR_OUTRO_RE.search(ch_t):
+            target_t = max(lo_bound, target_t - seg_len * 1.2)
+        st = round(max(lo_bound, min(hi_bound, target_t)), 2)
+        en = round(min(main_end, st + seg_len), 2)
+        rows.append(
+            {
+                "orig_start": st,
+                "orig_end": en,
+                "chapter_title": _find_chapter((st + en) / 2.0, chapters),
+                "reason": f"Đa lát cảnh {idx + 1}/{n_win} ({_fmt_mmss(st)}-{_fmt_mmss(en)})",
+            }
+        )
+    spread = _normalize_segments(rows, chapters, dur, max_total_s=max_total_s)
+    return spread or segs
+
+
 def select_story_segments_detailed(
     meta: dict[str, Any],
     duration_sec: float,
@@ -764,7 +944,7 @@ def select_story_segments_detailed(
     api_key: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[list[SelectedSegment], list[str], str]:
-    """Chọn phân đoạn kể chuyện chính (1 câu chuyện nếu Listicle, hoặc trải đều tới cao trào)."""
+    """Chọn phân đoạn kể chuyện (1 chương nếu Listicle, hoặc đa lát 10%-85% cho video dài)."""
     dur = max(0.0, float(duration_sec))
     if dur <= SHORT_CLIP_MAX_SEC:
         return (
@@ -795,6 +975,15 @@ def select_story_segments_detailed(
     is_listicle = bool(_LISTICLE_TITLE_RE.search(title))
     is_multi = (is_listicle and len(content_chs) >= 3) or (len(content_chs) >= 8 and dur > 300.0)
     is_chapterless_listicle = is_listicle and not content_chs and dur > 180.0
+    multi_win_rule = (
+        f"\n- Video dài {dur:.0f}s (>180s): BẮT BUỘC chọn 3–4 đoạn (mỗi đoạn 15–25s) trải đều từ "
+        f"10% đến 85% thời lượng ({main_end * 0.10:.0f}s..{main_end * 0.85:.0f}s); "
+        "ƯU TIÊN ngoại thất, khoang lái, động cơ, vận hành thực tế "
+        "và đoạn trả lời Ghi chú/Góc khai thác; "
+        "TRÁNH đoạn mở đầu <10% (host đứng nói) và đoạn sponsor/outro >85%."
+        if dur > 180.0 and not is_multi
+        else ""
+    )
 
     try:
         outline = _summarize_transcript(entries, main_end, max_chars=6500)
@@ -804,7 +993,8 @@ def select_story_segments_detailed(
         )
         parsed, _ = generate_structured_json(
             "Bạn là đạo diễn biên tập video dài thành YouTube Shorts 1 chủ đề trọng tâm.",
-            f"Tiêu đề: {title}\nThời lượng: {dur:.1f}s\nGhi chú: {context_notes[:400]}\n"
+            f"Tiêu đề: {title}\nThời lượng: {dur:.1f}s\n"
+            f"Ghi chú/Góc khai thác: {context_notes[:400]}{multi_win_rule}\n"
             f"Chapters:\n{ch_txt or '(none)'}\nTranscript:\n{outline[:5000]}\n"
             'Trả JSON: {"selected_story_chapter":"...","climax_facts":'
             '[{"timestamp_sec":0,"fact":"..."}],"segments":'
@@ -865,6 +1055,15 @@ def select_story_segments_detailed(
                 raw_segs, chapters, dur, max_total_s=float(cfg["max_total_s"])
             )
             if norm:
+                norm = _ensure_multi_window_spread(
+                    norm,
+                    chapters,
+                    entries,
+                    main_end,
+                    dur,
+                    max_total_s=float(cfg["max_total_s"]),
+                    context_notes=context_notes,
+                )
                 return norm, facts, ""
     except Exception as exc:
         logger.info("select_story_segments dùng fallback (%s)", exc)
@@ -879,6 +1078,21 @@ def select_story_segments_detailed(
                 [],
                 str(chosen.get("title") or ""),
             )
+
+    if dur > 180.0:
+        return (
+            _ensure_multi_window_spread(
+                [],
+                chapters,
+                entries,
+                main_end,
+                dur,
+                max_total_s=float(cfg["max_total_s"]),
+                context_notes=context_notes,
+            ),
+            [],
+            "",
+        )
 
     n_fb = int(cfg["n_fallback"])
     s_len = float(cfg["seg_len_fallback"])
@@ -1138,6 +1352,9 @@ def ingest_source(
     enable_whisper_transcript: bool | None = None,
     target_duration_preset: TargetDurationPreset = "standard_65s",
     context_notes: str = "",
+    story_angle: str = "",
+    topic_prompt: str = "",
+    input_mode: str = "guided_link",
 ) -> IngestResult:
     """Probe metadata 0 MB rồi tải `<=90s` hoặc trích ghép đa phân đoạn cho video dài."""
     clean_url = (url or "").strip()
@@ -1191,7 +1408,9 @@ def ingest_source(
             duration_sec,
             entries,
             target_duration_preset=target_duration_preset,
-            context_notes=context_notes,
+            context_notes="\n".join(
+                p for p in (story_angle, topic_prompt, context_notes) if p.strip()
+            ),
             api_key=api_key,
             transport=transport,
         )
@@ -1331,6 +1550,9 @@ def ingest_source(
     )
     source_meta = SourceMeta(
         url=str(meta.get("webpage_url") or clean_url),
+        input_mode="topic_chat" if input_mode == "topic_chat" else "guided_link",
+        topic_prompt=(topic_prompt or "").strip(),
+        story_angle=(story_angle or "").strip(),
         platform=str(meta.get("extractor_key") or "youtube").lower(),
         video_id=str(meta.get("id") or ""),
         channel_name=str(meta.get("channel") or meta.get("uploader") or "").strip(),

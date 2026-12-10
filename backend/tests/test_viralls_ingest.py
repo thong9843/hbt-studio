@@ -14,6 +14,7 @@ from hbt.pipeline.ffutil import ffmpeg_exe
 from hbt.viralls.director.ingest import (
     _build_dl_cmd,
     attach_shot_transcripts,
+    discover_sources_for_topic,
     ingest_source,
     scan_channel_or_search,
     select_story_segments_detailed,
@@ -239,3 +240,100 @@ def test_lru_cache_eviction(tmp_path: Path) -> None:
     assert not s_old.exists()
     assert s_new.exists()
     assert load_viralls_project(ws, "old-proj").slug == "old-proj"
+
+
+def test_discover_sources_for_topic_and_multi_window_ingest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    search_payload = {
+        "entries": [
+            {
+                "id": "cam1",
+                "title": "Đánh giá chi tiết Toyota Camry 2022 sau 2 năm sử dụng",
+                "channel": "AutoPro VN",
+                "duration": 660,
+                "view_count": 320_000,
+            },
+            {
+                "id": "cam2",
+                "title": "Short quảng cáo Camry 12s",
+                "channel": "Ads",
+                "duration": 12,
+                "view_count": 10_000,
+            },
+            {
+                "id": "cam3",
+                "title": "Vì sao người Việt vẫn chọn Toyota Camry 2022?",
+                "channel": "Xe Hay",
+                "duration": 540,
+                "view_count": 280_000,
+            },
+        ]
+    }
+    calls: list[list[str]] = []
+
+    def fake_ytdlp(args: list[str], *, timeout: float = 180.0) -> str:
+        _ = timeout
+        calls.append(args)
+        return json.dumps(search_payload)
+
+    monkeypatch.setattr("hbt.viralls.director.ingest._run_yt_dlp", fake_ytdlp)
+
+    def gemini_rank(_req: httpx.Request) -> httpx.Response:
+        ranked = [
+            {
+                "video_id": "cam1",
+                "viral_score": 94,
+                "curiosity_hook": "Camry 2022 thực tế",
+                "reason": "Review chi tiết 11 phút",
+            },
+            {
+                "video_id": "cam3",
+                "viral_score": 89,
+                "curiosity_hook": "Lý do chọn Camry",
+                "reason": "Phân tích sâu",
+            },
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": json.dumps({"ranked": ranked})}]}}]
+            },
+        )
+
+    picked = discover_sources_for_topic(
+        "Làm video về sự thật Toyota Camry 2022 vì sao trở nên hot",
+        limit=6,
+        top_k=2,
+        api_key="AIzaSyTestKey123456789012345678901234",
+        transport=httpx.MockTransport(gemini_rank),
+    )
+    assert calls and any(a.startswith("ytsearch6:") for a in calls[0])
+    assert [c.video_id for c in picked] == ["cam1", "cam3"]
+
+    # Multi-window ingest cho video review dài 660s: AI trả mỗi khúc đầu -> tự trải đều 10%-85%
+    meta_long = {
+        "title": "Đánh giá Honda CR-V cũ tầm 400 triệu",
+        "chapters": [
+            {"start_time": 0.0, "end_time": 45.0, "title": "Intro"},
+            {"start_time": 45.0, "end_time": 610.0, "title": "Trải nghiệm thực tế"},
+            {"start_time": 610.0, "end_time": 660.0, "title": "Outro"},
+        ],
+    }
+    entries = [
+        (120.0, "Ngoại thất Honda CR-V 2014 rất bền dáng"),
+        (310.0, "Hàng ghế sau và cốp rộng vượt trội xe hạng B mới"),
+        (460.0, "Mức tiêu hao nhiên liệu và bảo dưỡng CR-V 400 triệu"),
+    ]
+    segs, _facts, _ch = select_story_segments_detailed(
+        meta_long,
+        660.0,
+        entries,
+        target_duration_preset="short_45s",
+        context_notes="So sánh mua Honda CR-V cũ tầm 400 triệu với xe hạng B mới",
+        api_key="",
+    )
+    assert 3 <= len(segs) <= 4
+    assert segs[0].orig_start >= 55.0
+    assert segs[-1].orig_end <= 610.0
+    assert (segs[-1].orig_start - segs[0].orig_start) >= 240.0

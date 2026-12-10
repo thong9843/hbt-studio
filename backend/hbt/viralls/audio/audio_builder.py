@@ -376,6 +376,61 @@ def _place_audio(
         dst[s0 : s0 + take] += src[:take]
 
 
+def _extract_source_pause_audio(
+    source_path: Path,
+    src_start: float,
+    src_end: float,
+    out_wav: Path,
+) -> np.ndarray | None:
+    """Trích tiếng nhân vật gốc (`pause_listen`) tại `[src_start, src_end]` chuẩn 44.1kHz."""
+    src = Path(source_path)
+    if not src.is_file():
+        return None
+    span = max(0.3, float(src_end) - float(src_start))
+    try:
+        run_ffmpeg_low_prio(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-ss",
+                f"{max(0.0, float(src_start)):.3f}",
+                "-t",
+                f"{span:.3f}",
+                "-i",
+                str(src),
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                str(MASTER_SR),
+                "-c:a",
+                "pcm_s16le",
+                str(out_wav),
+            ],
+            timeout=20.0,
+        )
+        if not out_wav.is_file():
+            return None
+        arr = read_wav_stereo_float32(out_wav)
+        if len(arr) == 0:
+            return None
+        rms = float(np.sqrt(np.mean(arr**2)))
+        if rms > 1e-4:
+            # Đưa âm lượng câu nói gốc tương đương giọng thuyết minh (~0.16 RMS, trần peak 0.85)
+            gain = min(4.0, 0.16 / rms)
+            arr = arr * np.float32(gain)
+            peak = float(np.max(np.abs(arr)))
+            if peak > 0.85:
+                arr = arr * np.float32(0.85 / peak)
+        fade_n = min(len(arr) // 6, int(0.025 * MASTER_SR))
+        if fade_n > 2:
+            ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)[:, None]
+            arr[:fade_n] *= ramp
+            arr[-fade_n:] *= ramp[::-1]
+        return arr
+    except Exception:
+        return None
+
+
 def build_audio_track(
     media_plan: MediaPlan,
     story_plan: StoryPlan,
@@ -393,7 +448,7 @@ def build_audio_track(
     used_fallback_tts: bool = False,
 ) -> AudioTrack:
     """Dựng `viralls_voice_full.wav` + BGM skip intro + SFX twist -> `viralls_master_audio.wav`."""
-    _ = source_path, mute_source_on_vo
+    _ = mute_source_on_vo
     bdir = Path(build_dir)
     bdir.mkdir(parents=True, exist_ok=True)
     total_dur = max(0.5, float(media_plan.total_duration_sec))
@@ -411,6 +466,19 @@ def build_audio_track(
         e0 = int(round(mb.timeline_end * MASTER_SR))
         if mb.orig_audio_mode == "pause_listen":
             pause_regions.append((s0, e0))
+            if mb.subclips:
+                sc0 = mb.subclips[0]
+                q_st, q_en = sc0.src_start, sc0.src_end
+            else:
+                q_st, q_en = 0.0, mb.duration_sec
+            tmp_quote = bdir / f"pause_{mb.beat_id}.wav"
+            try:
+                q_arr = _extract_source_pause_audio(source_path, q_st, q_en, tmp_quote)
+                if q_arr is not None and len(q_arr) > 0:
+                    max_n = int(round(mb.duration_sec * MASTER_SR))
+                    _place_audio(voice_buf, q_arr, s0, max_samples=max_n)
+            finally:
+                tmp_quote.unlink(missing_ok=True)
             continue
         if mb.evidence_mode == "sfx_evidence":
             sfx_ev_regions.append((s0, e0))

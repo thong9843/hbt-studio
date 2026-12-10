@@ -411,6 +411,8 @@ def render_viralls(
         foreign_brand_broll_used=media_plan.foreign_brand_broll_used,
         monotonic_timeline_violations=media_plan.monotonic_timeline_violations,
         zoom_snapback_events=media_plan.zoom_snapback_events,
+        talking_head_cabin_ratio=media_plan.talking_head_cabin_ratio,
+        subject_matched_wikimedia_ratio=media_plan.subject_matched_wikimedia_ratio,
         layout_spec_summary=layout.summary(),
         render_wall_s=manifest.render_wall_s,
         render_fps=manifest.render_fps,

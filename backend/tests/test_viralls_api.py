@@ -555,3 +555,98 @@ def test_viralls_regenerate_script_and_references_export(tmp_path: Path) -> None
     assert r_pkg.status_code == 200
     assert ref_url in r_pkg.json()["packaging"]["publish_txt"]
     assert src.is_file()
+
+
+def test_viralls_topic_chat_and_guided_link_create_api(tmp_path: Path) -> None:
+    client, ws = _make_client(tmp_path)
+
+    def fake_discover(topic: str, **kwargs):
+        _ = topic, kwargs
+        return [
+            ViralCandidate(
+                video_id="camry22",
+                url="https://www.youtube.com/watch?v=camry22",
+                title="Toyota Camry 2022 Review",
+                duration_sec=480.0,
+            )
+        ]
+
+    def fake_ingest(url: str, dest_dir: Path, **kwargs):
+        src = _make_tiny_mp4(dest_dir / "build" / "source.mp4", duration=4.0)
+        return IngestResult(
+            source_path=src,
+            source_meta=SourceMeta(
+                url=url,
+                input_mode=kwargs.get("input_mode", "guided_link"),
+                topic_prompt=kwargs.get("topic_prompt", ""),
+                story_angle=kwargs.get("story_angle", ""),
+                video_id="camry22",
+                original_title="Toyota Camry 2022 Review",
+                duration_sec=4.0,
+            ),
+            transcript="Camry 2022 thực tế.",
+        )
+
+    def fake_script(src_path: Path, src_meta: SourceMeta, **kwargs):
+        cs_path = Path(
+            kwargs.get("contact_sheet_path") or (src_path.parent.parent / "contact_sheet.jpg")
+        )
+        cs_path.write_bytes(b"fake")
+        return VirallsScriptResult(
+            headline_text="SỰ THẬT TOYOTA CAMRY 2022",
+            thumbnail_hook="CAMRY 2022",
+            hero_beat_id="b01",
+            central_subject="Toyota Camry 2022",
+            core_thesis="Camry 2022 giữ giá và rộng rãi.",
+            beats=[
+                VirallsBeat(
+                    id="b01",
+                    beat_role="hook",
+                    src_start=0.0,
+                    src_end=3.5,
+                    voice="Toyota Camry 2022 có đáng tiền?",
+                )
+            ],
+            thumbnail=ThumbnailConfig(
+                preset="red_spotlight", hook_text="CAMRY 2022", hero_beat_id="b01"
+            ),
+            contact_sheet=ContactSheetMeta(
+                image_path=cs_path,
+                width=320,
+                height=180,
+                cols=1,
+                rows=1,
+                frame_count=1,
+                duration_sec=4.0,
+            ),
+        )
+
+    with (
+        patch("hbt.viralls.director.ingest.discover_sources_for_topic", side_effect=fake_discover),
+        patch("hbt.viralls.director.ingest.ingest_source", side_effect=fake_ingest),
+        patch(
+            "hbt.viralls.director.story_director.generate_viralls_script", side_effect=fake_script
+        ),
+    ):
+        r = client.post(
+            "/api/viralls/projects",
+            json={
+                "mode": "topic_chat",
+                "topic_prompt": "Sự thật Toyota Camry 2022 vì sao hot",
+                "slug": "camry-chat-test",
+            },
+        )
+        assert r.status_code == 202
+        job_id = r.json()["job_id"]
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            j = client.get(f"/api/jobs/{job_id}").json()
+            if j["status"] == "done":
+                break
+            time.sleep(0.03)
+        assert client.get(f"/api/jobs/{job_id}").json()["status"] == "done"
+
+    detail = client.get("/api/viralls/projects/camry-chat-test").json()
+    assert detail["project"]["source"]["input_mode"] == "topic_chat"
+    assert detail["project"]["source"]["topic_prompt"] == "Sự thật Toyota Camry 2022 vì sao hot"
+    assert detail["project"]["script_meta"]["central_subject"] == "Toyota Camry 2022"

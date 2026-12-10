@@ -30,6 +30,7 @@ from hbt.viralls.models import (
     DEFAULT_VIRALLS_DIRECTOR_MODEL,
     CalloutRevealMode,
     FrameLayout,
+    InputMode,
     NarrativeMode,
     NarrativeTone,
     ScriptMeta,
@@ -68,7 +69,10 @@ class VirallsRadarBody(BaseModel):
 
 
 class VirallsCreateBody(BaseModel):
-    url: str = Field(min_length=4, max_length=1500)
+    mode: InputMode = "guided_link"
+    url: str = Field(default="", max_length=1500)
+    topic_prompt: str = Field(default="", max_length=2000)
+    story_angle: str = Field(default="", max_length=600)
     slug: str | None = None
     frame_layout: FrameLayout = "smart_blur"
     narrative_tone: NarrativeTone = "shock_twist"
@@ -85,6 +89,8 @@ class VirallsCreateBody(BaseModel):
 
 class VirallsRegenerateScriptBody(BaseModel):
     narrative_tone: NarrativeTone | None = None
+    topic_prompt: str | None = None
+    story_angle: str | None = None
     context_notes: str | None = None
     reference_urls: list[str] | None = None
     callout_reveal_mode: CalloutRevealMode | None = None
@@ -237,9 +243,12 @@ def scan_viralls_radar(body: VirallsRadarBody) -> dict[str, Any]:
 
 @router.post("/projects", status_code=202)
 def create_viralls_project_job(body: VirallsCreateBody, state: State) -> dict[str, Any]:
-    """Khởi tạo job nền Viralls (Ingest -> Contact Sheet -> Vision Director -> project.json)."""
+    """Khởi tạo job nền Viralls (Topic-Chat / Guided-Link -> Ingest -> Director -> project.json)."""
     job = state.jobs.submit_viralls_create(
+        mode=body.mode,
         url=body.url,
+        topic_prompt=body.topic_prompt,
+        story_angle=body.story_angle,
         slug=body.slug,
         frame_layout=body.frame_layout,
         narrative_tone=body.narrative_tone,
@@ -340,6 +349,10 @@ def regenerate_viralls_script(
 
     next_source = current.source
     src_updates: dict[str, Any] = {}
+    if body.topic_prompt is not None:
+        src_updates["topic_prompt"] = body.topic_prompt.strip()
+    if body.story_angle is not None:
+        src_updates["story_angle"] = body.story_angle.strip()
     if body.context_notes is not None:
         src_updates["context_notes"] = body.context_notes.strip()
     if body.reference_urls is not None:
@@ -393,6 +406,8 @@ def regenerate_viralls_script(
         narrative_mode=next_style.narrative_mode,
         contact_sheet_path=cs_file,
         context_notes=next_source.context_notes,
+        topic_prompt=next_source.topic_prompt,
+        story_angle=next_source.story_angle,
         reference_urls=next_source.reference_urls,
         callout_reveal_mode=next_style.callout_reveal_mode,
         mute_source_on_vo=next_style.mute_source_on_vo,
@@ -407,7 +422,9 @@ def regenerate_viralls_script(
     final_wiki_credits = list(script_res.wikimedia_credits)
     if any(b.visual_source == "wikimedia_photo" for b in final_beats):
         try:
-            subj = script_res.story_blueprint.central_subject if script_res.story_blueprint else ""
+            subj = script_res.central_subject or (
+                script_res.story_blueprint.central_subject if script_res.story_blueprint else ""
+            )
             final_beats, final_wiki_credits = resolve_wikimedia_for_beats(
                 final_beats,
                 state.settings.library_dir,
@@ -431,6 +448,7 @@ def regenerate_viralls_script(
     final_source = next_source.model_copy(
         update={
             "banned_shot_ids": script_res.banned_shot_ids,
+            "talking_head_cabin_shot_ids": script_res.talking_head_cabin_shot_ids,
             "shots": script_res.shots or next_source.shots,
         }
     )
@@ -449,6 +467,13 @@ def regenerate_viralls_script(
                 director_model_used=dir_used,
                 fallback_reason=script_res.fallback_reason,
                 story_blueprint=script_res.story_blueprint,
+                central_subject=script_res.central_subject,
+                core_thesis=script_res.core_thesis,
+                spoken_narrative=script_res.spoken_narrative,
+                talking_head_cabin_shot_ids=script_res.talking_head_cabin_shot_ids,
+                burned_in_text_banned_ids=script_res.burned_in_text_banned_ids,
+                off_topic_meme_banned_ids=script_res.off_topic_meme_banned_ids,
+                off_topic_brand_banned_ids=script_res.off_topic_brand_banned_ids,
             ),
         }
     )

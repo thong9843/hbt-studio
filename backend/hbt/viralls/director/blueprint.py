@@ -327,6 +327,12 @@ def detect_dangling_anaphora(beats: Sequence[Any]) -> list[str]:
     prior_tokens: set[str] = set()
     issues: list[str] = []
     for idx, b in enumerate(beats):
+        orig_m = str(
+            (b.get("orig_audio_mode") if isinstance(b, dict) else getattr(b, "orig_audio_mode", ""))
+            or ""
+        ).lower()
+        if orig_m == "pause_listen":
+            continue
         bid = str(
             (b.get("id") if isinstance(b, dict) else getattr(b, "id", "")) or f"b{idx + 1:02d}"
         )
@@ -380,6 +386,12 @@ def detect_early_spoiler(
     leaked_all: list[str] = []
     for idx_b, b in enumerate(beats):
         if infer_slot_type(b, idx_b, len(beats)) not in ("hook_bait", "setup_misdirect"):
+            continue
+        b_orig = str(
+            (b.get("orig_audio_mode") if isinstance(b, dict) else getattr(b, "orig_audio_mode", ""))
+            or ""
+        ).lower()
+        if b_orig == "pause_listen":
             continue
         b_voice = str((b.get("voice") if isinstance(b, dict) else getattr(b, "voice", "")) or "")
         m_rev = _PREMATURE_REVEAL_RE.search(b_voice)
@@ -499,6 +511,9 @@ def validate_viral_blueprint(
         close_n += int(sl == "closing_payoff")
 
         voice = str(b.get("voice") or "").strip()
+        orig_mode_b = str(b.get("orig_audio_mode") or "").strip().lower()
+        if orig_mode_b == "pause_listen" and not voice:
+            continue
         if re.match(r"(?i)^\s*(?:giọng|tông\s+giọng|nhịp\s+đọc|âm\s+hưởng)\b", voice):
             issues.append(
                 f"{b.get('id', f'b{i + 1}')} viết chú thích tông giọng thay lời bình: '{voice}'."

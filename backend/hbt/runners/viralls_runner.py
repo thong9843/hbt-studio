@@ -26,7 +26,12 @@ def unique_viralls_slug(ws: Path, url: str, requested_slug: str | None = None) -
         base = slugify_viralls(requested_slug)
     else:
         m = re.search(r"(?:v=|/shorts/|youtu\.be/|/video/)([A-Za-z0-9_-]{5,18})", url or "")
-        raw_hint = f"viralls-{m.group(1).lower()}" if m else f"viralls-{uuid.uuid4().hex[:6]}"
+        if m:
+            raw_hint = f"viralls-{m.group(1).lower()}"
+        elif url and url.strip():
+            raw_hint = f"viralls-{slugify_viralls(url.strip()[:36])}"
+        else:
+            raw_hint = f"viralls-{uuid.uuid4().hex[:6]}"
         base = slugify_viralls(raw_hint)
     if not (root / base).exists():
         return base
@@ -37,9 +42,9 @@ def unique_viralls_slug(ws: Path, url: str, requested_slug: str | None = None) -
 
 
 def run_viralls_create(manager: JobManager, job: Job) -> None:
-    """Thực thi chuỗi Ingest -> Contact Sheet -> AI Vision Director cho dự án Viralls."""
+    """Thực thi Topic-Discovery -> Multi-Window Ingest -> 3-Stage Director cho Viralls."""
     from hbt.jobs import CANCELLED, DONE, FAILED
-    from hbt.viralls.director.ingest import ingest_source
+    from hbt.viralls.director.ingest import discover_sources_for_topic, ingest_source
     from hbt.viralls.director.story_director import generate_viralls_script
     from hbt.viralls.media.wikimedia_filter import resolve_wikimedia_for_beats
     from hbt.viralls.models import (
@@ -52,7 +57,14 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
     from hbt.viralls.storage import save_viralls_project, viralls_project_dir
 
     opts: dict[str, Any] = getattr(job, "viralls_create_options", {}) or {}
+    mode = (
+        "topic_chat"
+        if str(opts.get("mode") or "").strip().lower() == "topic_chat"
+        else "guided_link"
+    )
     url = str(opts.get("url") or "").strip()
+    topic_prompt = str(opts.get("topic_prompt") or "").strip()
+    story_angle = str(opts.get("story_angle") or "").strip()
     frame_layout = str(opts.get("frame_layout") or "smart_blur")
     tone = str(opts.get("narrative_tone") or "shock_twist")
     voice_id = str(opts.get("voice_id") or "adam_bua")
@@ -79,19 +91,42 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
     try:
         with cancel.use_token(job.token):
             job.token.check()
-            job._progress(10.0, "Tải nguồn", "Đang tải video nguồn & trích thoại Whisper...")
+            if mode == "topic_chat" and not url:
+                if reference_urls:
+                    url = reference_urls[0]
+                else:
+                    job._progress(
+                        5.0, "Tìm nguồn", "Đang tìm video thực tế khớp chủ đề trên YouTube..."
+                    )
+                    discovered = discover_sources_for_topic(topic_prompt, limit=6, top_k=2)
+                    if not discovered:
+                        raise RuntimeError(
+                            f"Không tìm thấy video nguồn phù hợp cho chủ đề '{topic_prompt}'"
+                        )
+                    url = discovered[0].url
+                    for cand in discovered[1:]:
+                        if cand.url and cand.url not in reference_urls:
+                            reference_urls.append(cand.url)
+            job.token.check()
+            job._progress(12.0, "Tải nguồn", "Đang tải video nguồn & trích thoại Whisper...")
             ing = ingest_source(
                 url,
                 pdir,
                 workspace_dir=ws,
                 target_duration_preset=target_duration_preset,  # type: ignore[arg-type]
                 context_notes=context_notes,
+                story_angle=story_angle,
+                topic_prompt=topic_prompt,
+                input_mode=mode,
             )
             job.token.check()
 
             eff_transcript = (ing.transcript or ing.source_meta.transcript or "").strip()
             eff_source = ing.source_meta.model_copy(
                 update={
+                    "input_mode": mode,
+                    "topic_prompt": topic_prompt,
+                    "story_angle": story_angle,
                     "transcript": eff_transcript,
                     "context_notes": context_notes,
                     "reference_urls": reference_urls,
@@ -101,7 +136,7 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
             job._progress(
                 45.0,
                 "AI Vision Director",
-                "Đang trích Contact Sheet & phân tích kịch bản Gemini Vision...",
+                "Đang phân tích sự thật, viết văn nói & phân cảnh...",
             )
             script_res = generate_viralls_script(
                 ing.source_path,
@@ -111,6 +146,8 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
                 narrative_mode=narrative_mode,  # type: ignore[arg-type]
                 contact_sheet_path=pdir / "contact_sheet.jpg",
                 context_notes=context_notes,
+                topic_prompt=topic_prompt,
+                story_angle=story_angle,
                 reference_urls=reference_urls,
                 callout_reveal_mode=callout_reveal_mode,  # type: ignore[arg-type]
                 mute_source_on_vo=mute_source_on_vo,
@@ -125,7 +162,7 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
             final_wiki_credits = list(script_res.wikimedia_credits)
             if any(b.visual_source == "wikimedia_photo" for b in final_beats):
                 try:
-                    subj = (
+                    subj = script_res.central_subject or (
                         script_res.story_blueprint.central_subject
                         if script_res.story_blueprint
                         else ""
@@ -143,6 +180,7 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
             saved_source = eff_source.model_copy(
                 update={
                     "banned_shot_ids": script_res.banned_shot_ids,
+                    "talking_head_cabin_shot_ids": script_res.talking_head_cabin_shot_ids,
                     "shots": script_res.shots or eff_source.shots,
                 }
             )
@@ -173,6 +211,13 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
                     director_model_used=dir_used,
                     fallback_reason=script_res.fallback_reason,
                     story_blueprint=script_res.story_blueprint,
+                    central_subject=script_res.central_subject,
+                    core_thesis=script_res.core_thesis,
+                    spoken_narrative=script_res.spoken_narrative,
+                    talking_head_cabin_shot_ids=script_res.talking_head_cabin_shot_ids,
+                    burned_in_text_banned_ids=script_res.burned_in_text_banned_ids,
+                    off_topic_meme_banned_ids=script_res.off_topic_meme_banned_ids,
+                    off_topic_brand_banned_ids=script_res.off_topic_brand_banned_ids,
                 ),
             )
             saved = save_viralls_project(ws, proj)

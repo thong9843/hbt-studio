@@ -118,12 +118,14 @@ export function VirallsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlSlug = (searchParams.get('slug') ?? '').trim();
 
-  const [sourceTab, setSourceTab] = useState<'link' | 'radar'>('link');
+  const [sourceTab, setSourceTab] = useState<'topic' | 'link' | 'radar'>('topic');
   const [rightTab, setRightTab] = useState<'focus' | 'storyboard' | 'video'>('focus');
   const [videoMode, setVideoMode] = useState<'final' | 'preview'>('final');
 
-  // Form Tạo dự án từ link / Radar
+  // Form Tạo dự án Topic-Chat / Guided-Link / Radar
+  const [topicPrompt, setTopicPrompt] = useState('');
   const [sourceUrl, setSourceUrl] = useState('');
+  const [storyAngle, setStoryAngle] = useState('');
   const [createFrameLayout, setCreateFrameLayout] = useState<VirallsFrameLayout>('smart_blur');
   const [createTone, setCreateTone] = useState<VirallsNarrativeTone>('shock_twist');
   const [createNarrativeMode, setCreateNarrativeMode] =
@@ -300,20 +302,26 @@ export function VirallsPage() {
   });
 
   const createMut = useMutation({
-    mutationFn: () =>
-      api.createVirallsProject({
-        url: sourceUrl.trim(),
+    mutationFn: () => {
+      const refs = parseRefUrlsText(createRefUrlsText);
+      const isTopic = sourceTab === 'topic';
+      return api.createVirallsProject({
+        mode: isTopic ? 'topic_chat' : 'guided_link',
+        url: isTopic ? '' : sourceUrl.trim(),
+        topic_prompt: isTopic ? topicPrompt.trim() : '',
+        story_angle: isTopic ? '' : storyAngle.trim(),
         frame_layout: createFrameLayout,
         narrative_tone: createTone,
         narrative_mode: createNarrativeMode,
         voice_id: createVoiceId,
         context_notes: createContextNotes.trim(),
-        reference_urls: parseRefUrlsText(createRefUrlsText),
+        reference_urls: refs,
         callout_reveal_mode: 'off',
         mute_source_on_vo: true,
         target_duration_preset: createDurationPreset,
         director_model: createDirectorModel,
-      }),
+      });
+    },
     onSuccess: (res) => {
       renderStatus.attachJob({
         jobId: res.job_id,
@@ -682,20 +690,47 @@ export function VirallsPage() {
                   value={sourceTab}
                   onChange={setSourceTab}
                   options={[
+                    { value: 'topic', label: T.sourceTabTopic },
                     { value: 'link', label: T.sourceTabLink },
                     { value: 'radar', label: T.sourceTabRadar },
                   ]}
                 />
               </div>
 
-              {sourceTab === 'link' ? (
+              {sourceTab === 'radar' ? (
+                <RadarPanel
+                  busy={radarMut.isPending}
+                  error={radarMut.error}
+                  candidates={radarCandidates}
+                  onScan={(q) => radarMut.mutate(q)}
+                  onSelectCandidate={handlePickCandidate}
+                />
+              ) : (
                 <div className="space-y-3">
-                  <Input
-                    label={T.urlLabel}
-                    placeholder={T.urlPlaceholder}
-                    value={sourceUrl}
-                    onChange={(e) => setSourceUrl(e.target.value)}
-                  />
+                  {sourceTab === 'topic' ? (
+                    <Textarea
+                      label={T.topicPromptLabel}
+                      placeholder={T.topicPromptPlaceholder}
+                      rows={2}
+                      value={topicPrompt}
+                      onChange={(e) => setTopicPrompt(e.target.value)}
+                    />
+                  ) : (
+                    <>
+                      <Input
+                        label={T.urlLabel}
+                        placeholder={T.urlPlaceholder}
+                        value={sourceUrl}
+                        onChange={(e) => setSourceUrl(e.target.value)}
+                      />
+                      <Input
+                        label={T.storyAngleLabel}
+                        placeholder={T.storyAnglePlaceholder}
+                        value={storyAngle}
+                        onChange={(e) => setStoryAngle(e.target.value)}
+                      />
+                    </>
+                  )}
 
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
                     <div className="space-y-1">
@@ -830,21 +865,16 @@ export function VirallsPage() {
                       size="md"
                       icon={<SparklesIcon size={16} />}
                       busy={createMut.isPending}
-                      disabled={!sourceUrl.trim() || createMut.isPending}
+                      disabled={
+                        (sourceTab === 'topic' ? !topicPrompt.trim() : !sourceUrl.trim()) ||
+                        createMut.isPending
+                      }
                       onClick={() => createMut.mutate()}
                     >
-                      {T.analyzeBtn}
+                      {sourceTab === 'topic' ? T.analyzeTopicBtn : T.analyzeBtn}
                     </Button>
                   </div>
                 </div>
-              ) : (
-                <RadarPanel
-                  busy={radarMut.isPending}
-                  error={radarMut.error}
-                  candidates={radarCandidates}
-                  onScan={(q) => radarMut.mutate(q)}
-                  onSelectCandidate={handlePickCandidate}
-                />
               )}
             </Card>
 

@@ -34,7 +34,7 @@ MIN_W = 640
 MIN_ASPECT = 0.85
 MAX_ASPECT = 2.40
 MIN_CHROMA = 6.0
-DHASH_THRESHOLD = 10
+DHASH_THRESHOLD = 12
 
 FOREIGN_BRAND_TOKENS: tuple[str, ...] = (
     "ferrari",
@@ -67,11 +67,69 @@ _VINTAGE_RE = re.compile(
     r"(?i)\b(?:19[5-8]\d|512\s*bb|250\s*gto|275\s*gtb|308\s*gtb|328\s*gtb|"
     r"testarossa|dino\s*246|daytona\s*365|countach|miura|museum|vintage|classic|antique|oldtimer)\b"
 )
+_JUNK_VEHICLE_RE = re.compile(
+    r"(?i)\b(?:convertible|roadster|cabriolet|pickup\s+truck|old\s+truck|"
+    r"rusty|abandoned|wreck|junkyard|scrap|tractor)\b"
+)
+_GENERIC_INTERIOR_RE = re.compile(
+    r"(?i)\b(?:dashboard|speedometer|odometer|tachometer|steering\s+wheel|"
+    r"instrument\s+cluster|engine\s+bay|gear\s+stick|shifter|gauge)\b"
+)
+_PRE_2000_YEAR_RE = re.compile(r"\b19\d\d\b")
 _MODERN_HINT_RE = re.compile(
     r"(?i)\b(?:458|488|f8|sf90|296|purosangue|chiron|veyron|mistral|"
-    r"tourbillon|aventador|huracan|revuelto)\b"
+    r"tourbillon|aventador|huracan|revuelto|20[0-2]\d)\b"
 )
-_BURST_SUFFIX_RE = re.compile(r"(?:\(\d{4,}\)|[\s_.-](?!19\d\d\b|20\d\d\b)\d{1,3}|[\s_-][A-Za-z])$")
+_BURST_SUFFIX_RE = re.compile(
+    r"(?:\(\d{4,}\)|[\s_.-]+(?:[A-Za-z0-9]{0,4}[A-Za-z][A-Za-z0-9]{0,2}\d{3,6}|\d{5,})"
+    r"|[\s_.-](?!19\d\d\b|20\d\d\b)\d{1,3}|[\s_-][A-Za-z])$"
+)
+_SUBJ_GENERIC_WORDS = frozenset(
+    {"car", "suv", "sedan", "auto", "vehicle", "supercar", "review", "photo", "image"}
+)
+
+
+def _compact_alnum(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def extract_subject_tokens(story_subject: str) -> tuple[set[str], list[str]]:
+    """Tách `(brands, model_tokens)` chuẩn hóa từ `central_subject` (vd Honda CR-V -> crv)."""
+    low = (story_subject or "").lower()
+    brands = {
+        b
+        for b in FOREIGN_BRAND_TOKENS
+        if re.search(rf"(?<![a-z0-9]){re.escape(b)}(?![a-z0-9])", low)
+    }
+    models: list[str] = []
+    # Giữ cụm có gạch nối trước (vd CR-V -> crv)
+    for raw_tok in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+|[a-z0-9]+", low):
+        comp = _compact_alnum(raw_tok)
+        if not comp or len(comp) < 2:
+            continue
+        if comp in brands or comp in _SUBJ_GENERIC_WORDS:
+            continue
+        if re.fullmatch(r"(?:19|20)\d\d", comp):
+            continue
+        if comp not in models:
+            models.append(comp)
+    return brands, models
+
+
+def subject_matches_candidate(story_subject: str, text: str) -> bool:
+    """Kiểm tra `text` (title + description) có khớp đúng hãng + mẫu thực thể chính hay không."""
+    if not (story_subject or "").strip():
+        return True
+    brands, models = extract_subject_tokens(story_subject)
+    low = (text or "").lower()
+    compact = _compact_alnum(text)
+    if brands and not any(
+        re.search(rf"(?<![a-z0-9]){re.escape(b)}(?![a-z0-9])", low) for b in brands
+    ):
+        return False
+    if models:
+        return any(m in compact for m in models)
+    return True
 
 
 def normalize_wikimedia_series_key(title: str, artist: str = "") -> tuple[str, str, bool]:
@@ -108,6 +166,7 @@ def _passes_positive_gate(
     *,
     entity: str,
     query: str,
+    story_subject: str,
     target_brands: set[str],
     allow_vintage: bool,
 ) -> bool:
@@ -115,6 +174,7 @@ def _passes_positive_gate(
     desc = str(cand.get("description") or "")
     url = str(cand.get("url") or "")
     hay = f"{title} {desc}".lower()
+    subj_low = (story_subject or entity or "").lower()
     if is_junk_reference_candidate(cand) or _NON_PHOTO_RE.search(f"{hay} {url}"):
         return False
     if not url.lower().split("?", 1)[0].endswith((".jpg", ".jpeg", ".png", ".webp")):
@@ -127,7 +187,21 @@ def _passes_positive_gate(
         return False
     if _has_foreign_brand_cooccurrence(hay, target_brands=target_brands):
         return False
-    if not allow_vintage and _VINTAGE_RE.search(hay) and not _MODERN_HINT_RE.search(hay):
+    if not allow_vintage:
+        if _VINTAGE_RE.search(hay) and not _MODERN_HINT_RE.search(hay):
+            return False
+        if re.search(r"\b20\d\d\b", subj_low) and _PRE_2000_YEAR_RE.search(hay):
+            return False
+        if _JUNK_VEHICLE_RE.search(hay) and not _JUNK_VEHICLE_RE.search(subj_low):
+            return False
+    # Chặn ảnh đồng hồ/vô-lăng/khoang máy chung chung trừ khi tiêu đề file ghi đích danh mẫu xe
+    if _GENERIC_INTERIOR_RE.search(hay):
+        _b, models = extract_subject_tokens(story_subject or entity)
+        title_comp = _compact_alnum(title)
+        if not models or not any(m in title_comp for m in models):
+            return False
+    # Khóa thực thể chính (Subject-Lock): ảnh bắt buộc chứa đúng hãng & dòng thực thể
+    if story_subject.strip() and not subject_matches_candidate(story_subject, f"{title} {desc}"):
         return False
     rel = score_candidate_relevance(cand, query or entity, entity)
     return rel >= 0.35 or (bool(entity) and all(t in hay for t in entity.lower().split()[:2]))
@@ -182,16 +256,23 @@ def resolve_wikimedia_for_beat(
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[Path, WikimediaCredit] | None:
     """Tìm đúng 1 ảnh Wikimedia chụp thật khớp dương tính thực thể cho 1 beat."""
-    q = (query or entity).strip()
-    if not q:
+    raw_q = (query or entity or story_subject).strip()
+    if not raw_q:
         return None
+    subj_clean = (story_subject or "").strip()
+    if subj_clean and not subject_matches_candidate(subj_clean, raw_q):
+        q = f"{subj_clean} {raw_q}".strip()
+    else:
+        q = raw_q
     ctx = f"{story_subject} {voice} {entity} {q}".lower()
     target_brands = {b for b in FOREIGN_BRAND_TOKENS if b in ctx}
-    allow_vintage = bool(_VINTAGE_RE.search(ctx))
+    allow_vintage = bool(_VINTAGE_RE.search(ctx) or _JUNK_VEHICLE_RE.search(subj_clean))
 
     http = httpx.Client(timeout=8.0, follow_redirects=True, transport=transport)
     try:
         cands = search_wikimedia_images(q, limit=12, client=http)
+        if not cands and subj_clean and subj_clean.lower() != q.lower():
+            cands = search_wikimedia_images(subj_clean, limit=12, client=http)
         if not cands and entity and entity != q:
             cands = search_wikimedia_images(entity, limit=12, client=http)
     finally:
@@ -202,10 +283,15 @@ def resolve_wikimedia_for_beat(
             c
             for c in cands
             if _passes_positive_gate(
-                c, entity=entity, query=q, target_brands=target_brands, allow_vintage=allow_vintage
+                c,
+                entity=entity or subj_clean,
+                query=q,
+                story_subject=subj_clean,
+                target_brands=target_brands,
+                allow_vintage=allow_vintage,
             )
         ),
-        key=lambda c: score_candidate_relevance(c, q, entity),
+        key=lambda c: score_candidate_relevance(c, q, entity or subj_clean),
         reverse=True,
     )
     for cand in scored:

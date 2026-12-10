@@ -1137,6 +1137,7 @@ export type VirallsTargetDurationPreset =
 export type VirallsDirectorModel =
   'gemini-3.6-flash' | 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite';
 export type VirallsVisualSource = 'source_video' | 'wikimedia_photo';
+export type VirallsInputMode = 'guided_link' | 'topic_chat';
 
 export interface VirallsSelectedSegment {
   orig_start: number;
@@ -1149,6 +1150,9 @@ export interface VirallsSelectedSegment {
 
 export interface VirallsSourceMeta {
   url: string;
+  input_mode?: VirallsInputMode;
+  topic_prompt?: string;
+  story_angle?: string;
   platform: string;
   video_id: string;
   channel_name: string;
@@ -1169,6 +1173,7 @@ export interface VirallsSourceMeta {
     source_transcript?: string;
   }>;
   banned_shot_ids?: string[];
+  talking_head_cabin_shot_ids?: string[];
   climax_facts?: string[];
   auto_cleanup_source: boolean;
   transcript?: string;
@@ -1216,6 +1221,9 @@ export interface VirallsScriptMeta {
   director_model_used?: string;
   fallback_reason: string;
   story_blueprint?: VirallsStoryBlueprint | null;
+  central_subject?: string;
+  core_thesis?: string;
+  spoken_narrative?: string;
 }
 
 export interface VirallsBeat {

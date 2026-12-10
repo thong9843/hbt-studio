@@ -11,11 +11,16 @@ from PIL import Image, ImageDraw
 
 from hbt.pipeline.ffutil import ffmpeg_exe
 from hbt.viralls.director.story_director import story_plan_from_project
-from hbt.viralls.media.media_planner import MAX_VISUAL_CLUSTER_HOLD_S, build_media_plan
+from hbt.viralls.media.media_planner import (
+    MAX_TALKING_HEAD_CABIN_RATIO,
+    MAX_VISUAL_CLUSTER_HOLD_S,
+    build_media_plan,
+)
 from hbt.viralls.media.wikimedia_filter import (
     _has_foreign_brand_cooccurrence,
     normalize_wikimedia_series_key,
     resolve_wikimedia_for_beat,
+    subject_matches_candidate,
 )
 from hbt.viralls.models import (
     ScriptMeta,
@@ -498,3 +503,326 @@ def test_banned_off_brand_tail_routes_to_exact_model_wikimedia(tmp_path: Path) -
     assert "S02" not in used_shots
     assert plan.beats[1].subclips[0].visual_source == "wikimedia_photo"
     assert any("SF90" in q for q in seen_queries)
+
+
+def test_wikimedia_subject_lock_rejects_vintage_and_generic_gauges(tmp_path: Path) -> None:
+    assert subject_matches_candidate("Honda CR-V", "File:Honda CR-V Touring 2020.jpg") is True
+    assert subject_matches_candidate("Honda CR-V", "File:1968 Vintage Convertible.jpg") is False
+    img_bytes = _make_photo_bytes()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "commons.wikimedia.org" in str(req.url):
+            pages = {
+                "1": {
+                    "title": "File:1968 old convertible classic car.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://upload.example.org/vintage68.jpg",
+                            "mime": "image/jpeg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:V68",
+                            "width": 1200,
+                            "height": 800,
+                            "extmetadata": {"LicenseShortName": {"value": "CC BY 4.0"}},
+                        }
+                    ],
+                },
+                "2": {
+                    "title": "File:Generic car speedometer dashboard gauge.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://upload.example.org/gauge.jpg",
+                            "mime": "image/jpeg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Gauge",
+                            "width": 1200,
+                            "height": 800,
+                            "extmetadata": {"LicenseShortName": {"value": "CC BY 4.0"}},
+                        }
+                    ],
+                },
+                "3": {
+                    "title": "File:Honda CR-V front 2015.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://upload.example.org/honda_crv_real.jpg",
+                            "mime": "image/jpeg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:CRV",
+                            "width": 1200,
+                            "height": 800,
+                            "extmetadata": {"LicenseShortName": {"value": "CC BY 4.0"}},
+                        }
+                    ],
+                },
+            }
+            return httpx.Response(200, json={"query": {"pages": pages}})
+        return httpx.Response(200, content=img_bytes)
+
+    res = resolve_wikimedia_for_beat(
+        beat_id="b01",
+        entity="Honda CR-V",
+        query="car dashboard speedometer",
+        voice="So sánh Honda CR-V 2014.",
+        story_subject="Honda CR-V",
+        cache_dir=tmp_path / "wiki",
+        seen_hashes=[],
+        used_urls=set(),
+        used_series=set(),
+        transport=httpx.MockTransport(handler),
+    )
+    assert res is not None
+    _p, cred = res
+    assert "honda_crv_real" in cred.url
+
+
+def test_talking_head_cabin_cap_and_pause_listen_monotonic(tmp_path: Path) -> None:
+    src = _make_video(tmp_path / "cabin169.mp4", width=640, height=360, duration=20.0)
+    shots = [
+        ShotInfo(
+            shot_id="S01",
+            start=0.0,
+            end=4.0,
+            mid=2.0,
+            visual_cluster_id="TH1",
+            is_talking_head_cabin=True,
+        ),
+        ShotInfo(
+            shot_id="S02",
+            start=4.0,
+            end=8.0,
+            mid=6.0,
+            visual_cluster_id="TH2",
+            is_talking_head_cabin=True,
+        ),
+        ShotInfo(shot_id="S03", start=8.0, end=12.0, mid=10.0, visual_cluster_id="EXT1"),
+        ShotInfo(shot_id="S04", start=12.0, end=15.0, mid=13.5, visual_cluster_id="QUOTE1"),
+        ShotInfo(shot_id="S05", start=15.0, end=19.5, mid=17.2, visual_cluster_id="EXT2"),
+    ]
+    proj = VirallsProject(
+        slug="cabin-cap",
+        source=SourceMeta(
+            url="https://youtube.com/watch?v=crv",
+            duration_sec=20.0,
+            shots=shots,
+            talking_head_cabin_shot_ids=["S01", "S02"],
+        ),
+        style=VirallsStyle(narrative_mode="truth_decode", target_duration_preset="short_45s"),
+        script_meta=ScriptMeta(
+            central_subject="Honda CR-V",
+            talking_head_cabin_shot_ids=["S01", "S02"],
+        ),
+        beats=[
+            VirallsBeat(
+                id="b01",
+                slot_type="hook_bait",
+                beat_role="hook",
+                shot_ids=["S01"],
+                src_start=0.0,
+                src_end=4.0,
+                voice="Beat 1.",
+            ),
+            VirallsBeat(
+                id="b02",
+                slot_type="setup_misdirect",
+                beat_role="setup",
+                shot_ids=["S02"],
+                src_start=4.0,
+                src_end=8.0,
+                voice="Beat 2.",
+            ),
+            VirallsBeat(
+                id="b03",
+                slot_type="tension_clue",
+                beat_role="evidence",
+                shot_ids=["S04"],
+                src_start=12.0,
+                src_end=15.0,
+                voice="",
+                orig_audio_mode="pause_listen",
+            ),
+            VirallsBeat(
+                id="b04",
+                slot_type="closing_payoff",
+                beat_role="payoff",
+                shot_ids=["S05"],
+                src_start=15.0,
+                src_end=19.5,
+                voice="Beat 4.",
+            ),
+        ],
+    )
+    sp = story_plan_from_project(proj)
+    plan = build_media_plan(
+        sp,
+        proj,
+        src,
+        voice_durations={"b01": 2.0, "b02": 2.2, "b04": 2.2},
+        library_dir=tmp_path / "lib",
+        allow_online_assets=False,
+    )
+    assert plan.talking_head_cabin_ratio <= MAX_TALKING_HEAD_CABIN_RATIO
+    assert plan.monotonic_timeline_violations == 0
+    # b01 + b02 cannot both take talking_head_cabin consecutively
+    th_flags = [sc.is_talking_head_cabin for mb in plan.beats for sc in mb.subclips]
+    assert not any(a and b for a, b in zip(th_flags, th_flags[1:], strict=False))
+    # pause_listen beat preserved cleanly
+    assert plan.beats[2].orig_audio_mode == "pause_listen"
+    assert plan.beats[2].subclips[0].src_start >= 12.0 - 0.05
+
+
+def test_preassigned_wikimedia_photo_not_duplicated_by_fallback(tmp_path: Path) -> None:
+    src = _make_video(tmp_path / "camry169.mp4", width=640, height=360, duration=4.0)
+    pre_img = tmp_path / "camry_2017_se.jpg"
+    pre_img.write_bytes(_make_photo_bytes())
+    shots = [ShotInfo(shot_id="S01", start=0.0, end=3.5, mid=1.75, visual_cluster_id="C1")]
+    proj = VirallsProject(
+        slug="wiki-dedup",
+        source=SourceMeta(url="https://youtube.com/watch?v=cam", duration_sec=4.0, shots=shots),
+        style=VirallsStyle(narrative_mode="truth_decode", target_duration_preset="short_30s"),
+        script_meta=ScriptMeta(central_subject="Toyota Camry"),
+        beats=[
+            VirallsBeat(
+                id="b01",
+                slot_type="hook_bait",
+                beat_role="hook",
+                visual_source="wikimedia_photo",
+                broll_image_path=str(pre_img),
+                broll_url="https://upload.example.org/camry_1.jpg",
+                broll_credit="2017 Toyota Camry SE, front right.jpg (CC BY 4.0)",
+                src_start=0.0,
+                src_end=1.5,
+                voice="Toyota Camry nổi tiếng bền bỉ.",
+            ),
+            VirallsBeat(
+                id="b02",
+                slot_type="closing_payoff",
+                beat_role="payoff",
+                visual_source="wikimedia_photo",
+                broll_entity_en="Toyota Camry",
+                broll_query="Toyota Camry exterior",
+                src_start=1.5,
+                src_end=3.5,
+                voice="Mẫu Toyota Camry này đáng cân nhắc.",
+            ),
+        ],
+    )
+    img2 = Image.new("RGB", (640, 400), (20, 120, 45))
+    d2 = ImageDraw.Draw(img2)
+    d2.rectangle((80, 40, 560, 360), fill=(230, 210, 40))
+    buf2 = io.BytesIO()
+    img2.save(buf2, format="JPEG", quality=90)
+    img2.close()
+    bytes_alt = buf2.getvalue()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        if "commons.wikimedia.org" in u:
+            pages = {
+                "1": {
+                    "title": "File:2017 Toyota Camry SE, front right.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://upload.example.org/camry_1.jpg",
+                            "mime": "image/jpeg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:C1",
+                            "width": 1200,
+                            "height": 800,
+                            "extmetadata": {"LicenseShortName": {"value": "CC BY 4.0"}},
+                        }
+                    ],
+                },
+                "2": {
+                    "title": "File:Toyota Camry LE sedan 2022 rear.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://upload.example.org/camry_2.jpg",
+                            "mime": "image/jpeg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:C2",
+                            "width": 1200,
+                            "height": 800,
+                            "extmetadata": {"LicenseShortName": {"value": "CC BY 4.0"}},
+                        }
+                    ],
+                },
+            }
+            return httpx.Response(200, json={"query": {"pages": pages}})
+        return httpx.Response(200, content=bytes_alt if "camry_2" in u else _make_photo_bytes())
+
+    sp = story_plan_from_project(proj)
+    plan = build_media_plan(
+        sp,
+        proj,
+        src,
+        voice_durations={"b01": 1.6, "b02": 1.6},
+        library_dir=tmp_path / "lib",
+        allow_online_assets=True,
+        transport=httpx.MockTransport(handler),
+    )
+    img_paths = [sc.image_path for mb in plan.beats for sc in mb.subclips if sc.image_path]
+    assert len(img_paths) == 2
+    assert img_paths[0] != img_paths[1]
+    assert plan.zoom_snapback_events == 0
+
+    # Camera shutter codes (e.g. 1X7A1956 / 1X7A1957) must collapse into the same series key
+    k1 = normalize_wikimedia_series_key(
+        "Honda CR-V (6th generation) hybrid 1X7A1956.jpg", "Alexander-93"
+    )
+    k2 = normalize_wikimedia_series_key(
+        "Honda CR-V (6th generation) hybrid 1X7A1957.jpg", "Alexander-93"
+    )
+    assert k1[:2] == k2[:2] and k1[2] is True and k2[2] is True
+
+    # Preceding narration beat must never steal a future pause_listen beat's shot/cluster
+    src2 = _make_video(tmp_path / "pause_res.mp4", width=640, height=360, duration=14.0)
+    shots2 = [
+        ShotInfo(shot_id="S01", start=0.0, end=3.0, mid=1.5, visual_cluster_id="E1"),
+        ShotInfo(shot_id="S02", start=3.0, end=8.0, mid=5.5, visual_cluster_id="Q_CLUST"),
+        ShotInfo(shot_id="S03", start=8.0, end=13.5, mid=10.5, visual_cluster_id="E2"),
+    ]
+    proj2 = VirallsProject(
+        slug="pause-reserve",
+        source=SourceMeta(url="https://youtube.com/watch?v=res", duration_sec=14.0, shots=shots2),
+        style=VirallsStyle(narrative_mode="truth_decode", target_duration_preset="short_30s"),
+        beats=[
+            VirallsBeat(
+                id="b01",
+                slot_type="hook_bait",
+                beat_role="hook",
+                shot_ids=["S01"],
+                src_start=0.0,
+                src_end=3.0,
+                voice="Mở đầu.",
+            ),
+            VirallsBeat(
+                id="b02",
+                slot_type="tension_clue",
+                beat_role="evidence",
+                shot_ids=["S02"],
+                src_start=4.0,
+                src_end=7.0,
+                voice="",
+                orig_audio_mode="pause_listen",
+            ),
+            VirallsBeat(
+                id="b03",
+                slot_type="closing_payoff",
+                beat_role="payoff",
+                shot_ids=["S03"],
+                src_start=8.0,
+                src_end=13.5,
+                voice="Kết.",
+            ),
+        ],
+    )
+    plan2 = build_media_plan(
+        story_plan_from_project(proj2),
+        proj2,
+        src2,
+        voice_durations={"b01": 4.0, "b03": 2.0},
+        library_dir=tmp_path / "lib2",
+        allow_online_assets=False,
+    )
+    assert plan2.zoom_snapback_events == 0
+    assert plan2.max_visual_cluster_hold_s <= MAX_VISUAL_CLUSTER_HOLD_S
+    assert (
+        plan2.beats[0].subclips[-1].visual_cluster_id
+        != plan2.beats[1].subclips[0].visual_cluster_id
+    )

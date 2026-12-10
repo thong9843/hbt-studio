@@ -589,12 +589,21 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole('option', { name: 'Gemini 3.5 Flash Lite · 500 lượt/ngày' }));
+    await user.click(screen.getByRole('tab', { name: 'Dán link YouTube' }));
     await user.type(
       screen.getByPlaceholderText('https://youtube.com/shorts/... hoặc link video dài < 90s/clip'),
       'https://youtube.com/watch?v=NBXXv3YL9Zk',
     );
+    await user.type(
+      screen.getByLabelText('Góc khai thác / Câu hỏi chính (tùy chọn)'),
+      'So sánh mua Honda CR-V cũ tầm 400 triệu',
+    );
     await user.click(screen.getByRole('button', { name: 'Phân tích & Tạo kịch bản' }));
     expect(createPayload).not.toBeNull();
+    expect((createPayload as Record<string, unknown> | null)?.mode).toBe('guided_link');
+    expect((createPayload as Record<string, unknown> | null)?.story_angle).toBe(
+      'So sánh mua Honda CR-V cũ tầm 400 triệu',
+    );
     expect((createPayload as Record<string, unknown> | null)?.director_model).toBe(
       'gemini-3.5-flash-lite',
     );
@@ -618,5 +627,36 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     await user.click(screen.getByRole('option', { name: 'Giải mã sự thật' }));
     await user.click(screen.getByRole('button', { name: 'Phân tích & Tạo kịch bản' }));
     expect((createPayload as Record<string, unknown> | null)?.narrative_mode).toBe('truth_decode');
+  }, 15_000);
+
+  it('submits Topic-First Chat-to-Video payload from default tab (V6.2)', async () => {
+    const user = userEvent.setup();
+    let topicPayload: Record<string, unknown> | null = null;
+    stubFetch(
+      baseRoutes({
+        'POST /api/viralls/projects': (_url: string, init?: RequestInit) => {
+          topicPayload = JSON.parse(String(init?.body ?? '{}'));
+          return jsonResp({ job_id: 'job-topic-1', slug: 'camry-2022' }, 202);
+        },
+      }),
+    );
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/viralls" element={<VirallsPage />} />
+      </Routes>,
+      '/viralls?slug=demo-viralls',
+    );
+
+    const topicBox = await screen.findByLabelText('Ý tưởng / Câu lệnh tạo video');
+    await user.type(topicBox, 'Sự thật Toyota Camry 2022 vì sao trở nên hot');
+    await user.click(screen.getByRole('button', { name: 'Tìm nguồn & Tạo kịch bản' }));
+
+    expect(topicPayload).not.toBeNull();
+    expect((topicPayload as Record<string, unknown> | null)?.mode).toBe('topic_chat');
+    expect((topicPayload as Record<string, unknown> | null)?.topic_prompt).toBe(
+      'Sự thật Toyota Camry 2022 vì sao trở nên hot',
+    );
+    expect((topicPayload as Record<string, unknown> | null)?.url).toBe('');
   });
 });

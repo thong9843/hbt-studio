@@ -780,7 +780,10 @@ class JobManager:
     def submit_viralls_create(
         self,
         *,
-        url: str,
+        mode: str = "guided_link",
+        url: str = "",
+        topic_prompt: str = "",
+        story_angle: str = "",
         slug: str | None = None,
         frame_layout: str = "smart_blur",
         narrative_tone: str = "shock_twist",
@@ -794,11 +797,20 @@ class JobManager:
         director_model: str = "gemini-3.6-flash",
         narrative_mode: str | None = None,
     ) -> Job:
+        clean_mode = (
+            "topic_chat" if str(mode or "").strip().lower() == "topic_chat" else "guided_link"
+        )
         clean_url = (url or "").strip()
-        if not clean_url:
+        clean_topic = (topic_prompt or "").strip()
+        clean_angle = (story_angle or "").strip()
+        clean_refs = [str(u).strip() for u in (reference_urls or []) if str(u).strip()]
+        if clean_mode == "guided_link" and len(clean_url) < 4:
             raise Unprocessable("Thiếu URL video nguồn để tạo dự án Viralls")
+        if clean_mode == "topic_chat" and not clean_topic:
+            raise Unprocessable("Thiếu ý tưởng / câu chat để tạo dự án Viralls")
         ws = self.storage.workspace_dir
-        chosen_slug = self._unique_viralls_slug(ws, clean_url, slug)
+        slug_seed = clean_url or (clean_refs[0] if clean_refs else clean_topic)
+        chosen_slug = self._unique_viralls_slug(ws, slug_seed, slug)
         if self.is_busy(chosen_slug):
             raise Conflict("Dự án Viralls đang bận, hãy đợi xong hoặc huỷ")
         job = Job(
@@ -810,14 +822,16 @@ class JobManager:
             False,
             kind="viralls_create",
             mode="final",
-            stage="Tải nguồn",
+            stage="Tìm nguồn" if (clean_mode == "topic_chat" and not clean_url) else "Tải nguồn",
             engine="viralls",
             title=chosen_slug,
             route=f"/viralls?slug={chosen_slug}",
         )
-        clean_refs = [str(u).strip() for u in (reference_urls or []) if str(u).strip()]
         job.viralls_create_options = {  # type: ignore[attr-defined]
+            "mode": clean_mode,
             "url": clean_url,
+            "topic_prompt": clean_topic,
+            "story_angle": clean_angle,
             "frame_layout": frame_layout,
             "narrative_tone": narrative_tone,
             "voice_id": voice_id,

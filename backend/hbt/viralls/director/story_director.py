@@ -493,7 +493,7 @@ def _resolve_key_pool(api_key: str | None = None, workspace_dir: Path | None = N
     ]  # type: ignore[func-returns-value]
 
 
-def _post_gemini_with_fallback(
+def _post_gemini_raw_with_fallback(
     payload: dict[str, Any],
     *,
     director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
@@ -501,7 +501,7 @@ def _post_gemini_with_fallback(
     workspace_dir: Path | None = None,
     transport: httpx.BaseTransport | None = None,
     timeout: float = 60.0,
-) -> tuple[dict[str, Any], str]:
+) -> tuple[str, str]:
     keys = _resolve_key_pool(api_key=api_key, workspace_dir=workspace_dir)
     if not keys:
         raise GeminiClientError(
@@ -542,22 +542,16 @@ def _post_gemini_with_fallback(
                             .get("content", {})
                             .get("parts", [])
                         )
-                        parsed = json.loads(
-                            _extract_json_text("".join(str(p.get("text", "")) for p in parts))
-                        )
-                        if (
-                            isinstance(parsed, list)
-                            and len(parsed) == 1
-                            and isinstance(parsed[0], dict)
-                        ):
-                            parsed = parsed[0]
-                        if isinstance(parsed, dict):
-                            return parsed, model_id
+                        raw_txt = "".join(str(p.get("text", "")) for p in parts).strip()
+                        if raw_txt:
+                            return raw_txt, model_id
                     except Exception as exc:
                         last_exc = (
                             exc
                             if isinstance(exc, GeminiClientError)
-                            else GeminiClientError(f"JSON lỗi: {exc}", reason="invalid_response")
+                            else GeminiClientError(
+                                f"Phản hồi lỗi: {exc}", reason="invalid_response"
+                            )
                         )
                         if attempt == 0:
                             time.sleep(0.5)
@@ -565,6 +559,73 @@ def _post_gemini_with_fallback(
                         break
     assert last_exc is not None
     raise last_exc
+
+
+def _post_gemini_with_fallback(
+    payload: dict[str, Any],
+    *,
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = 60.0,
+) -> tuple[dict[str, Any], str]:
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        raw_txt, model_id = _post_gemini_raw_with_fallback(
+            payload,
+            director_model=director_model,
+            api_key=api_key,
+            workspace_dir=workspace_dir,
+            transport=transport,
+            timeout=timeout,
+        )
+        try:
+            parsed = json.loads(_extract_json_text(raw_txt))
+            if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+                parsed = parsed[0]
+            if isinstance(parsed, dict):
+                return parsed, model_id
+        except Exception as exc:
+            last_exc = (
+                exc
+                if isinstance(exc, GeminiClientError)
+                else GeminiClientError(f"JSON lỗi: {exc}", reason="invalid_response")
+            )
+            if attempt == 0:
+                time.sleep(0.3)
+                continue
+    assert last_exc is not None
+    raise last_exc
+
+
+def _post_gemini_text_with_fallback(
+    prompt: str,
+    *,
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    temperature: float = 0.65,
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = 55.0,
+) -> tuple[str, str]:
+    raw_txt, model_id = _post_gemini_raw_with_fallback(
+        {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": temperature},
+        },
+        director_model=director_model,
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+        timeout=timeout,
+    )
+    clean_lines = [
+        re.sub(r"^\s*(?:[-*•]+|\d+[.)]|\*\*[^*]+:\*\*)\s*", "", ln).replace("**", "").strip()
+        for ln in raw_txt.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    return " ".join(clean_lines).strip(), model_id
 
 
 def _encode_cs_b64(path: Path) -> str:
@@ -577,84 +638,201 @@ def _encode_cs_b64(path: Path) -> str:
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _pass1_write_narrative_script(
+_PROSE_WORD_BUDGETS: dict[TargetDurationPreset, str] = {
+    "short_30s": "65–85",
+    "short_45s": "95–120",
+    "standard_65s": "110–135",
+    "story_100s": "150–185",
+    "deep_180s": "210–255",
+}
+
+
+def extract_clean_facts(
     source_meta: SourceMeta,
     duration_sec: float,
-    tone: str,
     transcript: str,
     *,
+    topic_prompt: str = "",
+    story_angle: str = "",
+    context_notes: str = "",
+    reference_snippets: str = "",
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Bước A: Rút sự thật, chuẩn hóa thực thể chính & dọn lỗi chính tả auto-caption (0 bịa)."""
+    clean_tr = filter_chapter_transcript(transcript) or transcript
+    climax_txt = (
+        "\n".join(f"- {f}" for f in (source_meta.climax_facts or [])) or "(chưa có climax tóm tắt)"
+    )
+    user_focus = (
+        story_angle
+        or source_meta.story_angle
+        or topic_prompt
+        or source_meta.topic_prompt
+        or context_notes
+    ).strip()
+    angle_txt = (story_angle or source_meta.story_angle or "(tự chọn góc đắt nhất)").strip()
+    topic_txt = (topic_prompt or source_meta.topic_prompt or "(không)").strip()
+    prompt = (
+        "Bạn là Chuyên gia Kiểm chứng Sự thật & Chuẩn hóa Thực thể (Bước A/3).\n"
+        f"- Chủ đề / Câu chat: {topic_txt}\n"
+        f"- Góc khai thác chính: {angle_txt}\n"
+        f"- Tiêu đề nguồn: {source_meta.original_title or 'Không rõ'} (dài {duration_sec:.1f}s)\n"
+        f"- Ghi chú bối cảnh: {context_notes[:800] or '(không)'}\n"
+        f"- Tham khảo thêm: {reference_snippets[:1000] or '(không)'}\n"
+        f"- Climax tóm tắt:\n{climax_txt}\n"
+        f"- Phụ đề thô từ video nguồn:\n{clean_tr[:6500] or '(không có phụ đề)'}\n\n"
+        "NHIỆM VỤ BẮT BUỘC:\n"
+        "1) Dọn lỗi chính tả ASR phổ biến (vd 'đề và' -> giữ tua/mở vòng tua/số S, "
+        "'icon' -> chế độ ECON, 'philip' -> facelift, 'vô cấp' -> CVT); "
+        "CẤM TUYỆT ĐỐI BỊA ĐẶT tính năng hoặc thông số không tồn tại ngoài đời "
+        "nếu từ khóa ASR bị nhiễu không chắc chắn — bỏ qua chi tiết mờ.\n"
+        "2) Xác định `central_subject`: tên thực thể chính chuẩn xác bằng tiếng Anh/quốc tế "
+        "để tìm ảnh thật (vd 'Honda CR-V', 'Toyota Camry 2022').\n"
+        f"3) Đề xuất 1 `core_thesis` sắc nét gắn với "
+        f"'{user_focus or source_meta.original_title}', "
+        "4–5 `verified_facts` đắt giá nhất (kèm `timestamp_sec`), "
+        "1–2 `tradeoffs_or_twist` (mặt trái/đánh đổi thật), "
+        "và 0–2 `punchy_quote_candidates` (câu nói đắt giá có thật trong nguồn, "
+        "kèm `start_sec`, `end_sec` dài 2.5–3.5s, `lead_in_hint`).\n"
+        'Trả JSON object: {"central_subject":"...","core_thesis":"...",'
+        '"false_expectation_setup":"...",'
+        '"verified_facts":[{"id":"F1","fact":"...","timestamp_sec":0.0,"source_evidence":"00:12"}],'
+        '"tradeoffs_or_twist":["..."],'
+        '"punchy_quote_candidates":[{"quote":"...","start_sec":0.0,"end_sec":3.0,"lead_in_hint":"..."}]}'
+    )
+    return _post_gemini_with_fallback(
+        {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+        },
+        director_model=director_model,
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+        timeout=50.0,
+    )
+
+
+def draft_spoken_narrative(
+    clean_facts: dict[str, Any],
+    duration_sec: float,
+    *,
+    tone: str = "shock_twist",
+    narrative_mode: NarrativeMode = "truth_decode",
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+    topic_prompt: str = "",
+    story_angle: str = "",
+    context_notes: str = "",
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[str, str]:
+    """Bước B: Viết văn nói kể chuyện thuần túy tiếng Việt (0 JSON, 0 schema ràng buộc)."""
+    _ = duration_sec
+    word_budget = _PROSE_WORD_BUDGETS.get(target_duration_preset, "105–135")
+    facts_txt = "\n".join(
+        f"- {f.get('fact', '')}"
+        for f in (clean_facts.get("verified_facts") or [])
+        if isinstance(f, dict)
+    )
+    twists_txt = "\n".join(f"- {t}" for t in (clean_facts.get("tradeoffs_or_twist") or []) if t)
+    quotes_txt = "\n".join(
+        f'- "{q.get("quote", "")}" ({q.get("lead_in_hint", "")})'
+        for q in (clean_facts.get("punchy_quote_candidates") or [])[:1]
+        if isinstance(q, dict) and q.get("quote")
+    )
+    focus_lbl = (story_angle or topic_prompt or context_notes or "(tự nhiên)").strip()
+    tone_guide = _TONE_GUIDES.get(tone, _TONE_GUIDES["shock_twist"])
+    prompt = (
+        "Bạn là Reviewer & Người kể chuyện Short Video (Bước B/3).\n"
+        f"Viết 1 đoạn văn nói tiếng Việt liền mạch ({word_budget} từ) để đọc thành tiếng "
+        "(KHÔNG trả JSON, KHÔNG gạch đầu dòng, KHÔNG tiêu đề, KHÔNG chú thích tông giọng).\n"
+        f"- Thực thể chính: {clean_facts.get('central_subject', '')}\n"
+        f"- Luận điểm trung tâm: {clean_facts.get('core_thesis', '')}\n"
+        f"- Chủ đề / Góc khai thác: {focus_lbl}\n"
+        f"- Giọng kể ({tone} / {narrative_mode}): {tone_guide}\n"
+        f"- Dữ kiện đã kiểm chứng:\n{facts_txt or '(không)'}\n"
+        f"- Mặt trái / Đánh đổi:\n{twists_txt or '(không)'}\n"
+        + (
+            f"- Câu trích dẫn gốc đắt giá (nên có câu dẫn mồi trước nó):\n{quotes_txt}\n"
+            if quotes_txt
+            else ""
+        )
+        + "\nCẤU TRÚC KỂ CHUYỆN TỰ NHIÊN BẮT BUỘC:\n"
+        "1) Mở bài (1–2 câu): Đặt thẳng bài toán hoặc nghịch lý khiến người xem khựng lại.\n"
+        "2) Thân bài (2–3 câu): Chỉ chọn 1–2 bằng chứng đắt giá nhất có cầu nối cảm xúc tự nhiên "
+        "(CẤM liệt kê > 3 thông số kỹ thuật rời rạc kiểu đọc brochure!).\n"
+        "3) Cú lật / Mặt trái (1–2 câu): Chỉ rõ cái giá phải trả hoặc góc ít người để ý.\n"
+        "4) Chốt hạ (1 câu): Kết luận dứt khoát AI NÊN CHỌN và AI NÊN CÂN NHẮC/TRÁNH "
+        "(CẤM sáo ngữ rỗng như 'bóc trần sự thật', 'cú ngã đau đớn', 'bài học đắt giá')."
+    )
+    return _post_gemini_text_with_fallback(
+        prompt,
+        director_model=director_model,
+        temperature=0.65,
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+        timeout=50.0,
+    )
+
+
+def segment_to_story_plan(
+    clean_facts: dict[str, Any],
+    spoken_narrative: str,
+    source_meta: SourceMeta,
+    duration_sec: float,
+    *,
     narrative_mode: NarrativeMode,
-    contact_sheet_path: Path | None,
-    attach_cs: bool,
-    context_notes: str,
-    reference_snippets: str,
-    callout_reveal_mode: CalloutRevealMode,
-    target_duration_preset: TargetDurationPreset,
-    director_model: str,
+    tone: str = "shock_twist",
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+    callout_reveal_mode: CalloutRevealMode = "off",
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
     extra_feedback: str = "",
     api_key: str | None = None,
     workspace_dir: Path | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[dict[str, Any], str]:
-    _eff_p, cfg, capped = compute_density_capped_preset(transcript, target_duration_preset)
-    clean_tr = filter_chapter_transcript(transcript) or transcript
-    climax_txt = (
-        "\n".join(f"- {f}" for f in (source_meta.climax_facts or []))
-        or "(đọc transcript để lấy kết cục thật)"
-    )
-    mode_guide = (
-        "ĐƯỜNG RAY 1 `plot_twist_misdirect`: Ô 1–2 dẫn lố theo hướng A (CẤM spoil "
-        "`real_truth_payoff`), Ô 3 thả manh mối, Ô 4 lật bài 100%, Ô 5 chốt hậu quả <= 15 từ."
-        if narrative_mode == "plot_twist_misdirect"
-        else "ĐƯỜNG RAY 2 `truth_decode`: Ô 1 nêu nghịch lý/câu hỏi, Ô 2–3 bóc dẫn chứng thật, "
-        "Ô 4 giải mã cơ chế thật, Ô 5 chốt hậu quả cụ thể <= 15 từ."
-    )
-    cap_tag = " (DATA DENSITY CAP 5-7 beats)" if capped else ""
+    """Bước C: Chia văn nói đã chốt sang `TruthAnchor` beats + query ảnh khóa thực thể chính."""
+    _eff_p, cfg, _capped = compute_density_capped_preset(spoken_narrative, target_duration_preset)
+    subject = str(clean_facts.get("central_subject") or source_meta.original_title or "").strip()
+    verified_json = json.dumps(clean_facts.get("verified_facts") or [], ensure_ascii=False)
+    tw_json = json.dumps(clean_facts.get("tradeoffs_or_twist") or [], ensure_ascii=False)
     prompt = (
-        f"Bạn là Biên kịch trưởng Shorts Hay Biết Tuốt (Pha 1/2).\n"
-        f"- Tiêu đề gốc: {source_meta.original_title or 'Không rõ'} "
-        f"| Chương: `{source_meta.selected_story_chapter or 'Toàn clip'}`\n"
-        f"- Gói `{target_duration_preset}`{cap_tag}: {cfg['min_beats']}–{cfg['max_beats']} "
-        f"beats, {cfg['target_words']} từ ({cfg['target_sec']}s).\n"
-        f"- Giọng điệu ({tone}): {_TONE_GUIDES.get(tone, _TONE_GUIDES['shock_twist'])}\n"
-        f"- {mode_guide}\n"
-        f"- Climax facts:\n{climax_txt}\n- Transcript:\n{clean_tr[:6500] or '(không có)'}\n"
-        f"- Ghi chú: {context_notes[:1200] or '(không)'}\n"
-        f"- Tham khảo: {reference_snippets[:1200] or '(không)'}\n"
+        f"Đạo diễn Phân cảnh Bước C/3 ({tone} | {narrative_mode} | {target_duration_preset}).\n"
+        f"- Thực thể chính khóa Wikimedia (`central_subject`): `{subject}`\n"
+        f"- Luận điểm chính: {clean_facts.get('core_thesis', '')}\n"
+        f"- Verified facts: {verified_json}\n"
+        f"- Mặt trái / Đánh đổi: {tw_json}\n"
+        "- VĂN NÓI ĐÃ CHỐT (CHỈ chia nguyên văn hoặc biên tập nhẹ cho vừa 10–18 từ/beat, "
+        "giữ đúng mạch hook -> chứng cứ -> lật -> chốt AI NÊN CHỌN/TRÁNH):\n"
+        f'"""{spoken_narrative}"""\n\n'
         "LUẬT BẮT BUỘC:\n"
-        "1) Lập `story_blueprint` TRƯỚC gồm: `central_subject`, `false_expectation_setup`, "
-        '`verified_facts`: `[{"id":"F1","fact":"sự kiện cụ thể","source_evidence":'
-        '"00:10"}]` (tối thiểu 3 fact thật), `real_truth_payoff`, `closing_punch`.\n'
-        f"2) Viết ĐỦ {cfg['min_beats']}–{cfg['max_beats']} beats (không gộp gọn thành 5 beat "
-        "nếu gói yêu cầu nhiều hơn), phân bổ lần lượt qua 5 ô (`hook_bait` == 1 -> "
-        "`setup_misdirect` >= 1 -> `tension_clue` >= 1 -> `twist_reveal` >= 1 -> "
-        "`closing_payoff` == 1), tổng ~"
-        f"{cfg['target_words']} từ ({cfg['target_sec']}s).\n"
-        "3) Trường `voice` PHẢI là câu lời bình tiếng Việt hoàn chỉnh để MC đọc thành tiếng "
-        "(10–16 từ/beat); TUYỆT ĐỐI CẤM ghi chú thích tông giọng như 'Giọng căng thẳng...'!\n"
-        "4) CẤM văn đạo lý rỗng, CẤM đại từ mù `X này` chưa giới thiệu. "
-        f"Tối đa {cfg['max_intensity_5']} beat intensity=5"
+        f"1) Lập `story_blueprint`: `narrative_mode`, `central_subject` (`{subject}`), "
+        "`false_expectation_setup`, `verified_facts`, `real_truth_payoff`, `closing_punch`.\n"
+        f"2) Chia {cfg['min_beats']}–{cfg['max_beats']} beats (tối thiểu 5 beats), tuần tự 5 ô: "
+        "`hook_bait` == 1 -> `setup_misdirect` >= 1 -> `tension_clue` >= 1 -> "
+        "`twist_reveal` >= 1 -> `closing_payoff` == 1.\n"
+        "3) `closing_payoff.voice` <= 16 từ, chốt rõ ai nên chọn / tránh; "
+        "`tension_clue` và `twist_reveal` gắn `fact_ids` thật.\n"
+        f"4) Mọi `broll_entity_en` và `broll_query` dùng ảnh tư liệu PHẢI chứa `{subject}` "
+        "(cấm query chung chung như 'car gauge', 'old car').\n"
+        f"5) Tối đa {cfg['max_intensity_5']} beat intensity=5"
         + (", KHÔNG dùng `freeze_red_callout`." if callout_reveal_mode == "off" else ".")
-        + "\nTrả JSON object gồm `story_blueprint`, `headline_text`, `thumbnail_hook`, "
-        "`hero_beat_id`, `beats` (mỗi beat có `id, slot_type, beat_role, fact_ids, intensity, "
-        "voice, visual_intent, broll_entity_en, broll_query, impact_fx, sfx_query`)."
+        + "\nTrả JSON gồm `story_blueprint`, `headline_text` (<=54 ký tự), `thumbnail_hook`, "
+        "`hero_beat_id`, `beats` (id, slot_type, beat_role, fact_ids, intensity, voice, "
+        "visual_intent, broll_entity_en, broll_query, impact_fx, sfx_query)."
     )
     if extra_feedback:
         prompt = f"{prompt}\n\nSỬA LẠI NGAY:\n{extra_feedback}"
-    parts: list[dict[str, Any]] = [{"text": prompt}]
-    if attach_cs and contact_sheet_path and Path(contact_sheet_path).is_file():
-        parts.append(
-            {
-                "inlineData": {
-                    "mimeType": "image/jpeg",
-                    "data": _encode_cs_b64(Path(contact_sheet_path)),
-                }
-            }
-        )
     return _post_gemini_with_fallback(
         {
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.35, "responseMimeType": "application/json"},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"},
         },
         director_model=director_model,
         api_key=api_key,
@@ -662,6 +840,82 @@ def _pass1_write_narrative_script(
         transport=transport,
         timeout=55.0,
     )
+
+
+def _maybe_insert_pause_listen_quote(
+    beats: list[VirallsBeat],
+    clean_facts: dict[str, Any],
+    source_meta: SourceMeta,
+    duration_sec: float,
+    *,
+    shots: Sequence[ShotInfo],
+    hard_banned: set[str],
+    hero_beat_id: str,
+) -> tuple[list[VirallsBeat], str]:
+    """Cài tối đa 1 beat dẫn chứng gốc `pause_listen` (2.5–3.5s) khi nguồn có câu nói đắt giá."""
+    if not beats or not source_meta.source_has_speech or duration_sec < 12.0:
+        return beats, hero_beat_id
+    if any(b.orig_audio_mode == "pause_listen" for b in beats):
+        return beats, hero_beat_id
+    cands = [
+        q
+        for q in (clean_facts.get("punchy_quote_candidates") or [])
+        if isinstance(q, dict) and str(q.get("quote") or "").strip()
+    ]
+    picked: tuple[float, float, str] | None = None
+    for q in cands:
+        try:
+            qs = float(q.get("start_sec") or 0.0)
+            qe = float(q.get("end_sec") or (qs + 3.0))
+        except (TypeError, ValueError):
+            continue
+        if qs < 0.0 or qs >= duration_sec - 2.0:
+            continue
+        span = max(2.5, min(2.85, qe - qs if qe > qs else 2.8))
+        qe_clamped = min(duration_sec, qs + span)
+        if qe_clamped - qs >= 2.2:
+            picked = (round(qs, 2), round(qe_clamped, 2), str(q.get("quote") or "").strip())
+            break
+    if picked is None:
+        return beats, hero_beat_id
+    qs, qe, q_text = picked
+    mid_q = (qs + qe) / 2.0
+    matched_shots = [
+        s.shot_id
+        for s in shots
+        if s.shot_id.upper() not in hard_banned and s.start <= mid_q <= s.end
+    ]
+    # Đặt sau beat gần mốc quote (trước closing_payoff) để giữ xuôi chiều & thứ tự ô
+    insert_at = 1
+    for i, b in enumerate(beats[:-1]):
+        if b.src_start <= qs + 0.05:
+            insert_at = i + 1
+    prev_slot = beats[insert_at - 1].slot_type or "tension_clue"
+    quote_slot = "setup_misdirect" if prev_slot == "hook_bait" else prev_slot
+    quote_beat = VirallsBeat(
+        id="b_quote",
+        beat_role="evidence",
+        slot_type=quote_slot,
+        intensity=3,
+        src_start=qs,
+        src_end=qe,
+        voice="",
+        orig_audio_mode="pause_listen",
+        evidence_mode="source_audio",
+        impact_fx="none",
+        visual_source="source_video",
+        shot_ids=matched_shots[:1],
+        visual_intent=f"Dẫn chứng gốc: {q_text[:80]}",
+    )
+    updated = [*beats[:insert_at], quote_beat, *beats[insert_at:]]
+    renumbered: list[VirallsBeat] = []
+    new_hero = hero_beat_id
+    for idx, b in enumerate(updated):
+        nid = f"b{idx + 1:02d}"
+        if b.id == hero_beat_id:
+            new_hero = nid
+        renumbered.append(b.model_copy(update={"id": nid}))
+    return renumbered, new_hero
 
 
 def _pass2_cast_visuals_to_beats(
@@ -705,8 +959,9 @@ def _pass2_cast_visuals_to_beats(
         f"Bạn là Đạo diễn Hình ảnh (Pha 2/2). Video nguồn dài {dur:.2f}s.\n"
         f"Shots:\n{shot_manifest}\n"
         f"Beats Pha 1:\n{json.dumps(compact, ensure_ascii=False)}\n"
-        "LUẬT: Liệt kê `banned_shot_ids` (host/slide trắng), `burned_in_text_banned_ids` "
-        "(chữ lệch đề), `off_topic_meme_banned_ids` (hoạt hình/meme), "
+        "LUẬT: Liệt kê `banned_shot_ids` (slide trắng/màn lỗi), `talking_head_cabin_ids` "
+        "(QUAN TRỌNG: mọi shot quay host ngồi/đứng nói trong cabin xe hoặc studio), "
+        "`burned_in_text_banned_ids` (chữ lệch đề), `off_topic_meme_banned_ids` (hoạt hình/meme), "
         "`off_topic_brand_banned_ids` (QUAN TRỌNG: mọi shot hiển thị logo, biển số, mẫu xe "
         "hoặc thương hiệu KHÁC không có trong Beats Pha 1 — vd VinFast VF 8, xe điện/SUV "
         "hãng khác, hoặc đoạn tai nạn/chủ đề ngoài kịch bản được kênh gốc nhắc ké cuối clip), "
@@ -715,11 +970,12 @@ def _pass2_cast_visuals_to_beats(
             "KHÓA 100% `visual_source='source_video'` cho toàn bộ beat.\n"
             if lock_source_video
             else "Gán `source_video` + 1 `shot_ids` sạch không lặp, hoặc `wikimedia_photo` kèm "
-            "`broll_entity_en` + `broll_query` đúng hãng/màu/đời hiện đại.\n"
+            "`broll_entity_en` + `broll_query` PHẢI chứa đúng tên hãng/dòng xe thực thể chính.\n"
         )
         + ("KHÔNG dùng `freeze_red_callout`. " if callout_reveal_mode == "off" else "")
-        + "Trả JSON object gồm `banned_shot_ids`, `burned_in_text_banned_ids`, "
-        "`off_topic_meme_banned_ids`, `off_topic_brand_banned_ids`, `spoiler_shot_ids`, "
+        + "Trả JSON gồm `banned_shot_ids`, `talking_head_cabin_ids`, "
+        "`burned_in_text_banned_ids`, `off_topic_meme_banned_ids`, "
+        "`off_topic_brand_banned_ids`, `spoiler_shot_ids`, "
         "`hero_beat_id`, `beats` "
         "(id, visual_source, shot_ids, src_start, src_end, broll_entity_en, broll_query, "
         "visual_match, orig_audio_mode, evidence_mode, impact_fx, focus_shot_id, "
@@ -963,6 +1219,8 @@ def generate_viralls_script(
     validate_blueprint_retry: bool | None = None,
     contact_sheet_path: Path | None = None,
     context_notes: str = "",
+    topic_prompt: str = "",
+    story_angle: str = "",
     reference_urls: Sequence[str] = (),
     callout_reveal_mode: CalloutRevealMode = "off",
     mute_source_on_vo: bool = True,
@@ -975,7 +1233,7 @@ def generate_viralls_script(
     reference_transport: httpx.BaseTransport | None = None,
     allow_offline_fallback: bool = False,
 ) -> VirallsScriptResult:
-    """Chạy duy nhất Đạo diễn 2 Pha (3.6 -> 3.5 -> 3.1) & xuất `VirallsScriptResult` sạch."""
+    """Chạy Đạo diễn 3 Bước tách biệt (A: Sự thật -> B: Văn nói -> C: Beats) + Casting hình ảnh."""
     _ = mute_source_on_vo
     src = Path(source_path)
     cs_path = (
@@ -1047,6 +1305,8 @@ def generate_viralls_script(
         selected_story_chapter=source_meta.selected_story_chapter,
     )
     eff_notes = (context_notes or source_meta.context_notes or "").strip()
+    eff_topic = (topic_prompt or source_meta.topic_prompt or "").strip()
+    eff_angle = (story_angle or source_meta.story_angle or "").strip()
     ref_snippets = fetch_reference_snippets(
         reference_urls or source_meta.reference_urls, transport=reference_transport
     )
@@ -1054,21 +1314,47 @@ def generate_viralls_script(
     model_used = resolve_viralls_director_model(director_model)[0]
     used_fb = False
     fb_reason = ""
+    clean_facts: dict[str, Any] = {}
+    spoken_narrative = ""
 
     try:
-        p1, m1 = _pass1_write_narrative_script(
+        clean_facts, m_a = extract_clean_facts(
             source_meta,
             dur,
-            tone,
             eff_tr,
-            narrative_mode=eff_mode,
-            contact_sheet_path=cs_meta.image_path,
-            attach_cs=bool(lock_src and eff_mode == "plot_twist_misdirect"),
+            topic_prompt=eff_topic,
+            story_angle=eff_angle,
             context_notes=eff_notes,
             reference_snippets=ref_snippets,
-            callout_reveal_mode=callout_reveal_mode,
-            target_duration_preset=eff_preset,
             director_model=str(director_model),
+            api_key=api_key,
+            workspace_dir=workspace_dir,
+            transport=transport,
+        )
+        spoken_narrative, m_b = draft_spoken_narrative(
+            clean_facts,
+            dur,
+            tone=tone,
+            narrative_mode=eff_mode,
+            target_duration_preset=eff_preset,
+            topic_prompt=eff_topic,
+            story_angle=eff_angle,
+            context_notes=eff_notes,
+            director_model=m_a,
+            api_key=api_key,
+            workspace_dir=workspace_dir,
+            transport=transport,
+        )
+        p1, m1 = segment_to_story_plan(
+            clean_facts,
+            spoken_narrative,
+            source_meta,
+            dur,
+            narrative_mode=eff_mode,
+            tone=tone,
+            target_duration_preset=eff_preset,
+            callout_reveal_mode=callout_reveal_mode,
+            director_model=m_b,
             api_key=api_key,
             workspace_dir=workspace_dir,
             transport=transport,
@@ -1082,23 +1368,20 @@ def generate_viralls_script(
             chk = validate_viral_blueprint(
                 p1,
                 narrative_mode=eff_mode,
-                transcript=eff_tr,
+                transcript=spoken_narrative or eff_tr,
                 duration_sec=dur,
                 target_duration_preset=eff_preset,
             )
             if not chk["ok"]:
-                p1_retry, m1_retry = _pass1_write_narrative_script(
+                p1_retry, m1_retry = segment_to_story_plan(
+                    clean_facts,
+                    spoken_narrative,
                     source_meta,
                     dur,
-                    tone,
-                    eff_tr,
                     narrative_mode=eff_mode,
-                    contact_sheet_path=cs_meta.image_path,
-                    attach_cs=bool(lock_src and eff_mode == "plot_twist_misdirect"),
-                    context_notes=eff_notes,
-                    reference_snippets=ref_snippets,
-                    callout_reveal_mode=callout_reveal_mode,
+                    tone=tone,
                     target_duration_preset=eff_preset,
+                    callout_reveal_mode=callout_reveal_mode,
                     director_model=m1,
                     extra_feedback="\n".join(f"- {x}" for x in chk["issues"]),
                     api_key=api_key,
@@ -1108,7 +1391,7 @@ def generate_viralls_script(
                 chk2 = validate_viral_blueprint(
                     p1_retry,
                     narrative_mode=eff_mode,
-                    transcript=eff_tr,
+                    transcript=spoken_narrative or eff_tr,
                     duration_sec=dur,
                     target_duration_preset=eff_preset,
                 )
@@ -1176,6 +1459,18 @@ def generate_viralls_script(
     )
     spoiler = _upper_ids(p2.get("spoiler_shot_ids"))
     base_ban = _upper_ids(p2.get("banned_shot_ids"))
+    talking_head_ids = _upper_ids(p2.get("talking_head_cabin_ids"))
+    talking_head_set = set(talking_head_ids)
+    if talking_head_set and shots:
+        shots = [
+            s.model_copy(
+                update={
+                    "is_talking_head_cabin": s.is_talking_head_cabin
+                    or (s.shot_id.upper() in talking_head_set)
+                }
+            )
+            for s in shots
+        ]
     auto_ban = [s.upper() for s in cs_meta.auto_banned_shot_ids]
     all_ban = list(dict.fromkeys([*base_ban, *burned, *meme, *off_brand, *auto_ban]))
     hard_ban = set(burned) | set(meme) | set(off_brand) | set(auto_ban)
@@ -1204,8 +1499,40 @@ def generate_viralls_script(
     hero_id = str(p2.get("hero_beat_id") or p1.get("hero_beat_id") or fb_hero)
     if hero_id not in {b.id for b in beats}:
         hero_id = fb_hero
+    beats, hero_id = _maybe_insert_pause_listen_quote(
+        beats,
+        clean_facts,
+        source_meta,
+        dur,
+        shots=shots,
+        hard_banned=hard_ban,
+        hero_beat_id=hero_id,
+    )
     hero_b = next((b for b in beats if b.id == hero_id), beats[0] if beats else None)
     bp = parse_story_blueprint(p1.get("story_blueprint"), fallback_mode=eff_mode)
+    central_subject = str(
+        clean_facts.get("central_subject") or (bp.central_subject if bp else "") or ""
+    ).strip()
+    core_thesis = str(clean_facts.get("core_thesis") or "").strip()
+    if central_subject and bp is not None and not bp.central_subject:
+        bp = bp.model_copy(update={"central_subject": central_subject})
+    if central_subject:
+        subj_low = central_subject.lower()
+        beats = [
+            b.model_copy(
+                update={
+                    "broll_entity_en": b.broll_entity_en or central_subject,
+                    "broll_query": (
+                        b.broll_query
+                        if (subj_low in b.broll_query.lower() or not b.broll_query)
+                        else f"{central_subject} {b.broll_query}".strip()
+                    ),
+                }
+            )
+            if b.visual_source == "wikimedia_photo"
+            else b
+            for b in beats
+        ]
 
     return VirallsScriptResult(
         headline_text=headline,
@@ -1224,7 +1551,11 @@ def generate_viralls_script(
         burned_in_text_banned_ids=burned,
         off_topic_meme_banned_ids=meme,
         off_topic_brand_banned_ids=off_brand,
+        talking_head_cabin_shot_ids=talking_head_ids,
         story_blueprint=bp,
+        central_subject=central_subject,
+        core_thesis=core_thesis,
+        spoken_narrative=spoken_narrative,
         model=model_used,
         director_model_used=model_used,
         used_fallback=used_fb,
@@ -1290,6 +1621,24 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
     all_ban = tuple(
         dict.fromkeys([*(s.upper() for s in project.source.banned_shot_ids), *hard_ban])
     )
+    talking_head_ids = tuple(
+        dict.fromkeys(
+            [
+                *(s.upper() for s in project.script_meta.talking_head_cabin_shot_ids),
+                *(s.upper() for s in project.source.talking_head_cabin_shot_ids),
+                *(s.shot_id.upper() for s in project.source.shots if s.is_talking_head_cabin),
+            ]
+        )
+    )
+    central_subject = (
+        (project.script_meta.central_subject or "").strip()
+        or (
+            project.script_meta.story_blueprint.central_subject
+            if project.script_meta.story_blueprint
+            else ""
+        )
+        or ""
+    ).strip()
     return StoryPlan(
         slug=project.slug,
         headline_text=project.style.headline_text,
@@ -1302,6 +1651,8 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
         hard_banned_shot_ids=hard_ban,
         spoiler_shot_ids=(),
         director_model_used=project.script_meta.director_model_used or project.style.director_model,
+        central_subject=central_subject,
+        talking_head_cabin_shot_ids=talking_head_ids,
     )
 
 

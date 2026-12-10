@@ -28,6 +28,7 @@ STRONG_IMPACT_FX: frozenset[str] = frozenset({"punch_zoom_shake", "freeze_red_ca
 
 NarrativeTone = Literal["shock_twist", "myth_reveal", "dramatic_narration"]
 NarrativeMode = Literal["plot_twist_misdirect", "truth_decode"]
+InputMode = Literal["guided_link", "topic_chat"]
 ViralSlotType = Literal[
     "hook_bait",
     "setup_misdirect",
@@ -126,6 +127,7 @@ class ShotInfo(BaseModel):
     speech_ratio: float | None = None
     source_transcript: str = ""
     visual_cluster_id: str | None = None
+    is_talking_head_cabin: bool = False
 
 
 class SelectedSegment(BaseModel):
@@ -161,6 +163,9 @@ class SourceMeta(BaseModel):
     """Thông tin video nguồn gốc dùng cho Ingest, Credit và Auto-Cleanup."""
 
     url: str = ""
+    input_mode: InputMode = "guided_link"
+    topic_prompt: str = ""
+    story_angle: str = ""
     platform: str = "youtube"
     video_id: str = ""
     channel_name: str = ""
@@ -174,6 +179,7 @@ class SourceMeta(BaseModel):
     selected_story_chapter: str = ""
     shots: list[ShotInfo] = Field(default_factory=list)
     banned_shot_ids: list[str] = Field(default_factory=list)
+    talking_head_cabin_shot_ids: list[str] = Field(default_factory=list)
     climax_facts: list[str] = Field(default_factory=list)
     auto_cleanup_source: bool = True
     transcript: str = ""
@@ -325,6 +331,10 @@ class ScriptMeta(BaseModel):
     director_model_used: str = ""
     fallback_reason: str = ""
     story_blueprint: StoryBlueprint | None = None
+    central_subject: str = ""
+    core_thesis: str = ""
+    spoken_narrative: str = ""
+    talking_head_cabin_shot_ids: list[str] = Field(default_factory=list)
     burned_in_text_banned_ids: list[str] = Field(default_factory=list)
     off_topic_meme_banned_ids: list[str] = Field(default_factory=list)
     off_topic_brand_banned_ids: list[str] = Field(default_factory=list)
@@ -407,7 +417,11 @@ class VirallsScriptResult(BaseModel):
     burned_in_text_banned_ids: list[str] = Field(default_factory=list)
     off_topic_meme_banned_ids: list[str] = Field(default_factory=list)
     off_topic_brand_banned_ids: list[str] = Field(default_factory=list)
+    talking_head_cabin_shot_ids: list[str] = Field(default_factory=list)
     story_blueprint: StoryBlueprint | None = None
+    central_subject: str = ""
+    core_thesis: str = ""
+    spoken_narrative: str = ""
     model: str = VIRALLS_AI_MODEL
     director_model_used: str = ""
     wikimedia_credits: list[WikimediaCredit] = Field(default_factory=list)

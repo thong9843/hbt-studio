@@ -25,10 +25,14 @@ from hbt.viralls.director.blueprint import (
     should_lock_source_video_only,
 )
 from hbt.viralls.director.story_director import compute_tile_dhash64, dhash_hamming
-from hbt.viralls.media.wikimedia_filter import resolve_wikimedia_for_beat
+from hbt.viralls.media.wikimedia_filter import (
+    normalize_wikimedia_series_key,
+    resolve_wikimedia_for_beat,
+)
 from hbt.viralls.models import ShotInfo, VirallsProject, WikimediaCredit
 
 MAX_VISUAL_CLUSTER_HOLD_S = 3.5
+MAX_TALKING_HEAD_CABIN_RATIO = 0.25
 SUBCLIP_SPLIT_THRESHOLD_S = 2.90
 MIN_SPEED = 0.75
 MAX_SPEED = 1.35
@@ -52,11 +56,22 @@ _PRIMARY_BRANDS = (
     "Pagani",
     "Maserati",
     "Aston Martin",
+    "Toyota",
+    "Honda",
+    "Hyundai",
+    "Kia",
+    "Mazda",
+    "Ford",
+    "VinFast",
+    "Nissan",
+    "Mercedes",
+    "BMW",
 )
 _MODEL_HINT_RE = re.compile(
     r"(?i)\b(SF90(?:\s+Stradale)?|296\s+GTB|458(?:\s+Italia)?|488(?:\s+GTB)?|"
     r"F8\s+Tributo|F40|F50|Enzo|LaFerrari|250\s+GTO?|Testarossa|Roma|Purosangue|"
-    r"Daytona|Pininfarina|Chiron|Veyron|Mistral|Tourbillon|Aventador|Huracan|Revuelto)\b"
+    r"Daytona|Pininfarina|Chiron|Veyron|Mistral|Tourbillon|Aventador|Huracan|Revuelto|"
+    r"CR-V|HR-V|Camry(?:\s+20\d\d)?|Corolla|Civic|Accord|City|Vios|CX-5|VF\s*8|VF\s*9)\b"
 )
 _QUERY_NOISE_WORDS = frozenset(
     {
@@ -309,6 +324,7 @@ def _pick_forward_shot(
     shots: Sequence[ShotInfo],
     *,
     src_cursor: float,
+    src_dur: float = 0.0,
     preferred_id: str | None,
     remaining_subs_needed: int,
     allow_online_assets: bool,
@@ -318,20 +334,34 @@ def _pick_forward_shot(
     hard_banned: set[str],
     soft_banned: set[str],
     spoiler_banned: set[str],
+    reserved_shots: set[str] = frozenset(),
+    reserved_clusters: set[str] = frozenset(),
+    max_start_before: float | None = None,
+    talking_head_ids: set[str] = frozenset(),
+    talking_head_dur: float = 0.0,
+    max_talking_head_dur: float = 1e9,
+    prev_was_talking_head: bool = False,
+    subclip_dur: float = 0.0,
     allow_soft: bool = False,
 ) -> ShotInfo | None:
-    """Chọn shot 1 chiều xuôi (`start >= src_cursor - 0.05`), tuyệt đối không lặp cụm cảnh."""
+    """Chọn shot 1 chiều xuôi (`start >= src_cursor - 0.05`), khóa cụm & trần cabin."""
     candidates: list[ShotInfo] = []
     for sh in shots:
         su = sh.shot_id.upper()
         cid = sh.visual_cluster_id or su
         if sh.start < src_cursor - 0.05:
             continue
-        if su in used_shot_ids or su in hard_banned or su in spoiler_banned:
+        if max_start_before is not None and sh.start >= max_start_before - 0.15:
+            continue
+        if su in used_shot_ids or su in hard_banned or su in spoiler_banned or su in reserved_shots:
             continue
         if not allow_soft and su in soft_banned:
             continue
-        if cid in used_clusters or cid == prev_cluster_id:
+        if su in talking_head_ids and (
+            prev_was_talking_head or (talking_head_dur + subclip_dur > max_talking_head_dur + 1e-6)
+        ):
+            continue
+        if cid in used_clusters or cid == prev_cluster_id or cid in reserved_clusters:
             continue
         candidates.append(sh)
 
@@ -340,9 +370,14 @@ def _pick_forward_shot(
 
     if preferred_id and not allow_soft:
         pref_u = preferred_id.upper()
+        max_jump = (
+            max(12.0, src_dur * 0.28) if (src_dur > 0.0 and remaining_subs_needed >= 2) else 1e9
+        )
         for idx, sh in enumerate(candidates):
             if sh.shot_id.upper() != pref_u:
                 continue
+            if (sh.start - src_cursor) > max_jump:
+                break
             rem_clusters = len(
                 {(c.visual_cluster_id or c.shot_id.upper()) for c in candidates[idx + 1 :]}
             )
@@ -404,7 +439,9 @@ def _build_wiki_query_candidates(
     if clean_q:
         cands.append((primary_brand or clean_q, clean_q))
 
-    if primary_brand:
+    if story_subject.strip():
+        cands.append((story_subject.strip(), story_subject.strip()))
+    if primary_brand and not story_subject.strip():
         cands.extend(
             [
                 (primary_brand, f"{primary_brand} supercar"),
@@ -515,10 +552,53 @@ def build_media_plan(
     credit_urls = {c.url for c in credits if c.url}
 
     wiki_cache_dir = Path(library_dir) / "reference_images" / "viralls"
+    # Nạp sẵn URL / series / dHash Wikimedia đã gắn ở Director để fallback không chọn trùng
+    for cred in credits:
+        if cred.url:
+            used_wiki_urls.add(cred.url)
+        stem, norm_a, _ = normalize_wikimedia_series_key(cred.title, cred.artist)
+        if stem:
+            used_wiki_series.add((stem, norm_a))
+    for bm in project.beats:
+        if bm.broll_url:
+            used_wiki_urls.add(bm.broll_url)
+        if bm.broll_image_path and Path(bm.broll_image_path).is_file():
+            try:
+                with Image.open(bm.broll_image_path) as im:
+                    seen_wiki_hashes.append(compute_tile_dhash64(im))
+            except Exception:
+                pass
+        if bm.broll_credit:
+            title_part = bm.broll_credit.rsplit("(", 1)[0].strip()
+            stem, norm_a, _ = normalize_wikimedia_series_key(title_part, "")
+            if stem:
+                used_wiki_series.add((stem, norm_a))
     story_subject = (
-        story_plan.blueprint.central_subject if story_plan.blueprint else story_plan.headline_text
-    )
+        story_plan.central_subject
+        or (story_plan.blueprint.central_subject if story_plan.blueprint else "")
+        or story_plan.headline_text
+    ).strip()
     existing_beats = {b.id: b for b in project.beats}
+
+    talking_head_ids: set[str] = {
+        *(s.upper() for s in story_plan.talking_head_cabin_shot_ids),
+        *(s.upper() for s in project.source.talking_head_cabin_shot_ids),
+        *(s.shot_id.upper() for s in shots if s.is_talking_head_cabin),
+    }
+    if not talking_head_ids and not lock_src and len(shots) >= 6:
+        host_cluster_counts: dict[str, int] = {}
+        for sh in shots:
+            if sh.audio_tag == "host_speech" and sh.visual_cluster_id:
+                host_cluster_counts[sh.visual_cluster_id] = (
+                    host_cluster_counts.get(sh.visual_cluster_id, 0) + 1
+                )
+        for sh in shots:
+            if (
+                sh.audio_tag == "host_speech"
+                and sh.visual_cluster_id
+                and host_cluster_counts.get(sh.visual_cluster_id, 0) >= 2
+            ):
+                talking_head_ids.add(sh.shot_id.upper())
 
     # Tính trước thời lượng & số sub-clip (<= 2.90s/subclip) cho toàn bộ beat
     beat_specs: list[tuple[int, object, float, list[float]]] = []
@@ -566,6 +646,12 @@ def build_media_plan(
             ]
 
     total_subclips = sum(len(pd) for _, _, _, pd in beat_specs)
+    total_planned_dur = max(0.5, sum(td for _, _, td, _ in beat_specs))
+    max_talking_head_dur = total_planned_dur * MAX_TALKING_HEAD_CABIN_RATIO
+    talking_head_dur = 0.0
+    prev_was_talking_head = False
+    matched_wiki_count = 0
+    total_wiki_count = 0
     subclip_counter = 0
     src_cursor = 0.0
     prev_cluster_id: str | None = None
@@ -579,6 +665,21 @@ def build_media_plan(
     seen_final_clusters: set[str] = set()
     consec_same_motion = 0
     prev_global_motion: str | None = None
+
+    pause_reservations: list[tuple[int, float, set[str], set[str]]] = []
+    for p_pos, (p_idx, _sb_obj, _td, _pd) in enumerate(beat_specs):
+        p_sb = story_plan.beats[p_idx]
+        if p_sb.orig_audio_mode != "pause_listen":
+            continue
+        ov = [s for s in shots if s.end > p_sb.src_start + 0.05 and s.start < p_sb.src_end - 0.05]
+        pause_reservations.append(
+            (
+                p_pos,
+                float(p_sb.src_start),
+                {s.shot_id.upper() for s in ov},
+                {(s.visual_cluster_id or s.shot_id.upper()) for s in ov},
+            )
+        )
 
     for b_pos, (idx, sb_obj, target_dur, part_durs) in enumerate(beat_specs):
         sb = story_plan.beats[idx]
@@ -597,14 +698,98 @@ def build_media_plan(
             if (b_model and b_model.broll_image_path and Path(b_model.broll_image_path).is_file())
             else None
         )
-        want_wiki = (not lock_src) and (
-            sb.visual_source == "wikimedia_photo" or pre_wiki_path is not None
+        want_wiki = (
+            (not lock_src)
+            and sb.orig_audio_mode != "pause_listen"
+            and (sb.visual_source == "wikimedia_photo" or pre_wiki_path is not None)
         )
 
         subclips: list[MediaSubClip] = []
         beat_credit: WikimediaCredit | None = None
         beat_win_lo, beat_win_hi = slot_windows[b_pos] if lock_src else (0.0, src_dur)
         beat_tot_dur = max(0.1, sum(part_durs))
+
+        if sb.orig_audio_mode == "pause_listen":
+            motion = _next_motion(motion_seq, last_motion)
+            if prev_global_motion == motion:
+                consec_same_motion += 1
+            prev_global_motion = motion
+            subclip_counter += 1
+            q_st = max(src_cursor, min(max(0.0, src_dur - 1.5), float(sb.src_start)))
+            q_span = max(1.6, min(2.85, float(sb.src_end - sb.src_start) or target_dur))
+            q_en = round(min(src_dur, q_st + q_span), 3)
+            actual_dur = round(max(0.5, q_en - q_st), 3)
+            src_cursor = max(src_cursor, q_en)
+            matched_sh = next(
+                (s for s in shots if s.end > q_st + 0.05 and s.start < q_en - 0.05),
+                None,
+            )
+            su = matched_sh.shot_id.upper() if matched_sh else f"QUOTE_{sb.beat_id}"
+            cid = (
+                (matched_sh.visual_cluster_id or su)
+                if matched_sh
+                else f"PAUSE_{subclip_counter:02d}"
+            )
+            is_th = su in talking_head_ids
+            if is_th:
+                talking_head_dur += actual_dur
+            if matched_sh:
+                used_shot_ids.add(su)
+            used_clusters.add(cid)
+            prev_was_talking_head = is_th
+            prev_cluster_id = cid
+            subclips.append(
+                MediaSubClip(
+                    visual_source="source_video",
+                    shot_id=su,
+                    src_start=round(q_st, 3),
+                    src_end=q_en,
+                    speed_factor=1.0,
+                    image_path=None,
+                    timeline_dur=actual_dur,
+                    motion_style=motion,
+                    visual_cluster_id=cid,
+                    is_static_clip=static_map.get(su, False),
+                    is_talking_head_cabin=is_th,
+                )
+            )
+            t_start = round(cursor, 3)
+            t_end = round(cursor + actual_dur, 3)
+            cursor = t_end
+            locked_beats.append(
+                MediaBeatSpec(
+                    beat_id=sb.beat_id,
+                    beat_index=idx,
+                    slot_type=sb.slot_type,
+                    beat_role=sb.beat_role,
+                    intensity=sb.intensity,
+                    timeline_start=t_start,
+                    timeline_end=t_end,
+                    duration_sec=actual_dur,
+                    voice_dur_sec=actual_dur,
+                    visual_source="source_video",
+                    subclips=tuple(subclips),
+                    impact_fx="none",
+                    impact_offset_ratio=sb.impact_offset_ratio,
+                    focus_xy=sb.focus_xy,
+                    callout_text=None,
+                    sfx_query=sb.sfx_query,
+                    orig_audio_mode="pause_listen",
+                    evidence_mode=sb.evidence_mode,
+                    wikimedia_credit=None,
+                )
+            )
+            continue
+
+        upcoming_pauses = [p for p in pause_reservations if p[0] > b_pos]
+        res_sids: set[str] = set()
+        res_cids: set[str] = set()
+        next_pause_st: float | None = None
+        for _pp, p_st, p_sids, p_cids in upcoming_pauses:
+            res_sids.update(p_sids)
+            res_cids.update(p_cids)
+            if next_pause_st is None or p_st < next_pause_st:
+                next_pause_st = p_st
 
         for p_i, p_dur in enumerate(part_durs):
             motion = _next_motion(motion_seq, last_motion)
@@ -667,6 +852,9 @@ def build_media_plan(
                 if wiki_key not in used_clusters and wiki_key != prev_cluster_id:
                     used_clusters.add(wiki_key)
                     prev_cluster_id = wiki_key
+                    prev_was_talking_head = False
+                    total_wiki_count += 1
+                    matched_wiki_count += 1
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -679,6 +867,7 @@ def build_media_plan(
                             motion_style=motion,
                             visual_cluster_id=wiki_key,
                             is_static_clip=True,
+                            subject_matched_wikimedia=True,
                         )
                     )
                     continue
@@ -706,6 +895,9 @@ def build_media_plan(
                     cid = f"WIKI_{dest_p.stem}"
                     used_clusters.add(cid)
                     prev_cluster_id = cid
+                    prev_was_talking_head = False
+                    total_wiki_count += 1
+                    matched_wiki_count += 1
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -718,6 +910,7 @@ def build_media_plan(
                             motion_style=motion,
                             visual_cluster_id=cid,
                             is_static_clip=True,
+                            subject_matched_wikimedia=True,
                         )
                     )
                     continue
@@ -725,6 +918,7 @@ def build_media_plan(
             sh = _pick_forward_shot(
                 shots,
                 src_cursor=src_cursor,
+                src_dur=src_dur,
                 preferred_id=sb.preferred_shot_id if p_i == 0 else None,
                 remaining_subs_needed=remaining_subs,
                 allow_online_assets=allow_online_assets,
@@ -734,6 +928,14 @@ def build_media_plan(
                 hard_banned=hard_banned,
                 soft_banned=soft_banned,
                 spoiler_banned=spoiler_for_beat,
+                reserved_shots=res_sids,
+                reserved_clusters=res_cids,
+                max_start_before=next_pause_st,
+                talking_head_ids=talking_head_ids,
+                talking_head_dur=talking_head_dur,
+                max_talking_head_dur=max_talking_head_dur,
+                prev_was_talking_head=prev_was_talking_head,
+                subclip_dur=p_dur,
                 allow_soft=False,
             )
             # Nếu lời beat nêu đích danh model xe (vd SF90 Stradale / 296 GTB) mà shot xuôi
@@ -772,6 +974,9 @@ def build_media_plan(
                     cid = f"WIKI_{dest_p.stem}"
                     used_clusters.add(cid)
                     prev_cluster_id = cid
+                    prev_was_talking_head = False
+                    total_wiki_count += 1
+                    matched_wiki_count += 1
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -784,6 +989,7 @@ def build_media_plan(
                             motion_style=motion,
                             visual_cluster_id=cid,
                             is_static_clip=True,
+                            subject_matched_wikimedia=True,
                         )
                     )
                     continue
@@ -794,6 +1000,10 @@ def build_media_plan(
                 used_shot_ids.add(su)
                 used_clusters.add(cid)
                 prev_cluster_id = cid
+                is_th = su in talking_head_ids
+                if is_th:
+                    talking_head_dur += p_dur
+                prev_was_talking_head = is_th
                 eff_s = max(src_cursor, sh.start)
                 span = max(0.3, sh.end - eff_s)
                 take, spd = _fit_shot_speed(span, p_dur)
@@ -811,6 +1021,7 @@ def build_media_plan(
                         motion_style=motion,
                         visual_cluster_id=cid,
                         is_static_clip=static_map.get(su, span < 1.2),
+                        is_talking_head_cabin=is_th,
                     )
                 )
                 continue
@@ -839,6 +1050,9 @@ def build_media_plan(
                     cid = f"WIKI_{dest_p.stem}"
                     used_clusters.add(cid)
                     prev_cluster_id = cid
+                    prev_was_talking_head = False
+                    total_wiki_count += 1
+                    matched_wiki_count += 1
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -851,11 +1065,13 @@ def build_media_plan(
                             motion_style=motion,
                             visual_cluster_id=cid,
                             is_static_clip=True,
+                            subject_matched_wikimedia=True,
                         )
                     )
                     continue
 
             # Dự phòng offline cuối cùng (TUYỆT ĐỐI không xả banned_shot_ids / hãng lạ):
+            prev_was_talking_head = False
             win_s = min(max(0.0, src_cursor), max(0.0, src_dur - 0.04))
             tail_avail = max(0.1, src_dur - win_s)
             take, spd = _fit_shot_speed(min(tail_avail, p_dur * MAX_SPEED), p_dur)
@@ -941,6 +1157,8 @@ def build_media_plan(
     max_hold = compute_max_visual_cluster_hold_s(tmp_plan)
     mono_viol = count_monotonic_timeline_violations(tmp_plan)
     snap_ev = count_zoom_snapback_events(tmp_plan)
+    th_ratio = round(talking_head_dur / max(0.1, cursor), 4)
+    wiki_ratio = round(matched_wiki_count / total_wiki_count, 4) if total_wiki_count > 0 else 1.0
     return MediaPlan(
         source_path=tmp_plan.source_path,
         source_width=tmp_plan.source_width,
@@ -957,4 +1175,6 @@ def build_media_plan(
         foreign_brand_broll_used=0,
         monotonic_timeline_violations=mono_viol,
         zoom_snapback_events=snap_ev,
+        talking_head_cabin_ratio=th_ratio,
+        subject_matched_wikimedia_ratio=wiki_ratio,
     )

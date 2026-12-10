@@ -628,7 +628,10 @@ export const api = {
     }),
   listVirallsProjects: () => apiGet<{ items: VirallsProjectListItem[] }>('/viralls/projects'),
   createVirallsProject: (body: {
-    url: string;
+    mode?: import('./types').VirallsInputMode;
+    url?: string;
+    topic_prompt?: string;
+    story_angle?: string;
     slug?: string;
     frame_layout?: VirallsFrameLayout;
     narrative_tone?: VirallsNarrativeTone;
@@ -654,6 +657,8 @@ export const api = {
     slug: string,
     body: {
       narrative_tone?: VirallsNarrativeTone;
+      topic_prompt?: string;
+      story_angle?: string;
       context_notes?: string;
       reference_urls?: string[];
       callout_reveal_mode?: VirallsCalloutRevealMode;

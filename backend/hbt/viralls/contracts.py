@@ -69,6 +69,8 @@ class StoryPlan:
     hard_banned_shot_ids: tuple[str, ...]
     spoiler_shot_ids: tuple[str, ...]
     director_model_used: str
+    central_subject: str = ""
+    talking_head_cabin_shot_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,8 @@ class MediaSubClip:
     motion_style: str
     visual_cluster_id: str
     is_static_clip: bool = False
+    is_talking_head_cabin: bool = False
+    subject_matched_wikimedia: bool = True
 
 
 @dataclass(frozen=True)
@@ -133,6 +137,8 @@ class MediaPlan:
     foreign_brand_broll_used: int = 0
     monotonic_timeline_violations: int = 0
     zoom_snapback_events: int = 0
+    talking_head_cabin_ratio: float = 0.0
+    subject_matched_wikimedia_ratio: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -242,6 +248,8 @@ class VirallsRenderResult(BaseModel):
     foreign_brand_broll_used: int = 0
     monotonic_timeline_violations: int = 0
     zoom_snapback_events: int = 0
+    talking_head_cabin_ratio: float = 0.0
+    subject_matched_wikimedia_ratio: float = 1.0
     layout_spec_summary: dict[str, Any] = Field(default_factory=dict)
     render_wall_s: float = 0.0
     render_fps: float = 0.0
