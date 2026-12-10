@@ -23,8 +23,8 @@ from hbt.shared.thumbnail_pro import (
     ThumbnailProResult,
     generate_thumbnail_pro,
 )
+from hbt.viralls.contracts import MediaBeatSpec, MediaPlan
 from hbt.viralls.models import VirallsBeat, VirallsProject
-from hbt.viralls.timelock import LockedBeat, TimeLockPlan
 
 logger = logging.getLogger(__name__)
 
@@ -110,11 +110,11 @@ def _extract_raw_frame(video_path: Path, t_sec: float, w: int, h: int) -> Image.
 
 def _resolve_beat_sample_window(
     video_path: Path,
-    beat: VirallsBeat | LockedBeat,
-    plan: TimeLockPlan | None,
+    beat: VirallsBeat | MediaBeatSpec,
+    plan: MediaPlan | None,
     vid_dur: float,
 ) -> tuple[float, float, float]:
-    if isinstance(beat, LockedBeat):
+    if isinstance(beat, MediaBeatSpec):
         use_timeline = (
             plan is not None
             and vid_dur > 0.0
@@ -124,12 +124,12 @@ def _resolve_beat_sample_window(
         if use_timeline:
             s, e = beat.timeline_start, beat.timeline_end
         else:
-            s, e = beat.eff_src_start, beat.eff_src_end
-        ratio = float(beat.impact_offset_ratio)
-        return s, e, ratio
+            sc0 = beat.subclips[0]
+            s, e = sc0.src_start, sc0.src_end
+        return s, e, float(beat.impact_offset_ratio)
 
     if plan is not None:
-        matched = next((lb for lb in plan.beats if lb.beat_id == beat.id), None)
+        matched = next((mb for mb in plan.beats if mb.beat_id == beat.id), None)
         if matched is not None:
             return _resolve_beat_sample_window(video_path, matched, plan, vid_dur)
     return float(beat.src_start), float(beat.src_end), float(beat.impact_offset_ratio)
@@ -137,14 +137,31 @@ def _resolve_beat_sample_window(
 
 def extract_sharpest_hero_frame(
     video_path: Path,
-    hero_beat: VirallsBeat | LockedBeat,
+    hero_beat: VirallsBeat | MediaBeatSpec,
     *,
     out_path: Path,
-    plan: TimeLockPlan | None = None,
+    plan: MediaPlan | None = None,
     num_samples: int = 7,
 ) -> tuple[Path, list[dict[str, float]]]:
     """Lấy mẫu 5–7 khung quanh điểm nhấn của `hero_beat` và lưu khung nét nhất (Laplacian)."""
     vpath = Path(video_path)
+    if (
+        isinstance(hero_beat, VirallsBeat)
+        and hero_beat.visual_source == "wikimedia_photo"
+        and hero_beat.broll_image_path
+        and Path(hero_beat.broll_image_path).is_file()
+        and vpath.name not in ("final.mp4", "preview_10s.mp4")
+    ):
+        dest = Path(out_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with Image.open(hero_beat.broll_image_path) as im:
+            rgb = im.convert("RGB")
+            try:
+                rgb.save(dest, format="JPEG", quality=94, optimize=True)
+            finally:
+                rgb.close()
+        return dest, [{"t_sec": 0.0, "sharpness": 100.0}]
+
     if not vpath.is_file():
         raise FileNotFoundError(f"Không tìm thấy video trích khung bìa: {vpath}")
 
@@ -261,6 +278,27 @@ def generate_viralls_publish_kit(
     topic = "mystery" if project.style.narrative_tone == "myth_reveal" else "fun"
     extra_refs = [f"Tham khảo: {u.strip()}" for u in project.source.reference_urls if u.strip()]
 
+    wiki_credits: list[str] = []
+    seen_wc: set[str] = set()
+    for wc in project.wikimedia_credits or ():
+        parts = [p for p in (wc.title.strip(), wc.artist.strip()) if p]
+        head = " — ".join(parts)
+        if wc.license.strip():
+            head = f"{head} ({wc.license.strip()})" if head else wc.license.strip()
+        url_s = wc.url.strip()
+        line = f"{head} | {url_s}" if (head and url_s) else (head or url_s)
+        if line and line not in seen_wc:
+            seen_wc.add(line)
+            wiki_credits.append(line)
+    if not wiki_credits:
+        for b in project.beats:
+            if b.visual_source == "wikimedia_photo" and (b.broll_credit or b.broll_url):
+                label = b.broll_entity_en or b.broll_query or "Wikimedia"
+                line = b.broll_credit.strip() or f"{label} | {b.broll_url.strip()}"
+                if line and line not in seen_wc:
+                    seen_wc.add(line)
+                    wiki_credits.append(line)
+
     kit = build_publish_kit(
         title,
         seg_texts,
@@ -275,6 +313,7 @@ def generate_viralls_publish_kit(
         source_title=project.source.original_title,
         source_platform=project.source.platform,
         references=extra_refs,
+        wikimedia_credits=wiki_credits,
     )
     hook_lines = [project.thumbnail.hook_text] if project.thumbnail.hook_text.strip() else None
     txt_path, json_path = write_publish_kit(
@@ -296,7 +335,7 @@ def generate_viralls_thumbnails(
     video_path: Path,
     out_dir: Path,
     *,
-    plan: TimeLockPlan | None = None,
+    plan: MediaPlan | None = None,
     build_dir: Path | None = None,
     brand_dir: Path | None = None,
     all_presets: bool = False,

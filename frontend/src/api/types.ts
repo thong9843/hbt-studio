@@ -1122,87 +1122,22 @@ export interface StickvProject {
   } | null;
 }
 
-export type CinemaShotType =
-  'desk_wide' | 'card_hero' | 'split_compare' | 'data_spotlight' | 'puppet_closeup' | 'recap_grid';
-
-export interface CinemaHardwareProfile {
-  mode: 'cpu' | 'gpu' | string;
-  video_encoder: string;
-  gpu_name: string | null;
-  nvenc_probed: boolean;
-  nvenc_probe_error: string | null;
-  layer_cache_mb: number;
-  ffmpeg_threads: number;
-}
-
-export interface CinemaPreflightIssue {
-  beat_id: string | null;
-  beat_index: number | null;
-  code: string;
-  severity: 'error' | 'warn';
-  message: string;
-  auto_fixed: boolean;
-}
-
-export interface CinemaPreflightReport {
-  ok: boolean;
-  errors: CinemaPreflightIssue[];
-  warnings: CinemaPreflightIssue[];
-  fixed_count: number;
-  repaired_spec: {
-    slug: string;
-    title: string;
-    aspect: StickvAspect;
-    fps: number;
-    preflight_passed: boolean;
-    beats: Array<{
-      id: string;
-      shot_type: CinemaShotType;
-      transition_in: string;
-    }>;
-  };
-  stats: {
-    initial_errors?: number;
-    remaining_errors?: number;
-    bbox_reflows?: number;
-    anti_parrot_rewrites?: number;
-    pacing_diversifications?: number;
-    recap_conversions?: number;
-  };
-}
-
-export interface CinemaContactSheetResponse {
-  ok: boolean;
-  filename: string;
-  url: string;
-  preflight_ok: boolean;
-  preflight_fixed: number;
-  width: number;
-  height: number;
-  beats_rendered: number;
-  elapsed_ms: number;
-}
-
-export interface CinemaRenderBeatResponse {
-  ok: boolean;
-  beat_id: string;
-  cache_hit: boolean;
-  cache_key: string;
-  filename: string;
-  url: string;
-  elapsed_ms: number;
-  width: number;
-  height: number;
-}
-
 export type VirallsNarrativeTone = 'shock_twist' | 'myth_reveal' | 'dramatic_narration';
+export type VirallsNarrativeMode = 'plot_twist_misdirect' | 'truth_decode';
+export type VirallsSlotType =
+  'hook_bait' | 'setup_misdirect' | 'tension_clue' | 'twist_reveal' | 'closing_payoff';
 export type VirallsFrameLayout = 'smart_blur' | 'headline_frame';
 export type VirallsOrigAudioMode = 'mute' | 'low' | 'pause_listen';
 export type VirallsImpactFx =
   'none' | 'slow_push_in' | 'punch_zoom_shake' | 'freeze_red_callout' | 'slow_mo_twist';
 export type VirallsThumbnailPreset = 'red_spotlight' | 'split_contrast' | 'editorial_hook';
 export type VirallsCalloutRevealMode = 'tease_then_reveal' | 'direct_highlight' | 'off';
-export type VirallsTargetDurationPreset = 'short_45s' | 'standard_65s' | 'story_100s';
+export type VirallsTargetDurationPreset =
+  'short_30s' | 'short_45s' | 'standard_65s' | 'story_100s' | 'deep_180s';
+export type VirallsDirectorModel =
+  'gemini-3.6-flash' | 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite';
+export type VirallsVisualSource = 'source_video' | 'wikimedia_photo';
+export type VirallsInputMode = 'guided_link' | 'topic_chat';
 
 export interface VirallsSelectedSegment {
   orig_start: number;
@@ -1215,6 +1150,9 @@ export interface VirallsSelectedSegment {
 
 export interface VirallsSourceMeta {
   url: string;
+  input_mode?: VirallsInputMode;
+  topic_prompt?: string;
+  story_angle?: string;
   platform: string;
   video_id: string;
   channel_name: string;
@@ -1225,6 +1163,18 @@ export interface VirallsSourceMeta {
   section_start?: number | null;
   section_end?: number | null;
   selected_segments?: VirallsSelectedSegment[];
+  selected_story_chapter?: string;
+  shots?: Array<{
+    shot_id: string;
+    start: number;
+    end: number;
+    mid: number;
+    audio_tag?: string | null;
+    source_transcript?: string;
+  }>;
+  banned_shot_ids?: string[];
+  talking_head_cabin_shot_ids?: string[];
+  climax_facts?: string[];
   auto_cleanup_source: boolean;
   transcript?: string;
   source_has_speech?: boolean;
@@ -1240,21 +1190,47 @@ export interface VirallsStyle {
   voice_id: string;
   voice_speed: number;
   music_mood: string;
+  bgm_track?: string;
   include_outro: boolean;
   mute_source_on_vo?: boolean;
   callout_reveal_mode?: VirallsCalloutRevealMode;
   target_duration_preset?: VirallsTargetDurationPreset;
+  director_model?: VirallsDirectorModel;
+  narrative_mode?: VirallsNarrativeMode | null;
+}
+
+export interface VirallsVerifiedFact {
+  id: string;
+  fact: string;
+  source_evidence?: string;
+}
+
+export interface VirallsStoryBlueprint {
+  narrative_mode: VirallsNarrativeMode;
+  central_subject: string;
+  false_expectation_setup?: string;
+  verified_facts: VirallsVerifiedFact[];
+  real_truth_payoff: string;
+  closing_punch: string;
 }
 
 export interface VirallsScriptMeta {
   used_fallback: boolean;
   model_used: string;
+  director_model_requested?: string;
+  director_model_used?: string;
   fallback_reason: string;
+  story_blueprint?: VirallsStoryBlueprint | null;
+  central_subject?: string;
+  core_thesis?: string;
+  spoken_narrative?: string;
 }
 
 export interface VirallsBeat {
   id: string;
   beat_role: string;
+  slot_type?: VirallsSlotType | null;
+  fact_ids?: string[];
   intensity: number;
   src_start: number;
   src_end: number;
@@ -1265,6 +1241,22 @@ export interface VirallsBeat {
   focus_xy: [number, number];
   callout_text?: string | null;
   sfx_query?: string | null;
+  visual_source?: VirallsVisualSource;
+  visual_intent?: string;
+  broll_entity_en?: string;
+  broll_query?: string;
+  broll_image_path?: string | null;
+  broll_credit?: string;
+  broll_url?: string;
+}
+
+export interface VirallsWikimediaCredit {
+  beat_id: string;
+  title: string;
+  url: string;
+  artist?: string;
+  license?: string;
+  local_path?: string;
 }
 
 export interface VirallsThumbnailConfig {
@@ -1280,6 +1272,7 @@ export interface VirallsProject {
   style: VirallsStyle;
   beats: VirallsBeat[];
   thumbnail: VirallsThumbnailConfig;
+  wikimedia_credits?: VirallsWikimediaCredit[];
   publish_draft: Record<string, unknown>;
   script_meta?: VirallsScriptMeta;
   created_at: string;

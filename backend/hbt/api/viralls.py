@@ -16,15 +16,22 @@ from hbt.api.deps import State
 from hbt.config import BRAND_DIR
 from hbt.shared.thumbnail_pro import VIRALLS_3X2_SIZE, generate_thumbnail_pro
 from hbt.storage import BadRequest, Conflict, NotFound, Unprocessable
-from hbt.viralls.ingest import (
+from hbt.viralls.director.ingest import (
     _count_transcript_words,
+    analyze_shot_audio_highlights,
+    attach_shot_transcripts,
     detect_shots,
     extract_source_transcript_whisper,
     scan_channel_or_search,
 )
+from hbt.viralls.director.story_director import generate_viralls_script, normalize_updated_beats
+from hbt.viralls.media.wikimedia_filter import resolve_wikimedia_for_beats
 from hbt.viralls.models import (
+    DEFAULT_VIRALLS_DIRECTOR_MODEL,
     CalloutRevealMode,
     FrameLayout,
+    InputMode,
+    NarrativeMode,
     NarrativeTone,
     ScriptMeta,
     SourceMeta,
@@ -32,6 +39,7 @@ from hbt.viralls.models import (
     ThumbnailConfig,
     ThumbnailPreset,
     VirallsBeat,
+    VirallsDirectorModel,
     VirallsProject,
     VirallsStyle,
 )
@@ -48,7 +56,6 @@ from hbt.viralls.storage import (
     save_viralls_project,
     viralls_project_dir,
 )
-from hbt.viralls.vision_director import generate_viralls_script, sanitize_viralls_beats
 
 router = APIRouter(prefix="/viralls", tags=["viralls"])
 
@@ -62,25 +69,36 @@ class VirallsRadarBody(BaseModel):
 
 
 class VirallsCreateBody(BaseModel):
-    url: str = Field(min_length=4, max_length=1500)
+    mode: InputMode = "guided_link"
+    url: str = Field(default="", max_length=1500)
+    topic_prompt: str = Field(default="", max_length=2000)
+    story_angle: str = Field(default="", max_length=600)
     slug: str | None = None
     frame_layout: FrameLayout = "smart_blur"
     narrative_tone: NarrativeTone = "shock_twist"
     voice_id: str = "adam_bua"
     context_notes: str = ""
     reference_urls: list[str] = Field(default_factory=list)
-    callout_reveal_mode: CalloutRevealMode = "tease_then_reveal"
+    callout_reveal_mode: CalloutRevealMode = "off"
     mute_source_on_vo: bool = True
     target_duration_preset: TargetDurationPreset = "standard_65s"
+    bgm_track: str = "auto"
+    director_model: VirallsDirectorModel = DEFAULT_VIRALLS_DIRECTOR_MODEL
+    narrative_mode: NarrativeMode | None = None
 
 
 class VirallsRegenerateScriptBody(BaseModel):
     narrative_tone: NarrativeTone | None = None
+    topic_prompt: str | None = None
+    story_angle: str | None = None
     context_notes: str | None = None
     reference_urls: list[str] | None = None
     callout_reveal_mode: CalloutRevealMode | None = None
     mute_source_on_vo: bool | None = None
     target_duration_preset: TargetDurationPreset | None = None
+    bgm_track: str | None = None
+    director_model: VirallsDirectorModel | None = None
+    narrative_mode: NarrativeMode | None = None
 
 
 class VirallsUpdateBody(BaseModel):
@@ -225,9 +243,12 @@ def scan_viralls_radar(body: VirallsRadarBody) -> dict[str, Any]:
 
 @router.post("/projects", status_code=202)
 def create_viralls_project_job(body: VirallsCreateBody, state: State) -> dict[str, Any]:
-    """Khởi tạo job nền Viralls (Ingest -> Contact Sheet -> Vision Director -> project.json)."""
+    """Khởi tạo job nền Viralls (Topic-Chat / Guided-Link -> Ingest -> Director -> project.json)."""
     job = state.jobs.submit_viralls_create(
+        mode=body.mode,
         url=body.url,
+        topic_prompt=body.topic_prompt,
+        story_angle=body.story_angle,
         slug=body.slug,
         frame_layout=body.frame_layout,
         narrative_tone=body.narrative_tone,
@@ -237,6 +258,9 @@ def create_viralls_project_job(body: VirallsCreateBody, state: State) -> dict[st
         callout_reveal_mode=body.callout_reveal_mode,
         mute_source_on_vo=body.mute_source_on_vo,
         target_duration_preset=body.target_duration_preset,
+        bgm_track=body.bgm_track,
+        director_model=body.director_model,
+        narrative_mode=body.narrative_mode,
     )
     return {"job_id": job.id, "slug": job.slug}
 
@@ -286,16 +310,10 @@ def update_viralls_project(slug: str, body: VirallsUpdateBody, state: State) -> 
             if next_source.duration_sec > 0.0
             else max((b.src_end for b in body.beats), default=10.0)
         )
-        sanitized_beats, resolved_hero = sanitize_viralls_beats(
+        sanitized_beats, resolved_hero = normalize_updated_beats(
             body.beats,
             ref_dur,
             hero_beat_id=next_thumb.hero_beat_id,
-            source_has_speech=next_source.source_has_speech,
-            mute_source_on_vo=next_style.mute_source_on_vo,
-            callout_reveal_mode=next_style.callout_reveal_mode,
-            target_duration_preset=next_style.target_duration_preset,
-            shots=next_source.shots,
-            banned_shot_ids=next_source.banned_shot_ids,
         )
         next_beats = sanitized_beats
         if resolved_hero and next_thumb.hero_beat_id != resolved_hero:
@@ -331,6 +349,10 @@ def regenerate_viralls_script(
 
     next_source = current.source
     src_updates: dict[str, Any] = {}
+    if body.topic_prompt is not None:
+        src_updates["topic_prompt"] = body.topic_prompt.strip()
+    if body.story_angle is not None:
+        src_updates["story_angle"] = body.story_angle.strip()
     if body.context_notes is not None:
         src_updates["context_notes"] = body.context_notes.strip()
     if body.reference_urls is not None:
@@ -345,6 +367,16 @@ def regenerate_viralls_script(
     if not next_source.shots and src_video is not None:
         detected = detect_shots(src_video)
         if detected:
+            detected = analyze_shot_audio_highlights(
+                src_video,
+                detected,
+                transcript=src_updates.get("transcript", next_source.transcript),
+            )
+            detected = attach_shot_transcripts(
+                detected,
+                src_updates.get("transcript", next_source.transcript),
+                selected_segments=next_source.selected_segments,
+            )
             src_updates["shots"] = detected
     if src_updates:
         next_source = next_source.model_copy(update=src_updates)
@@ -358,6 +390,12 @@ def regenerate_viralls_script(
         style_updates["mute_source_on_vo"] = body.mute_source_on_vo
     if body.target_duration_preset is not None:
         style_updates["target_duration_preset"] = body.target_duration_preset
+    if body.bgm_track is not None:
+        style_updates["bgm_track"] = body.bgm_track.strip() or "auto"
+    if body.director_model is not None:
+        style_updates["director_model"] = body.director_model
+    if body.narrative_mode is not None:
+        style_updates["narrative_mode"] = body.narrative_mode
     next_style = current.style.model_copy(update=style_updates) if style_updates else current.style
 
     script_res = generate_viralls_script(
@@ -365,15 +403,37 @@ def regenerate_viralls_script(
         next_source,
         tone=next_style.narrative_tone,
         transcript=next_source.transcript,
+        narrative_mode=next_style.narrative_mode,
         contact_sheet_path=cs_file,
         context_notes=next_source.context_notes,
+        topic_prompt=next_source.topic_prompt,
+        story_angle=next_source.story_angle,
         reference_urls=next_source.reference_urls,
         callout_reveal_mode=next_style.callout_reveal_mode,
         mute_source_on_vo=next_style.mute_source_on_vo,
         target_duration_preset=next_style.target_duration_preset,
+        director_model=next_style.director_model,
         reuse_existing_contact_sheet=cs_file.is_file(),
+        workspace_dir=ws,
         allow_offline_fallback=True,
     )
+
+    final_beats = list(script_res.beats)
+    final_wiki_credits = list(script_res.wikimedia_credits)
+    if any(b.visual_source == "wikimedia_photo" for b in final_beats):
+        try:
+            subj = script_res.central_subject or (
+                script_res.story_blueprint.central_subject if script_res.story_blueprint else ""
+            )
+            final_beats, final_wiki_credits = resolve_wikimedia_for_beats(
+                final_beats,
+                state.settings.library_dir,
+                source_path=src_video,
+                shots=script_res.shots or next_source.shots,
+                story_subject=subj,
+            )
+        except Exception:
+            pass
 
     final_style = next_style.model_copy(
         update={"headline_text": script_res.headline_text or next_style.headline_text}
@@ -385,17 +445,35 @@ def regenerate_viralls_script(
             "focus_xy": script_res.thumbnail.focus_xy,
         }
     )
-    final_source = next_source.model_copy(update={"banned_shot_ids": script_res.banned_shot_ids})
+    final_source = next_source.model_copy(
+        update={
+            "banned_shot_ids": script_res.banned_shot_ids,
+            "talking_head_cabin_shot_ids": script_res.talking_head_cabin_shot_ids,
+            "shots": script_res.shots or next_source.shots,
+        }
+    )
+    dir_used = script_res.director_model_used or script_res.model
     updated = current.model_copy(
         update={
             "source": final_source,
             "style": final_style,
-            "beats": script_res.beats,
+            "beats": final_beats,
             "thumbnail": final_thumb,
+            "wikimedia_credits": final_wiki_credits,
             "script_meta": ScriptMeta(
                 used_fallback=script_res.used_fallback,
                 model_used=script_res.model,
+                director_model_requested=next_style.director_model,
+                director_model_used=dir_used,
                 fallback_reason=script_res.fallback_reason,
+                story_blueprint=script_res.story_blueprint,
+                central_subject=script_res.central_subject,
+                core_thesis=script_res.core_thesis,
+                spoken_narrative=script_res.spoken_narrative,
+                talking_head_cabin_shot_ids=script_res.talking_head_cabin_shot_ids,
+                burned_in_text_banned_ids=script_res.burned_in_text_banned_ids,
+                off_topic_meme_banned_ids=script_res.off_topic_meme_banned_ids,
+                off_topic_brand_banned_ids=script_res.off_topic_brand_banned_ids,
             ),
         }
     )
@@ -524,6 +602,17 @@ def get_viralls_beat_frame(slug: str, beat_id: str, state: State) -> Response:
     beat = next((b for b in proj.beats if b.id == beat_id), None)
     if beat is None:
         raise NotFound(f"Không tìm thấy beat '{beat_id}'")
+
+    if (
+        beat.visual_source == "wikimedia_photo"
+        and beat.broll_image_path
+        and Path(beat.broll_image_path).is_file()
+    ):
+        return FileResponse(
+            Path(beat.broll_image_path),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     pdir = viralls_project_dir(ws, slug)
     src_video = _find_source_video(pdir)

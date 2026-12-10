@@ -1406,12 +1406,6 @@ def render_stickv(
             on_progress=on_progress,
             cancel=cancel,
         )
-        try:
-            from hbt.api.cinema import evict_all_tts_pools
-
-            evict_all_tts_pools()
-        except Exception:
-            pass
 
         emit(24.0, "Đang chốt trục âm thanh chủ (48kHz) & căn mốc Karaoke Whisper...")
         check_cancel()

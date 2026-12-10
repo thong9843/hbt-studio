@@ -6,7 +6,9 @@ import type {
   VirallsBeat,
   VirallsCalloutRevealMode,
   VirallsCandidate,
+  VirallsDirectorModel,
   VirallsFrameLayout,
+  VirallsNarrativeMode,
   VirallsNarrativeTone,
   VirallsPreflightReport,
   VirallsProject,
@@ -50,9 +52,11 @@ const CALLOUT_MODE_OPTIONS: { id: VirallsCalloutRevealMode; label: string }[] = 
 ];
 
 const DURATION_PRESET_OPTIONS: { id: VirallsTargetDurationPreset; label: string }[] = [
+  { id: 'short_30s', label: vi.viralls.durationPresets.short_30s },
   { id: 'short_45s', label: vi.viralls.durationPresets.short_45s },
   { id: 'standard_65s', label: vi.viralls.durationPresets.standard_65s },
   { id: 'story_100s', label: vi.viralls.durationPresets.story_100s },
+  { id: 'deep_180s', label: vi.viralls.durationPresets.deep_180s },
 ];
 
 function formatMmss(sec: number): string {
@@ -114,15 +118,21 @@ export function VirallsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlSlug = (searchParams.get('slug') ?? '').trim();
 
-  const [sourceTab, setSourceTab] = useState<'link' | 'radar'>('link');
+  const [sourceTab, setSourceTab] = useState<'topic' | 'link' | 'radar'>('topic');
   const [rightTab, setRightTab] = useState<'focus' | 'storyboard' | 'video'>('focus');
   const [videoMode, setVideoMode] = useState<'final' | 'preview'>('final');
 
-  // Form Tạo dự án từ link / Radar
+  // Form Tạo dự án Topic-Chat / Guided-Link / Radar
+  const [topicPrompt, setTopicPrompt] = useState('');
   const [sourceUrl, setSourceUrl] = useState('');
+  const [storyAngle, setStoryAngle] = useState('');
   const [createFrameLayout, setCreateFrameLayout] = useState<VirallsFrameLayout>('smart_blur');
   const [createTone, setCreateTone] = useState<VirallsNarrativeTone>('shock_twist');
+  const [createNarrativeMode, setCreateNarrativeMode] =
+    useState<VirallsNarrativeMode>('plot_twist_misdirect');
   const [createVoiceId, setCreateVoiceId] = useState('adam_bua');
+  const [createDirectorModel, setCreateDirectorModel] =
+    useState<VirallsDirectorModel>('gemini-3.6-flash');
   const [createDurationPreset, setCreateDurationPreset] =
     useState<VirallsTargetDurationPreset>('standard_65s');
   const [createContextOpen, setCreateContextOpen] = useState(false);
@@ -139,6 +149,8 @@ export function VirallsPage() {
   const [selectedBeatId, setSelectedBeatId] = useState<string | null>(null);
   const [preflightReport, setPreflightReport] = useState<VirallsPreflightReport | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [bgmPlaying, setBgmPlaying] = useState(false);
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const handledJobIdsRef = useRef<Set<string>>(new Set());
 
@@ -150,6 +162,13 @@ export function VirallsPage() {
   const voicesQuery = useQuery({
     queryKey: ['voices'],
     queryFn: api.listVoices,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const musicQuery = useQuery({
+    queryKey: ['music'],
+    queryFn: api.listMusic,
     staleTime: 60_000,
     retry: false,
   });
@@ -234,6 +253,46 @@ export function VirallsPage() {
     return raw.map((v) => ({ value: v.id, label: v.label }));
   }, [voicesQuery.data]);
 
+  const musicTracks = useMemo(() => musicQuery.data ?? [], [musicQuery.data]);
+
+  const bgmSelectOptions = useMemo(
+    () => [
+      { value: 'auto', label: T.bgmAutoOption },
+      ...musicTracks.map((m) => ({
+        value: m.file,
+        label: m.moods?.length ? `${m.title} · ${m.moods.slice(0, 2).join(', ')}` : m.title,
+      })),
+      { value: 'none', label: T.bgmNoneOption },
+    ],
+    [T.bgmAutoOption, T.bgmNoneOption, musicTracks],
+  );
+
+  const stopBgmPreview = () => {
+    const el = bgmAudioRef.current;
+    if (el) {
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    }
+    setBgmPlaying(false);
+  };
+
+  useEffect(() => () => stopBgmPreview(), []);
+
+  const toggleBgmPreview = (trackFile: string) => {
+    const el = bgmAudioRef.current;
+    if (!el) return;
+    if (bgmPlaying) {
+      stopBgmPreview();
+      return;
+    }
+    const found = musicTracks.find((m) => m.file === trackFile || m.id === trackFile);
+    if (!found) return;
+    el.src = api.libraryMusicUrl(found.id);
+    setBgmPlaying(true);
+    void el.play().catch(() => setBgmPlaying(false));
+  };
+
   const radarMut = useMutation({
     mutationFn: (q: string) => api.virallsRadar(q),
     onSuccess: (res) => {
@@ -243,18 +302,26 @@ export function VirallsPage() {
   });
 
   const createMut = useMutation({
-    mutationFn: () =>
-      api.createVirallsProject({
-        url: sourceUrl.trim(),
+    mutationFn: () => {
+      const refs = parseRefUrlsText(createRefUrlsText);
+      const isTopic = sourceTab === 'topic';
+      return api.createVirallsProject({
+        mode: isTopic ? 'topic_chat' : 'guided_link',
+        url: isTopic ? '' : sourceUrl.trim(),
+        topic_prompt: isTopic ? topicPrompt.trim() : '',
+        story_angle: isTopic ? '' : storyAngle.trim(),
         frame_layout: createFrameLayout,
         narrative_tone: createTone,
+        narrative_mode: createNarrativeMode,
         voice_id: createVoiceId,
         context_notes: createContextNotes.trim(),
-        reference_urls: parseRefUrlsText(createRefUrlsText),
-        callout_reveal_mode: 'tease_then_reveal',
+        reference_urls: refs,
+        callout_reveal_mode: 'off',
         mute_source_on_vo: true,
         target_duration_preset: createDurationPreset,
-      }),
+        director_model: createDirectorModel,
+      });
+    },
     onSuccess: (res) => {
       renderStatus.attachJob({
         jobId: res.job_id,
@@ -284,11 +351,15 @@ export function VirallsPage() {
       if (!draft) throw new Error('Chưa chọn dự án');
       return api.regenerateVirallsScript(draft.slug, {
         narrative_tone: draft.style.narrative_tone,
+        narrative_mode:
+          draft.style.narrative_mode ??
+          (draft.style.narrative_tone === 'myth_reveal' ? 'truth_decode' : 'plot_twist_misdirect'),
         context_notes: (draft.source.context_notes ?? '').trim(),
         reference_urls: parseRefUrlsText(editRefUrlsText),
         callout_reveal_mode: draft.style.callout_reveal_mode ?? 'tease_then_reveal',
         mute_source_on_vo: draft.style.mute_source_on_vo ?? true,
         target_duration_preset: draft.style.target_duration_preset ?? 'standard_65s',
+        director_model: draft.style.director_model ?? 'gemini-3.6-flash',
       });
     },
     onSuccess: (res) => {
@@ -314,6 +385,23 @@ export function VirallsPage() {
     onSuccess: (res) => {
       applyDetailPayload(res);
       toast.info(T.savedOk);
+    },
+    onError: (err) => toast.error(err),
+  });
+
+  const unblockShotsMut = useMutation({
+    mutationFn: () => {
+      if (!draft) throw new Error('Chưa chọn dự án');
+      return api.saveVirallsProject(draft.slug, {
+        source: { ...draft.source, banned_shot_ids: [] },
+      });
+    },
+    onSuccess: (res) => {
+      queryClient.setQueryData(['viralls-project', res.project.slug], res);
+      setDraft((prev) => (prev ? { ...prev, source: res.project.source } : res.project));
+      setPreflightReport(null);
+      void queryClient.invalidateQueries({ queryKey: ['viralls-projects'] });
+      toast.info(T.unblockShotsOk);
     },
     onError: (err) => toast.error(err),
   });
@@ -602,22 +690,49 @@ export function VirallsPage() {
                   value={sourceTab}
                   onChange={setSourceTab}
                   options={[
+                    { value: 'topic', label: T.sourceTabTopic },
                     { value: 'link', label: T.sourceTabLink },
                     { value: 'radar', label: T.sourceTabRadar },
                   ]}
                 />
               </div>
 
-              {sourceTab === 'link' ? (
+              {sourceTab === 'radar' ? (
+                <RadarPanel
+                  busy={radarMut.isPending}
+                  error={radarMut.error}
+                  candidates={radarCandidates}
+                  onScan={(q) => radarMut.mutate(q)}
+                  onSelectCandidate={handlePickCandidate}
+                />
+              ) : (
                 <div className="space-y-3">
-                  <Input
-                    label={T.urlLabel}
-                    placeholder={T.urlPlaceholder}
-                    value={sourceUrl}
-                    onChange={(e) => setSourceUrl(e.target.value)}
-                  />
+                  {sourceTab === 'topic' ? (
+                    <Textarea
+                      label={T.topicPromptLabel}
+                      placeholder={T.topicPromptPlaceholder}
+                      rows={2}
+                      value={topicPrompt}
+                      onChange={(e) => setTopicPrompt(e.target.value)}
+                    />
+                  ) : (
+                    <>
+                      <Input
+                        label={T.urlLabel}
+                        placeholder={T.urlPlaceholder}
+                        value={sourceUrl}
+                        onChange={(e) => setSourceUrl(e.target.value)}
+                      />
+                      <Input
+                        label={T.storyAngleLabel}
+                        placeholder={T.storyAnglePlaceholder}
+                        value={storyAngle}
+                        onChange={(e) => setStoryAngle(e.target.value)}
+                      />
+                    </>
+                  )}
 
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
                     <div className="space-y-1">
                       <span className="block text-tiny font-bold text-muted">
                         {T.frameLayoutLabel}
@@ -637,7 +752,13 @@ export function VirallsPage() {
                     <StudioSelect
                       label={T.toneLabel}
                       value={createTone}
-                      onChange={(v) => setCreateTone(v as VirallsNarrativeTone)}
+                      onChange={(v) => {
+                        const nextTone = v as VirallsNarrativeTone;
+                        setCreateTone(nextTone);
+                        setCreateNarrativeMode(
+                          nextTone === 'myth_reveal' ? 'truth_decode' : 'plot_twist_misdirect',
+                        );
+                      }}
                       options={[
                         { value: 'shock_twist', label: T.tones.shock_twist },
                         { value: 'myth_reveal', label: T.tones.myth_reveal },
@@ -646,10 +767,40 @@ export function VirallsPage() {
                     />
 
                     <StudioSelect
+                      label={T.narrativeModeLabel}
+                      value={createNarrativeMode}
+                      onChange={(v) => setCreateNarrativeMode(v as VirallsNarrativeMode)}
+                      options={[
+                        {
+                          value: 'plot_twist_misdirect',
+                          label: T.narrativeModes.plot_twist_misdirect,
+                        },
+                        { value: 'truth_decode', label: T.narrativeModes.truth_decode },
+                      ]}
+                    />
+
+                    <StudioSelect
                       label={T.voiceLabel}
                       value={createVoiceId}
                       onChange={setCreateVoiceId}
                       options={voiceOptions}
+                    />
+
+                    <StudioSelect
+                      label={T.directorModelLabel}
+                      value={createDirectorModel}
+                      onChange={(v) => setCreateDirectorModel(v as VirallsDirectorModel)}
+                      options={[
+                        { value: 'gemini-3.6-flash', label: T.directorModels['gemini-3.6-flash'] },
+                        {
+                          value: 'gemini-3.5-flash-lite',
+                          label: T.directorModels['gemini-3.5-flash-lite'],
+                        },
+                        {
+                          value: 'gemini-3.1-flash-lite',
+                          label: T.directorModels['gemini-3.1-flash-lite'],
+                        },
+                      ]}
                     />
                   </div>
 
@@ -714,21 +865,16 @@ export function VirallsPage() {
                       size="md"
                       icon={<SparklesIcon size={16} />}
                       busy={createMut.isPending}
-                      disabled={!sourceUrl.trim() || createMut.isPending}
+                      disabled={
+                        (sourceTab === 'topic' ? !topicPrompt.trim() : !sourceUrl.trim()) ||
+                        createMut.isPending
+                      }
                       onClick={() => createMut.mutate()}
                     >
-                      {T.analyzeBtn}
+                      {sourceTab === 'topic' ? T.analyzeTopicBtn : T.analyzeBtn}
                     </Button>
                   </div>
                 </div>
-              ) : (
-                <RadarPanel
-                  busy={radarMut.isPending}
-                  error={radarMut.error}
-                  candidates={radarCandidates}
-                  onScan={(q) => radarMut.mutate(q)}
-                  onSelectCandidate={handlePickCandidate}
-                />
               )}
             </Card>
 
@@ -750,6 +896,30 @@ export function VirallsPage() {
                           ),
                         )}
                       </Badge>
+                    )}
+                    {draft.source.selected_story_chapter && (
+                      <Badge tone="neutral" data-testid="viralls-chapter-badge">
+                        {T.selectedChapterBadge(draft.source.selected_story_chapter)}
+                      </Badge>
+                    )}
+                    {(draft.source.banned_shot_ids?.length ?? 0) > 0 && (
+                      <span
+                        data-testid="viralls-banned-shots-bar"
+                        className="inline-flex items-center gap-1.5"
+                      >
+                        <Badge tone="neutral">
+                          {T.bannedShotsBadge(draft.source.banned_shot_ids!.length)}
+                        </Badge>
+                        <Button
+                          tone="soft"
+                          size="sm"
+                          busy={unblockShotsMut.isPending}
+                          disabled={unblockShotsMut.isPending}
+                          onClick={() => unblockShotsMut.mutate()}
+                        >
+                          {T.unblockShotsBtn}
+                        </Button>
+                      </span>
                     )}
                   </div>
 
@@ -801,7 +971,7 @@ export function VirallsPage() {
                   />
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                   <div className="space-y-1">
                     <span className="block text-tiny font-bold text-muted">
                       {T.frameLayoutLabel}
@@ -833,6 +1003,85 @@ export function VirallsPage() {
                       }))
                     }
                     options={voiceOptions}
+                  />
+
+                  <StudioSelect
+                    label="Mô hình AI đạo diễn dự án"
+                    value={draft.style.director_model ?? 'gemini-3.6-flash'}
+                    onChange={(v) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        style: { ...prev.style, director_model: v as VirallsDirectorModel },
+                      }))
+                    }
+                    options={[
+                      { value: 'gemini-3.6-flash', label: T.directorModels['gemini-3.6-flash'] },
+                      {
+                        value: 'gemini-3.5-flash-lite',
+                        label: T.directorModels['gemini-3.5-flash-lite'],
+                      },
+                      {
+                        value: 'gemini-3.1-flash-lite',
+                        label: T.directorModels['gemini-3.1-flash-lite'],
+                      },
+                    ]}
+                  />
+
+                  <StudioSelect
+                    label="Luồng kịch bản dự án"
+                    value={
+                      draft.style.narrative_mode ??
+                      (draft.style.narrative_tone === 'myth_reveal'
+                        ? 'truth_decode'
+                        : 'plot_twist_misdirect')
+                    }
+                    onChange={(v) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        style: { ...prev.style, narrative_mode: v as VirallsNarrativeMode },
+                      }))
+                    }
+                    options={[
+                      {
+                        value: 'plot_twist_misdirect',
+                        label: T.narrativeModes.plot_twist_misdirect,
+                      },
+                      { value: 'truth_decode', label: T.narrativeModes.truth_decode },
+                    ]}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="min-w-[220px] flex-1">
+                    <StudioSelect
+                      label={T.bgmLabel}
+                      value={draft.style.bgm_track ?? 'auto'}
+                      onChange={(bgm_track) => {
+                        stopBgmPreview();
+                        updateDraft((prev) => ({
+                          ...prev,
+                          style: { ...prev.style, bgm_track },
+                        }));
+                      }}
+                      options={bgmSelectOptions}
+                    />
+                  </div>
+                  <Button
+                    tone="soft"
+                    size="sm"
+                    disabled={
+                      (draft.style.bgm_track ?? 'auto') === 'auto' ||
+                      (draft.style.bgm_track ?? 'auto') === 'none'
+                    }
+                    onClick={() => toggleBgmPreview(draft.style.bgm_track ?? 'auto')}
+                  >
+                    {bgmPlaying ? T.bgmStopBtn : T.bgmPreviewBtn}
+                  </Button>
+                  <audio
+                    ref={bgmAudioRef}
+                    preload="none"
+                    onEnded={() => setBgmPlaying(false)}
+                    className="hidden"
                   />
                 </div>
 
@@ -887,8 +1136,7 @@ export function VirallsPage() {
                     </span>
                     <div className="flex flex-wrap gap-1.5">
                       {CALLOUT_MODE_OPTIONS.map((opt) => {
-                        const active =
-                          (draft.style.callout_reveal_mode ?? 'tease_then_reveal') === opt.id;
+                        const active = (draft.style.callout_reveal_mode ?? 'off') === opt.id;
                         return (
                           <button
                             key={opt.id}
@@ -1230,7 +1478,10 @@ export function VirallsPage() {
                         </span>
                       </div>
                       {preflightReport.issues.length > 0 && (
-                        <ul className="space-y-1.5">
+                        <ul
+                          data-testid="viralls-preflight-issues"
+                          className="max-h-48 space-y-1.5 overflow-y-auto pr-1"
+                        >
                           {preflightReport.issues.map((iss, idx) => (
                             <li
                               key={`${iss.code}-${idx}`}

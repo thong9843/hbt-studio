@@ -628,7 +628,10 @@ export const api = {
     }),
   listVirallsProjects: () => apiGet<{ items: VirallsProjectListItem[] }>('/viralls/projects'),
   createVirallsProject: (body: {
-    url: string;
+    mode?: import('./types').VirallsInputMode;
+    url?: string;
+    topic_prompt?: string;
+    story_angle?: string;
     slug?: string;
     frame_layout?: VirallsFrameLayout;
     narrative_tone?: VirallsNarrativeTone;
@@ -638,6 +641,9 @@ export const api = {
     callout_reveal_mode?: VirallsCalloutRevealMode;
     mute_source_on_vo?: boolean;
     target_duration_preset?: VirallsTargetDurationPreset;
+    bgm_track?: string;
+    director_model?: import('./types').VirallsDirectorModel;
+    narrative_mode?: import('./types').VirallsNarrativeMode;
   }) => apiRequest<{ job_id: string; slug: string }>('POST', '/viralls/projects', { json: body }),
   getVirallsProject: (slug: string) =>
     apiGet<VirallsProjectDetail>(`/viralls/projects/${enc(slug)}`),
@@ -651,11 +657,16 @@ export const api = {
     slug: string,
     body: {
       narrative_tone?: VirallsNarrativeTone;
+      topic_prompt?: string;
+      story_angle?: string;
       context_notes?: string;
       reference_urls?: string[];
       callout_reveal_mode?: VirallsCalloutRevealMode;
       mute_source_on_vo?: boolean;
       target_duration_preset?: VirallsTargetDurationPreset;
+      bgm_track?: string;
+      director_model?: import('./types').VirallsDirectorModel;
+      narrative_mode?: import('./types').VirallsNarrativeMode;
     },
   ) =>
     apiRequest<VirallsProjectDetail>('POST', `/viralls/projects/${enc(slug)}/regenerate-script`, {

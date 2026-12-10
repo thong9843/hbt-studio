@@ -33,7 +33,7 @@ from hbt.viralls.packaging import (
     generate_viralls_thumbnails,
     select_sharpest_frame_from_images,
 )
-from hbt.viralls.render import render_viralls
+from hbt.viralls.pipeline import render_viralls
 from hbt.viralls.storage import save_viralls_project
 
 

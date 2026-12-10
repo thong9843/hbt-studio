@@ -127,6 +127,19 @@ function baseRoutes(extra: Record<string, unknown> = {}) {
       provider: 'vieneu',
       voices: [{ id: 'adam_bua', label: 'Adam Bua' }],
     },
+    'GET /api/music': [
+      {
+        id: 'drama-slow-burn-confession',
+        file: 'alex-morgan-drama-slow-burn-confession-578478.mp3',
+        title: 'Drama Slow Burn Confession',
+        artist: 'Alex Morgan',
+        source: 'Pixabay',
+        url: '',
+        license: 'Pixabay',
+        moods: ['drama', 'kịch tính'],
+        bpm: null,
+      },
+    ],
     'GET /api/viralls/projects': {
       items: [
         {
@@ -405,6 +418,8 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     const user = userEvent.setup();
     const longDetail = structuredClone(demoDetail);
     (longDetail.project.source as Record<string, unknown>).original_duration_sec = 1503.0;
+    (longDetail.project.source as Record<string, unknown>).selected_story_chapter =
+      'Bugatti tại Việt Nam';
     (longDetail.project.source as Record<string, unknown>).selected_segments = [
       {
         orig_start: 10,
@@ -449,8 +464,199 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     expect(await screen.findByTestId('viralls-segments-badge')).toHaveTextContent(
       'Đã trích 3 khúc từ video 25:03',
     );
+    expect(screen.getByTestId('viralls-chapter-badge')).toHaveTextContent(
+      '1 góc truyện: Bugatti tại Việt Nam',
+    );
+    expect(screen.getByRole('combobox', { name: 'Nhạc nền (BGM)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Nghe thử' })).toBeDisabled();
     const storyBtns = screen.getAllByRole('button', { name: 'Kể sâu ~100s' });
     await user.click(storyBtns[storyBtns.length - 1]);
     expect(storyBtns[storyBtns.length - 1]).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('shows banned shot badge + 1-click unblock button and scrollable preflight issues box (V5.2)', async () => {
+    const user = userEvent.setup();
+    const overBanned = structuredClone(demoDetail);
+    const nineBanned = ['S05', 'S06', 'S07', 'S08', 'S09', 'S10', 'S11', 'S12', 'S13'];
+    (overBanned.project.source as Record<string, unknown>).banned_shot_ids = nineBanned;
+
+    const cleared = structuredClone(demoDetail);
+    (cleared.project.source as Record<string, unknown>).banned_shot_ids = [];
+
+    let capturedPutBody: Record<string, unknown> | null = null;
+    stubFetch(
+      baseRoutes({
+        'GET /api/viralls/projects/demo-viralls': overBanned,
+        'POST /api/viralls/projects/demo-viralls/preflight': {
+          ok: true,
+          issues: [
+            {
+              level: 'warn',
+              code: 'BANNED_SHOT_OVERLAP',
+              beat_id: 'b01',
+              message: 'b01 chạm shot S05, S06',
+            },
+          ],
+          storyboard_url: '/api/viralls/projects/demo-viralls/file/preflight_contact_sheet.jpg',
+          elapsed_ms: 42,
+          beat_count: 2,
+          total_duration_sec: 12.0,
+        },
+        'PUT /api/viralls/projects/demo-viralls': (_url: string, init?: RequestInit) => {
+          capturedPutBody = JSON.parse(String(init?.body ?? '{}'));
+          return jsonResp(cleared);
+        },
+      }),
+    );
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/viralls" element={<VirallsPage />} />
+      </Routes>,
+      '/viralls?slug=demo-viralls',
+    );
+
+    const bannedBar = await screen.findByTestId('viralls-banned-shots-bar');
+    expect(bannedBar).toHaveTextContent('Đang ẩn 9 shot host');
+
+    await user.click(screen.getByRole('button', { name: 'Kiểm tra Preflight' }));
+    const issuesList = await screen.findByTestId('viralls-preflight-issues');
+    expect(issuesList).toHaveClass('max-h-48', 'overflow-y-auto');
+    expect(issuesList).toHaveTextContent('b01 chạm shot S05, S06');
+
+    await user.click(within(bannedBar).getByRole('button', { name: 'Bỏ chặn shot' }));
+    expect(capturedPutBody).not.toBeNull();
+    expect(
+      ((capturedPutBody as Record<string, unknown> | null)?.source as Record<string, unknown>)
+        ?.banned_shot_ids,
+    ).toEqual([]);
+    expect(screen.queryByTestId('viralls-banned-shots-bar')).not.toBeInTheDocument();
+
+    // Kiểm tra đủ 5 preset thời lượng V5.3 (bao gồm Short ~30s và Chuyên sâu ~3 phút)
+    for (const label of [
+      'Short ~30s',
+      'Ngắn ~45s',
+      'Chuẩn ~65s',
+      'Kể sâu ~100s',
+      'Chuyên sâu ~3 phút',
+    ]) {
+      expect(screen.getAllByRole('button', { name: label }).length).toBeGreaterThanOrEqual(2);
+    }
+    const shortBtns = screen.getAllByRole('button', { name: 'Short ~30s' });
+    await user.click(shortBtns[0]);
+    expect(shortBtns[0]).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('renders director model selector and passes director_model on create and regenerate', async () => {
+    const user = userEvent.setup();
+    let createPayload: Record<string, unknown> | null = null;
+    let regenPayload: Record<string, unknown> | null = null;
+
+    stubFetch(
+      baseRoutes({
+        'POST /api/viralls/projects': (_url: string, init?: RequestInit) => {
+          createPayload = JSON.parse(String(init?.body ?? '{}'));
+          return jsonResp({ job_id: 'job-dir-1', slug: 'demo-viralls' }, 202);
+        },
+        'POST /api/viralls/projects/demo-viralls/regenerate-script': (
+          _url: string,
+          init?: RequestInit,
+        ) => {
+          regenPayload = JSON.parse(String(init?.body ?? '{}'));
+          return jsonResp(demoDetail);
+        },
+      }),
+    );
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/viralls" element={<VirallsPage />} />
+      </Routes>,
+      '/viralls?slug=demo-viralls',
+    );
+
+    const createModelSel = await screen.findByRole('combobox', { name: 'Mô hình AI đạo diễn' });
+    expect(createModelSel).toHaveTextContent('Gemini 3.6 Flash · Kịch bản sâu');
+    await user.click(createModelSel);
+    expect(
+      screen.getByRole('option', { name: 'Gemini 3.6 Flash · Kịch bản sâu' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('option', { name: 'Gemini 3.5 Flash Lite · 500 lượt/ngày' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('option', { name: 'Gemini 3.1 Flash Lite · Siêu nhẹ' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('option', { name: 'Gemini 3.5 Flash Lite · 500 lượt/ngày' }));
+    await user.click(screen.getByRole('tab', { name: 'Dán link YouTube' }));
+    await user.type(
+      screen.getByPlaceholderText('https://youtube.com/shorts/... hoặc link video dài < 90s/clip'),
+      'https://youtube.com/watch?v=NBXXv3YL9Zk',
+    );
+    await user.type(
+      screen.getByLabelText('Góc khai thác / Câu hỏi chính (tùy chọn)'),
+      'So sánh mua Honda CR-V cũ tầm 400 triệu',
+    );
+    await user.click(screen.getByRole('button', { name: 'Phân tích & Tạo kịch bản' }));
+    expect(createPayload).not.toBeNull();
+    expect((createPayload as Record<string, unknown> | null)?.mode).toBe('guided_link');
+    expect((createPayload as Record<string, unknown> | null)?.story_angle).toBe(
+      'So sánh mua Honda CR-V cũ tầm 400 triệu',
+    );
+    expect((createPayload as Record<string, unknown> | null)?.director_model).toBe(
+      'gemini-3.5-flash-lite',
+    );
+
+    const editModelSel = screen.getByRole('combobox', { name: 'Mô hình AI đạo diễn dự án' });
+    await user.click(editModelSel);
+    await user.click(screen.getByRole('option', { name: 'Gemini 3.5 Flash Lite · 500 lượt/ngày' }));
+    const ctxToggles = screen.getAllByRole('button', {
+      name: /Ghi chú sự thật & Link tham khảo/,
+    });
+    await user.click(ctxToggles[ctxToggles.length - 1]);
+    await user.click(screen.getByRole('button', { name: 'Viết lại kịch bản AI' }));
+    expect(regenPayload).not.toBeNull();
+    expect((regenPayload as Record<string, unknown> | null)?.director_model).toBe(
+      'gemini-3.5-flash-lite',
+    );
+
+    const createNarrativeSel = screen.getByRole('combobox', { name: 'Luồng kịch bản' });
+    expect(createNarrativeSel).toHaveTextContent('Bẻ lái bật ngửa');
+    await user.click(createNarrativeSel);
+    await user.click(screen.getByRole('option', { name: 'Giải mã sự thật' }));
+    await user.click(screen.getByRole('button', { name: 'Phân tích & Tạo kịch bản' }));
+    expect((createPayload as Record<string, unknown> | null)?.narrative_mode).toBe('truth_decode');
+  }, 15_000);
+
+  it('submits Topic-First Chat-to-Video payload from default tab (V6.2)', async () => {
+    const user = userEvent.setup();
+    let topicPayload: Record<string, unknown> | null = null;
+    stubFetch(
+      baseRoutes({
+        'POST /api/viralls/projects': (_url: string, init?: RequestInit) => {
+          topicPayload = JSON.parse(String(init?.body ?? '{}'));
+          return jsonResp({ job_id: 'job-topic-1', slug: 'camry-2022' }, 202);
+        },
+      }),
+    );
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/viralls" element={<VirallsPage />} />
+      </Routes>,
+      '/viralls?slug=demo-viralls',
+    );
+
+    const topicBox = await screen.findByLabelText('Ý tưởng / Câu lệnh tạo video');
+    await user.type(topicBox, 'Sự thật Toyota Camry 2022 vì sao trở nên hot');
+    await user.click(screen.getByRole('button', { name: 'Tìm nguồn & Tạo kịch bản' }));
+
+    expect(topicPayload).not.toBeNull();
+    expect((topicPayload as Record<string, unknown> | null)?.mode).toBe('topic_chat');
+    expect((topicPayload as Record<string, unknown> | null)?.topic_prompt).toBe(
+      'Sự thật Toyota Camry 2022 vì sao trở nên hot',
+    );
+    expect((topicPayload as Record<string, unknown> | null)?.url).toBe('');
   });
 });

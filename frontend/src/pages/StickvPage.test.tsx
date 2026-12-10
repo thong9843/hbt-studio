@@ -133,15 +133,10 @@ describe('StickvPage', () => {
     expect(within(banner).getByRole('button', { name: 'Xuất video' })).toBeInTheDocument();
     expect(within(banner).getByRole('button', { name: 'Tùy chọn dự án' })).toBeInTheDocument();
 
-    // 2. 4 Tab Inspector rút gọn vừa khít cột 376px, không cắt chữ
+    // 2. 3 Tab Inspector rút gọn vừa khít cột 376px, không cắt chữ (đã gỡ tab Kiểm tra Cinema)
     const tablist = screen.getByRole('tablist', { name: 'Nhóm công cụ Studio' });
     const tabs = within(tablist).getAllByRole('tab');
-    expect(tabs.map((t) => t.textContent?.trim())).toEqual([
-      'Kịch bản',
-      'Hình ảnh',
-      'Âm thanh',
-      'Kiểm tra',
-    ]);
+    expect(tabs.map((t) => t.textContent?.trim())).toEqual(['Kịch bản', 'Hình ảnh', 'Âm thanh']);
 
     // 3. Khung Khởi tạo Kịch bản AI tự động gấp gọn khi dự án đã có >= 1 beat
     const accordionBtn = screen.getByRole('button', {
