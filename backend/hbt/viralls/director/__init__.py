@@ -1,0 +1,61 @@
+"""Tầng 1 — Director: ingest nguồn, kiểm định TruthAnchor 5 ô và kịch bản 2-pass Gemini."""
+
+from hbt.viralls.director.blueprint import (
+    ACT1_ROLES,
+    ACT2_ROLES,
+    ACT3_ROLES,
+    DURATION_PRESET_CONFIG,
+    compute_density_capped_preset,
+    compute_three_act_stats,
+    detect_dangling_anaphora,
+    detect_early_spoiler,
+    resolve_viralls_director_model,
+    should_lock_source_video_only,
+    validate_viral_blueprint,
+)
+from hbt.viralls.director.ingest import (
+    analyze_shot_audio_highlights,
+    attach_shot_transcripts,
+    detect_shots,
+    extract_source_transcript_whisper,
+    fetch_reference_snippets,
+    ingest_source,
+    scan_channel_or_search,
+)
+from hbt.viralls.director.story_director import (
+    dedupe_visual_shots,
+    extract_shot_contact_sheet,
+    extract_timestamped_contact_sheet,
+    generate_viralls_script,
+    is_white_logo_slide_tile,
+    normalize_updated_beats,
+    story_plan_from_project,
+)
+
+__all__ = [
+    "ACT1_ROLES",
+    "ACT2_ROLES",
+    "ACT3_ROLES",
+    "DURATION_PRESET_CONFIG",
+    "analyze_shot_audio_highlights",
+    "attach_shot_transcripts",
+    "compute_density_capped_preset",
+    "compute_three_act_stats",
+    "dedupe_visual_shots",
+    "detect_dangling_anaphora",
+    "detect_early_spoiler",
+    "detect_shots",
+    "extract_shot_contact_sheet",
+    "extract_source_transcript_whisper",
+    "extract_timestamped_contact_sheet",
+    "fetch_reference_snippets",
+    "generate_viralls_script",
+    "ingest_source",
+    "is_white_logo_slide_tile",
+    "normalize_updated_beats",
+    "resolve_viralls_director_model",
+    "scan_channel_or_search",
+    "should_lock_source_video_only",
+    "story_plan_from_project",
+    "validate_viral_blueprint",
+]

@@ -15,6 +15,7 @@ from hbt.config import Settings
 from hbt.main import create_app
 from hbt.pipeline.ffutil import ffmpeg_exe
 from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS
+from hbt.viralls.contracts import VirallsRenderResult
 from hbt.viralls.models import (
     ContactSheetMeta,
     IngestResult,
@@ -27,7 +28,6 @@ from hbt.viralls.models import (
     VirallsScriptResult,
     VirallsStyle,
 )
-from hbt.viralls.render import VirallsRenderResult
 from hbt.viralls.storage import save_viralls_project, viralls_project_dir
 
 
@@ -175,8 +175,10 @@ def test_viralls_radar_create_crud_preflight_and_traversal(tmp_path: Path) -> No
         )
 
     with (
-        patch("hbt.viralls.ingest.ingest_source", side_effect=fake_ingest),
-        patch("hbt.viralls.vision_director.generate_viralls_script", side_effect=fake_script),
+        patch("hbt.viralls.director.ingest.ingest_source", side_effect=fake_ingest),
+        patch(
+            "hbt.viralls.director.story_director.generate_viralls_script", side_effect=fake_script
+        ),
     ):
         r_create = client.post(
             "/api/viralls/projects",
@@ -366,7 +368,7 @@ def test_viralls_render_job_packaging_and_media_index(tmp_path: Path) -> None:
             publish_kit_path=pub_json,
         )
 
-    with patch("hbt.viralls.render.render_viralls", side_effect=fake_render_viralls):
+    with patch("hbt.viralls.pipeline.render_viralls", side_effect=fake_render_viralls):
         r_ren = client.post(
             f"/api/viralls/projects/{slug}/render",
             json={"mode": "final", "generate_packaging": True},

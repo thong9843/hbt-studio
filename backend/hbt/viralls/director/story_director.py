@@ -1,0 +1,1232 @@
+"""Tầng 1 — Director 2-Pass Gemini (3.6 -> 3.5 -> 3.1) xuất `StoryPlan` bất biến."""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import io
+import json
+import logging
+import math
+import os
+import re
+import subprocess
+import tempfile
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+from PIL import Image, ImageDraw
+
+from hbt.config import REPO_ROOT, _read_env_file
+from hbt.pipeline.ffutil import ffmpeg_exe
+from hbt.shared.ffmpeg_utils import (
+    FFMPEG_RESOURCE_CLAMP,
+    WINDOWS_LOW_PRIO_FLAGS,
+    probe_media_info,
+    run_ffmpeg_low_prio,
+)
+from hbt.shared.llm.gemini import (
+    GeminiClientError,
+    _extract_json_text,
+    build_gemini_headers,
+    build_gemini_url,
+    is_valid_gemini_api_key,
+    load_gemini_api_key,
+)
+from hbt.shared.pillow_utils import load_cached_font
+from hbt.shared.tts_pronunciation import analyze_pronunciation, strip_voice_noise
+from hbt.viralls.contracts import StoryBeatSpec, StoryPlan
+from hbt.viralls.director.blueprint import (
+    compute_density_capped_preset,
+    filter_chapter_transcript,
+    infer_slot_type,
+    parse_story_blueprint,
+    resolve_viralls_director_model,
+    should_lock_source_video_only,
+    validate_viral_blueprint,
+)
+from hbt.viralls.director.ingest import (
+    analyze_shot_audio_highlights,
+    attach_shot_transcripts,
+    detect_shots,
+    fetch_reference_snippets,
+)
+from hbt.viralls.models import (
+    DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    STRONG_IMPACT_FX,
+    BeatRole,
+    CalloutRevealMode,
+    ContactSheetMeta,
+    EvidenceMode,
+    ImpactFx,
+    NarrativeMode,
+    OrigAudioMode,
+    ShotInfo,
+    SourceMeta,
+    TargetDurationPreset,
+    ThumbnailConfig,
+    VirallsBeat,
+    VirallsDirectorModel,
+    VirallsProject,
+    VirallsScriptResult,
+    VisualSource,
+    default_narrative_mode_for_tone,
+    pacing_budget_for_beats,
+)
+
+logger = logging.getLogger(__name__)
+_FONT_BOLD = Path(__file__).resolve().parents[2] / "fonts" / "BeVietnamPro-Bold.ttf"
+
+_VALID_BEAT_ROLES: frozenset[str] = frozenset(
+    {
+        "hook",
+        "setup",
+        "build",
+        "tension",
+        "evidence",
+        "impact",
+        "twist",
+        "payoff",
+        "reaction",
+        "outro",
+    }
+)
+_VALID_EVIDENCE_MODES: frozenset[str] = frozenset({"none", "source_audio", "sfx_evidence"})
+_VALID_AUDIO_MODES: frozenset[str] = frozenset({"mute", "low", "pause_listen"})
+_VALID_IMPACT_FX: frozenset[str] = frozenset(
+    {"none", "slow_push_in", "punch_zoom_shake", "freeze_red_callout", "slow_mo_twist"}
+)
+_FORBIDDEN_TECH_TOKEN_RE = re.compile(
+    r"(?i)\b(?:myth_reveal|shock_twist|dramatic_narration|smart_blur|headline_frame|"
+    r"freeze_red_callout|punch_zoom_shake|slow_push_in|slow_mo_twist|tease_then_reveal|"
+    r"direct_highlight|pause_listen)\b"
+)
+_PRE_TWIST_SLOTS: frozenset[str] = frozenset({"hook_bait", "setup_misdirect", "tension_clue"})
+_TONE_GUIDES: dict[str, str] = {
+    "shock_twist": "Giọng kể lố hài hước, nhịp nhanh, cài bẫy nửa đầu rồi tung cú lật bất ngờ.",
+    "myth_reveal": "Giọng giải mã bí mật, đặt nghi vấn ngay Beat 1 rồi bóc tách từng bằng chứng.",
+    "dramatic_narration": "Giọng tường thuật kịch tính như phim tài liệu ngắn, nhấn bước ngoặt.",
+}
+
+
+def _clean_text(text: str, max_chars: int = 240) -> str:
+    cleaned = _FORBIDDEN_TECH_TOKEN_RE.sub("", strip_voice_noise(text or ""))
+    cleaned = " ".join(re.sub(r"\s+([,.;:!?])", r"\1", cleaned).split()).strip(" -:;,")
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = cleaned[: max_chars - 1].rsplit(" ", 1)[0].strip()
+    return (cut if len(cut) >= max(8, max_chars // 3) else cleaned[:max_chars]).rstrip(" ,;:-")
+
+
+def compute_tile_dhash64(img: Image.Image) -> int:
+    """Tính dHash 64-bit phục vụ khử trùng lặp hình ảnh toàn cục."""
+    small = img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    try:
+        arr = np.asarray(small, dtype=np.int16)
+    finally:
+        small.close()
+    bits = (arr[:, 1:] > arr[:, :-1]).flatten()
+    val = 0
+    for b in bits:
+        val = (val << 1) | int(bool(b))
+    return val
+
+
+def dhash_hamming(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+def is_white_logo_slide_tile(img: Image.Image) -> bool:
+    """Nhận diện slide nền trắng tinh / màn đen rỗng."""
+    small = img.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
+    try:
+        arr = np.asarray(small, dtype=np.float32)
+    finally:
+        small.close()
+    luma = np.mean(arr, axis=2)
+    chroma = np.max(arr, axis=2) - np.min(arr, axis=2)
+    mean_luma = float(np.mean(luma))
+    if (
+        float(np.mean(luma > 225.0)) >= 0.72
+        and mean_luma >= 200.0
+        and float(np.mean(chroma)) < 34.0
+    ):
+        return True
+    return mean_luma <= 14.0 and float(np.std(luma)) <= 12.0
+
+
+def sample_shot_mid_tile(
+    source_path: Path, t_sec: float, w: int = 240, h: int = 160
+) -> Image.Image:
+    """Trích 1 khung JPEG/RGB từ `source_path` tại `t_sec` bằng FFmpeg (clamp 1 thread)."""
+    cmd = [
+        ffmpeg_exe(),
+        "-hide_banner",
+        "-v",
+        "error",
+        "-threads",
+        "1",
+        "-ss",
+        f"{max(0.0, float(t_sec)):.3f}",
+        "-i",
+        str(source_path),
+        "-frames:v",
+        "1",
+        "-vf",
+        (
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x0B0D12"
+        ),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-",
+    ]
+    exp = w * h * 3
+    try:
+        pr = subprocess.run(
+            cmd, capture_output=True, timeout=8.0, creationflags=WINDOWS_LOW_PRIO_FLAGS, check=False
+        )
+        if pr.returncode == 0 and len(pr.stdout) >= exp:
+            return Image.frombytes("RGB", (w, h), pr.stdout[:exp])
+    except Exception:
+        pass
+    return Image.new("RGB", (w, h), (18, 22, 30))
+
+
+def dedupe_visual_shots(
+    source_path: Path | None, shots: Sequence[ShotInfo], *, dhash_threshold: int = 10
+) -> list[ShotInfo]:
+    """Gán `visual_cluster_id` cho các shot trùng lặp dHash."""
+    if not shots:
+        return []
+    tiles: list[Image.Image | None] = []
+    if source_path is not None and Path(source_path).is_file():
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            tiles = list(
+                pool.map(lambda s: sample_shot_mid_tile(Path(source_path), s.mid, 160, 120), shots)
+            )
+    else:
+        tiles = [None] * len(shots)
+
+    clusters: list[int] = []
+    out: list[ShotInfo] = []
+    try:
+        for idx, (sh, tile) in enumerate(zip(shots, tiles, strict=True)):
+            if tile is None:
+                out.append(
+                    sh.model_copy(
+                        update={"visual_cluster_id": sh.visual_cluster_id or f"C{idx + 1:02d}"}
+                    )
+                )
+                continue
+            dh = compute_tile_dhash64(tile)
+            cid = next(
+                (
+                    f"C{ci + 1:02d}"
+                    for ci, ref in enumerate(clusters)
+                    if dhash_hamming(dh, ref) <= dhash_threshold
+                ),
+                None,
+            )
+            if cid is None:
+                clusters.append(dh)
+                cid = f"C{len(clusters):02d}"
+            out.append(sh.model_copy(update={"visual_cluster_id": cid}))
+    finally:
+        for t in tiles:
+            if t is not None:
+                t.close()
+    return out
+
+
+def extract_timestamped_contact_sheet(
+    video_path: Path, out_path: Path, max_frames: int = 24
+) -> ContactSheetMeta:
+    """Rút đều 16–24 khung hình, vẽ nhãn `[XX.Xs]` và ghép ảnh lưới <= 1600px."""
+    src = Path(video_path)
+    dur = probe_media_info(src).duration_s or 5.0
+    count = (
+        min(max(1, min(36, int(max_frames))), max(16, int(round(dur))))
+        if max_frames >= 16
+        else max_frames
+    )
+    cols = 6 if count > 16 else 4
+    tile_w = 240 if cols == 6 else 320
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="viralls_cs_") as tmp:
+        run_ffmpeg_low_prio(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-i",
+                str(src),
+                "-vf",
+                f"fps={count / max(dur, 0.25):.5f}:start_time=0,scale={tile_w}:-2:flags=lanczos",
+                "-frames:v",
+                str(count),
+                str(Path(tmp) / "f_%03d.png"),
+            ],
+            timeout=90.0,
+        )
+        frames = sorted(Path(tmp).glob("f_*.png"))
+        if not frames:
+            raise RuntimeError(f"Không trích được khung từ {src}")
+        with Image.open(frames[0]) as s0:
+            tile_h = max(64, s0.height)
+        rows = max(1, math.ceil(len(frames) / cols))
+        canvas = Image.new("RGB", (cols * tile_w, rows * tile_h), (11, 13, 18))
+        font = load_cached_font(_FONT_BOLD if _FONT_BOLD.is_file() else None, 15)
+        timestamps: list[float] = []
+        for idx, fp in enumerate(frames):
+            ts = round((idx / max(1, len(frames) - 1)) * dur if len(frames) > 1 else 0.0, 2)
+            timestamps.append(ts)
+            with Image.open(fp) as im:
+                tile = im.convert("RGB")
+                if tile.size != (tile_w, tile_h):
+                    tile = tile.resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+                d = ImageDraw.Draw(tile)
+                badge = f"[{ts:.1f}s]"
+                bx = d.textbbox((0, 0), badge, font=font)
+                d.rounded_rectangle(
+                    (6, 6, 18 + bx[2] - bx[0], 14 + bx[3] - bx[1]),
+                    radius=5,
+                    fill=(11, 13, 18),
+                    outline=(250, 204, 21),
+                    width=1,
+                )
+                d.text((12, 9), badge, font=font, fill=(250, 204, 21))
+                canvas.paste(tile, ((idx % cols) * tile_w, (idx // cols) * tile_h))
+                tile.close()
+        canvas.save(out, format="JPEG", quality=85, optimize=True)
+        canvas.close()
+    return ContactSheetMeta(
+        image_path=out,
+        width=cols * tile_w,
+        height=rows * tile_h,
+        cols=cols,
+        rows=rows,
+        frame_count=len(timestamps),
+        duration_sec=round(dur, 3),
+        timestamps_sec=timestamps,
+    )
+
+
+def extract_shot_contact_sheet(
+    video_path: Path, shots: Sequence[ShotInfo], out_path: Path, *, max_per_page: int = 36
+) -> ContactSheetMeta:
+    """Rút đúng 1 khung giữa mỗi shot có nhãn `[Sxx · start-end]`, tự gán `visual_cluster_id`."""
+    src = Path(video_path)
+    dur = probe_media_info(src).duration_s or (shots[-1].end if shots else 5.0)
+    if not shots:
+        return extract_timestamped_contact_sheet(src, out_path)
+    info = probe_media_info(src)
+    tile_w = 240
+    tile_h = max(
+        120, min(320, int(round(tile_w * ((info.height or 9) / max(1, info.width or 16)))))
+    )
+    tile_h += tile_h % 2
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        tiles = list(pool.map(lambda s: sample_shot_mid_tile(src, s.mid, tile_w, tile_h), shots))
+
+    clusters: list[int] = []
+    shot_clusters: dict[str, str] = {}
+    auto_banned: list[str] = []
+    for sh, tile in zip(shots, tiles, strict=True):
+        dh = compute_tile_dhash64(tile)
+        cid = next(
+            (f"C{ci + 1:02d}" for ci, ref in enumerate(clusters) if dhash_hamming(dh, ref) <= 10),
+            None,
+        )
+        if cid is None:
+            clusters.append(dh)
+            cid = f"C{len(clusters):02d}"
+        shot_clusters[sh.shot_id] = cid
+        if is_white_logo_slide_tile(tile):
+            auto_banned.append(sh.shot_id)
+
+    font = load_cached_font(_FONT_BOLD if _FONT_BOLD.is_file() else None, 13)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pages: list[Path] = []
+    w0 = h0 = cols0 = rows0 = 0
+    for p_idx in range(math.ceil(len(shots) / max_per_page)):
+        sub_s = shots[p_idx * max_per_page : (p_idx + 1) * max_per_page]
+        sub_t = tiles[p_idx * max_per_page : (p_idx + 1) * max_per_page]
+        cols = min(6, max(2, len(sub_s)))
+        rows = max(1, math.ceil(len(sub_s) / cols))
+        sheet = Image.new("RGB", (cols * tile_w, rows * tile_h), (11, 13, 18))
+        for i, (sh, tile) in enumerate(zip(sub_s, sub_t, strict=True)):
+            d = ImageDraw.Draw(tile)
+            lbl = f"[{sh.shot_id} · {sh.start:.1f}-{sh.end:.1f}s]"
+            bx = d.textbbox((0, 0), lbl, font=font)
+            d.rounded_rectangle(
+                (4, 4, 14 + bx[2] - bx[0], 10 + bx[3] - bx[1]),
+                radius=4,
+                fill=(11, 13, 18),
+                outline=(250, 204, 21),
+                width=1,
+            )
+            d.text((9, 6), lbl, font=font, fill=(250, 204, 21))
+            sheet.paste(tile, ((i % cols) * tile_w, (i // cols) * tile_h))
+        dest_p = out if p_idx == 0 else out.with_name(f"{out.stem}_p{p_idx + 1}{out.suffix}")
+        sheet.save(dest_p, format="JPEG", quality=84, optimize=True)
+        if p_idx == 0:
+            w0, h0, cols0, rows0 = sheet.width, sheet.height, cols, rows
+        sheet.close()
+        pages.append(dest_p)
+    for t in tiles:
+        t.close()
+    return ContactSheetMeta(
+        image_path=pages[0],
+        extra_image_paths=pages[1:],
+        width=w0,
+        height=h0,
+        cols=cols0,
+        rows=rows0,
+        frame_count=len(shots),
+        duration_sec=round(dur, 3),
+        timestamps_sec=[round(s.mid, 2) for s in shots],
+        shot_ids=[s.shot_id for s in shots],
+        shot_clusters=shot_clusters,
+        auto_banned_shot_ids=auto_banned,
+    )
+
+
+def _resolve_key_pool(api_key: str | None = None, workspace_dir: Path | None = None) -> list[str]:
+    cands: list[str] = []
+    if api_key is not None:
+        cands.extend(re.split(r"[\s,;]+", api_key.strip()))
+        if not any(is_valid_gemini_api_key(c) for c in cands):
+            return []
+    else:
+        if loaded := load_gemini_api_key():
+            cands.append(loaded)
+        env_map = _read_env_file(REPO_ROOT / ".env")
+        for sm in (os.environ, env_map):
+            for k in (
+                "GEMINI_API_KEYS",
+                "GEMINI_API_KEY",
+                *(f"GEMINI_API_KEY_{i}" for i in range(1, 10)),
+            ):
+                cands.extend(re.split(r"[\s,;]+", str(sm.get(k, "")).strip()))
+        if workspace_dir and (Path(workspace_dir) / "settings" / "app.json").is_file():
+            try:
+                cfg = json.loads(
+                    (Path(workspace_dir) / "settings" / "app.json").read_text(encoding="utf-8")
+                )
+                if isinstance(cfg, dict):
+                    for k in ("gemini_api_keys", "gemini_api_key"):
+                        v = cfg.get(k)
+                        cands.extend(
+                            v if isinstance(v, list) else re.split(r"[\s,;]+", str(v or ""))
+                        )
+            except Exception:
+                pass
+    seen: set[str] = set()
+    return [
+        c
+        for c in (x.strip().strip("\"'") for x in cands)
+        if c and c not in seen and is_valid_gemini_api_key(c) and not seen.add(c)
+    ]  # type: ignore[func-returns-value]
+
+
+def _post_gemini_with_fallback(
+    payload: dict[str, Any],
+    *,
+    director_model: str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = 60.0,
+) -> tuple[dict[str, Any], str]:
+    keys = _resolve_key_pool(api_key=api_key, workspace_dir=workspace_dir)
+    if not keys:
+        raise GeminiClientError(
+            "Thiếu GEMINI_API_KEY hợp lệ trong .env.",
+            status_code=401,
+            reason="invalid_or_missing_api_key",
+        )
+    last_exc: Exception | None = None
+    with httpx.Client(timeout=timeout, transport=transport) as client:
+        for model_id in resolve_viralls_director_model(director_model):
+            url = build_gemini_url(model_id)
+            for key in keys:
+                headers = build_gemini_headers(key)
+                for attempt in range(2):
+                    try:
+                        resp = client.post(url, json=payload, headers=headers)
+                    except (httpx.TimeoutException, httpx.RequestError) as exc:
+                        last_exc = GeminiClientError(
+                            f"Gemini ({model_id}) {exc}", reason="network_error"
+                        )
+                        if attempt == 0:
+                            time.sleep(0.5)
+                            continue
+                        break
+                    if resp.status_code >= 400:
+                        last_exc = GeminiClientError(
+                            f"Gemini ({model_id}) HTTP {resp.status_code}: {resp.text[:180]}",
+                            status_code=resp.status_code,
+                            reason="http_error",
+                        )
+                        if resp.status_code in (500, 502, 503, 504) and attempt == 0:
+                            time.sleep(0.5)
+                            continue
+                        break
+                    try:
+                        parts = (
+                            (resp.json().get("candidates") or [{}])[0]
+                            .get("content", {})
+                            .get("parts", [])
+                        )
+                        parsed = json.loads(
+                            _extract_json_text("".join(str(p.get("text", "")) for p in parts))
+                        )
+                        if (
+                            isinstance(parsed, list)
+                            and len(parsed) == 1
+                            and isinstance(parsed[0], dict)
+                        ):
+                            parsed = parsed[0]
+                        if isinstance(parsed, dict):
+                            return parsed, model_id
+                    except Exception as exc:
+                        last_exc = (
+                            exc
+                            if isinstance(exc, GeminiClientError)
+                            else GeminiClientError(f"JSON lỗi: {exc}", reason="invalid_response")
+                        )
+                        if attempt == 0:
+                            time.sleep(0.5)
+                            continue
+                        break
+    assert last_exc is not None
+    raise last_exc
+
+
+def _encode_cs_b64(path: Path) -> str:
+    raw = path.read_bytes()
+    if len(raw) <= 550_000:
+        return base64.b64encode(raw).decode("ascii")
+    with Image.open(io.BytesIO(raw)) as im:
+        buf = io.BytesIO()
+        im.convert("RGB").save(buf, format="JPEG", quality=75, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _pass1_write_narrative_script(
+    source_meta: SourceMeta,
+    duration_sec: float,
+    tone: str,
+    transcript: str,
+    *,
+    narrative_mode: NarrativeMode,
+    contact_sheet_path: Path | None,
+    attach_cs: bool,
+    context_notes: str,
+    reference_snippets: str,
+    callout_reveal_mode: CalloutRevealMode,
+    target_duration_preset: TargetDurationPreset,
+    director_model: str,
+    extra_feedback: str = "",
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, Any], str]:
+    _eff_p, cfg, capped = compute_density_capped_preset(transcript, target_duration_preset)
+    clean_tr = filter_chapter_transcript(transcript) or transcript
+    climax_txt = (
+        "\n".join(f"- {f}" for f in (source_meta.climax_facts or []))
+        or "(đọc transcript để lấy kết cục thật)"
+    )
+    mode_guide = (
+        "ĐƯỜNG RAY 1 `plot_twist_misdirect`: Ô 1–2 dẫn lố theo hướng A (CẤM spoil "
+        "`real_truth_payoff`), Ô 3 thả manh mối, Ô 4 lật bài 100%, Ô 5 chốt hậu quả <= 15 từ."
+        if narrative_mode == "plot_twist_misdirect"
+        else "ĐƯỜNG RAY 2 `truth_decode`: Ô 1 nêu nghịch lý/câu hỏi, Ô 2–3 bóc dẫn chứng thật, "
+        "Ô 4 giải mã cơ chế thật, Ô 5 chốt hậu quả cụ thể <= 15 từ."
+    )
+    cap_tag = " (DATA DENSITY CAP 5-7 beats)" if capped else ""
+    prompt = (
+        f"Bạn là Biên kịch trưởng Shorts Hay Biết Tuốt (Pha 1/2).\n"
+        f"- Tiêu đề gốc: {source_meta.original_title or 'Không rõ'} "
+        f"| Chương: `{source_meta.selected_story_chapter or 'Toàn clip'}`\n"
+        f"- Gói `{target_duration_preset}`{cap_tag}: {cfg['min_beats']}–{cfg['max_beats']} "
+        f"beats, {cfg['target_words']} từ ({cfg['target_sec']}s).\n"
+        f"- Giọng điệu ({tone}): {_TONE_GUIDES.get(tone, _TONE_GUIDES['shock_twist'])}\n"
+        f"- {mode_guide}\n"
+        f"- Climax facts:\n{climax_txt}\n- Transcript:\n{clean_tr[:6500] or '(không có)'}\n"
+        f"- Ghi chú: {context_notes[:1200] or '(không)'}\n"
+        f"- Tham khảo: {reference_snippets[:1200] or '(không)'}\n"
+        "LUẬT: Lập `story_blueprint` (`central_subject`, `false_expectation_setup`, "
+        "`verified_facts` [F1..F5], `real_truth_payoff`, `closing_punch`) TRƯỚC, "
+        "rồi viết 5 ô đúng thứ tự (`hook_bait` == 1 -> `setup_misdirect` -> `tension_clue` "
+        "-> `twist_reveal` >= 1 -> `closing_payoff` == 1, 10–14 từ/beat, "
+        "CẤM văn đạo lý rỗng, CẤM đại từ mù `X này` chưa giới thiệu). "
+        f"Tối đa {cfg['max_intensity_5']} beat intensity=5"
+        + (", KHÔNG dùng `freeze_red_callout`." if callout_reveal_mode == "off" else ".")
+        + "\nTrả JSON object gồm `story_blueprint`, `headline_text`, `thumbnail_hook`, "
+        "`hero_beat_id`, `beats` (mỗi beat có `id, slot_type, beat_role, fact_ids, intensity, "
+        "voice, visual_intent, broll_entity_en, broll_query, impact_fx, sfx_query`)."
+    )
+    if extra_feedback:
+        prompt = f"{prompt}\n\nSỬA LẠI NGAY:\n{extra_feedback}"
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    if attach_cs and contact_sheet_path and Path(contact_sheet_path).is_file():
+        parts.append(
+            {
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": _encode_cs_b64(Path(contact_sheet_path)),
+                }
+            }
+        )
+    return _post_gemini_with_fallback(
+        {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {"temperature": 0.35, "responseMimeType": "application/json"},
+        },
+        director_model=director_model,
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+        timeout=55.0,
+    )
+
+
+def _pass2_cast_visuals_to_beats(
+    p1: dict[str, Any],
+    cs_path: Path,
+    dur: float,
+    *,
+    narrative_mode: NarrativeMode,
+    lock_source_video: bool,
+    extra_sheets: Sequence[Path],
+    shots: Sequence[ShotInfo],
+    callout_reveal_mode: CalloutRevealMode,
+    director_model: str,
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, Any], str]:
+    shot_manifest = (
+        "\n".join(
+            f"- [SHOT {s.shot_id} | {s.start:.2f}-{s.end:.2f}s | "
+            f"CLUSTER:{s.visual_cluster_id or 'C00'}"
+            + (f' | "{s.source_transcript[:120]}"' if s.source_transcript else "")
+            + "]"
+            for s in shots
+        )
+        or "(không tách shot)"
+    )
+    p1_beats = [b for b in (p1.get("beats") or []) if isinstance(b, dict)]
+    compact = [
+        {
+            "id": str(b.get("id") or f"b{i + 1:02d}"),
+            "slot_type": infer_slot_type(b, i, len(p1_beats)),
+            "voice": b.get("voice", ""),
+            "visual_intent": b.get("visual_intent", ""),
+            "broll_entity_en": b.get("broll_entity_en", ""),
+            "broll_query": b.get("broll_query", ""),
+        }
+        for i, b in enumerate(p1_beats)
+    ]
+    prompt = (
+        f"Bạn là Đạo diễn Hình ảnh (Pha 2/2). Video nguồn dài {dur:.2f}s.\n"
+        f"Shots:\n{shot_manifest}\n"
+        f"Beats Pha 1:\n{json.dumps(compact, ensure_ascii=False)}\n"
+        "LUẬT: Liệt kê `banned_shot_ids` (host/slide trắng), `burned_in_text_banned_ids` "
+        "(chữ lệch đề), `off_topic_meme_banned_ids` (hoạt hình/meme), "
+        "`spoiler_shot_ids` (lộ đáp án). "
+        + (
+            "KHÓA 100% `visual_source='source_video'` cho toàn bộ beat.\n"
+            if lock_source_video
+            else "Gán `source_video` + 1 `shot_ids` sạch không lặp, hoặc `wikimedia_photo` kèm "
+            "`broll_entity_en` + `broll_query` đúng hãng/màu/đời hiện đại.\n"
+        )
+        + ("KHÔNG dùng `freeze_red_callout`. " if callout_reveal_mode == "off" else "")
+        + "Trả JSON object gồm `banned_shot_ids`, `burned_in_text_banned_ids`, "
+        "`off_topic_meme_banned_ids`, `spoiler_shot_ids`, `hero_beat_id`, `beats` "
+        "(id, visual_source, shot_ids, src_start, src_end, broll_entity_en, broll_query, "
+        "visual_match, orig_audio_mode, evidence_mode, impact_fx, focus_shot_id, "
+        "focus_subject, focus_xy)."
+    )
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    for p in [cs_path, *[ep for ep in extra_sheets if Path(ep).is_file()]]:
+        if Path(p).is_file():
+            parts.append(
+                {"inlineData": {"mimeType": "image/jpeg", "data": _encode_cs_b64(Path(p))}}
+            )
+    return _post_gemini_with_fallback(
+        {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {"temperature": 0.25, "responseMimeType": "application/json"},
+        },
+        director_model=director_model,
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+        timeout=60.0,
+    )
+
+
+def _offline_fallback_script(
+    source_meta: SourceMeta, duration_sec: float, tone: str, *, narrative_mode: NarrativeMode
+) -> dict[str, Any]:
+    dur = max(12.0, float(duration_sec or 30.0))
+    title = (source_meta.original_title or "SỰ THẬT BẤT NGỜ").strip()
+    slots: list[tuple[str, str, str, str]] = [
+        (
+            "b01",
+            "hook_bait",
+            "hook",
+            f"Tất cả đều ngỡ {title[:32]} chỉ là một màn phô diễn bình thường.",
+        ),
+        (
+            "b02",
+            "setup_misdirect",
+            "setup",
+            "Nhìn thoáng qua ai cũng tin chi tiết đầu tiên chính là điểm nhấn lớn nhất.",
+        ),
+        (
+            "b03",
+            "tension_clue",
+            "tension",
+            "Nhưng khi soi kỹ từng khung hình, một dấu hiệu lạ bắt đầu lộ ra.",
+        ),
+        (
+            "b04",
+            "twist_reveal",
+            "twist",
+            "Thực tế hoàn toàn đảo ngược, chi tiết then chốt lại nằm ở khúc cuối.",
+        ),
+        (
+            "b05",
+            "closing_payoff",
+            "payoff",
+            "Đó mới là lý do khiến câu chuyện này gây bất ngờ đến vậy.",
+        ),
+    ]
+    seg = dur / len(slots)
+    return {
+        "story_blueprint": {
+            "narrative_mode": narrative_mode,
+            "central_subject": title,
+            "false_expectation_setup": "Ấn tượng ban đầu dễ gây hiểu nhầm.",
+            "verified_facts": [{"id": "F1", "fact": title, "source_evidence": "00:00"}],
+            "real_truth_payoff": "Cú đảo chiều ở đoạn kết.",
+            "closing_punch": "Đừng tin vào ấn tượng đầu tiên.",
+        },
+        "headline_text": _clean_text(title, 54).upper() or "SỰ THẬT BẤT NGỜ",
+        "thumbnail_hook": "SỰ THẬT BẤT NGỜ",
+        "hero_beat_id": "b04",
+        "beats": [
+            {
+                "id": bid,
+                "slot_type": sl,
+                "beat_role": role,
+                "fact_ids": ["F1"],
+                "intensity": 5 if sl == "twist_reveal" else 3,
+                "src_start": round(i * seg, 2),
+                "src_end": round(min(dur, (i + 1) * seg), 2),
+                "voice": voice,
+                "visual_intent": title,
+                "visual_source": "source_video",
+                "impact_fx": "slow_push_in" if i % 2 == 0 else "none",
+                "orig_audio_mode": "mute",
+                "evidence_mode": "none",
+                "focus_xy": [0.5, 0.5],
+            }
+            for i, (bid, sl, role, voice) in enumerate(slots)
+        ],
+    }
+
+
+def _build_beats_from_merged(
+    raw_beats: Sequence[dict[str, Any]],
+    dur: float,
+    *,
+    shots: Sequence[ShotInfo],
+    hard_banned: set[str],
+    spoiler_set: set[str],
+    lock_source_video: bool,
+    narrative_mode: NarrativeMode,
+    callout_reveal_mode: CalloutRevealMode,
+    preset: TargetDurationPreset,
+) -> tuple[list[VirallsBeat], str]:
+    shot_map = {s.shot_id.upper(): s for s in shots}
+    max_i5, max_fr = pacing_budget_for_beats(len(raw_beats), preset)
+    used_i5 = used_fr = 0
+    out: list[VirallsBeat] = []
+    n_tot = max(1, len(raw_beats))
+    seg = max(1.0, dur / n_tot)
+
+    for idx, rb in enumerate(raw_beats):
+        bid = str(rb.get("id") or f"b{idx + 1:02d}").strip()
+        sl = infer_slot_type(rb, idx, n_tot)
+        role_raw = str(rb.get("beat_role") or "build").strip().lower()
+        role: BeatRole = (
+            role_raw if role_raw in _VALID_BEAT_ROLES else "build"  # type: ignore[assignment]
+        )
+        v_src_raw = str(rb.get("visual_source") or "source_video").strip().lower()
+        v_src: VisualSource = (
+            "source_video"
+            if (lock_source_video or v_src_raw not in ("source_video", "wikimedia_photo"))
+            else v_src_raw
+        )  # type: ignore[assignment]
+        raw_sids = [str(x).strip().upper() for x in (rb.get("shot_ids") or ()) if str(x).strip()]
+        sids = [
+            sid
+            for sid in raw_sids
+            if sid not in hard_banned
+            and (
+                not (
+                    narrative_mode == "plot_twist_misdirect"
+                    and sl in _PRE_TWIST_SLOTS
+                    and sid in spoiler_set
+                )
+            )
+        ]
+        st = float(rb.get("src_start") if rb.get("src_start") is not None else idx * seg)
+        en = float(
+            rb.get("src_end") if rb.get("src_end") is not None else min(dur, (idx + 1) * seg)
+        )
+        if sids and sids[0] in shot_map:
+            st, en = shot_map[sids[0]].start, shot_map.get(sids[-1], shot_map[sids[0]]).end
+        st = max(0.0, min(st, max(0.0, dur - 0.5)))
+        en = max(st + 0.5, min(dur, en))
+
+        fx_raw = str(rb.get("impact_fx") or "none").strip().lower()
+        fx: ImpactFx = fx_raw if fx_raw in _VALID_IMPACT_FX else "none"  # type: ignore[assignment]
+        if callout_reveal_mode == "off" and fx == "freeze_red_callout":
+            fx = "slow_push_in"
+        if fx == "freeze_red_callout":
+            if used_fr >= max_fr:
+                fx = "punch_zoom_shake"
+            else:
+                used_fr += 1
+
+        inten = max(1, min(5, int(rb.get("intensity") or 2)))
+        if inten == 5:
+            if used_i5 >= max_i5:
+                inten = 4
+            else:
+                used_i5 += 1
+
+        orig_m_raw = str(rb.get("orig_audio_mode") or "mute").strip().lower()
+        orig_m: OrigAudioMode = (
+            orig_m_raw if orig_m_raw in _VALID_AUDIO_MODES else "mute"  # type: ignore[assignment]
+        )
+        ev_raw = str(rb.get("evidence_mode") or "none").strip().lower()
+        ev_m: EvidenceMode = (
+            ev_raw if ev_raw in _VALID_EVIDENCE_MODES else "none"  # type: ignore[assignment]
+        )
+        b_entity = str(rb.get("broll_entity_en") or "").strip()
+        b_query = str(rb.get("broll_query") or "").strip()
+        if v_src == "wikimedia_photo" and not (b_entity or b_query):
+            v_src = "source_video"
+
+        out.append(
+            VirallsBeat(
+                id=bid,
+                beat_role=role,
+                intensity=inten,
+                src_start=round(st, 3),
+                src_end=round(en, 3),
+                voice=_clean_text(str(rb.get("voice") or ""), 280),
+                orig_audio_mode=orig_m,
+                impact_fx=fx,
+                impact_offset_ratio=max(
+                    0.0, min(1.0, float(rb.get("impact_offset_ratio") or 0.65))
+                ),
+                focus_xy=tuple(rb.get("focus_xy") or (0.5, 0.5)),  # type: ignore[arg-type]
+                callout_text="",
+                sfx_query=rb.get("sfx_query"),
+                shot_ids=[] if v_src == "wikimedia_photo" else sids,
+                focus_shot_id=rb.get("focus_shot_id"),
+                focus_subject=str(rb.get("focus_subject") or ""),
+                visual_match=str(rb.get("visual_match") or ""),
+                evidence_mode=ev_m,
+                visual_source=v_src,
+                visual_intent=str(rb.get("visual_intent") or ""),
+                slot_type=sl,
+                fact_ids=[str(f) for f in (rb.get("fact_ids") or ()) if str(f).strip()],
+                broll_entity_en=b_entity,
+                broll_query=b_query,
+            )
+        )
+    hero_id = next(
+        (b.id for b in out if b.impact_fx in STRONG_IMPACT_FX),
+        out[min(len(out) - 1, max(0, len(out) // 2))].id if out else "b01",
+    )
+    return out, hero_id
+
+
+def generate_viralls_script(
+    source_path: Path,
+    source_meta: SourceMeta,
+    tone: str = "shock_twist",
+    transcript: str = "",
+    *,
+    narrative_mode: NarrativeMode | None = None,
+    validate_blueprint_retry: bool | None = None,
+    contact_sheet_path: Path | None = None,
+    context_notes: str = "",
+    reference_urls: Sequence[str] = (),
+    callout_reveal_mode: CalloutRevealMode = "off",
+    mute_source_on_vo: bool = True,
+    target_duration_preset: TargetDurationPreset = "standard_65s",
+    director_model: VirallsDirectorModel | str = DEFAULT_VIRALLS_DIRECTOR_MODEL,
+    reuse_existing_contact_sheet: bool = False,
+    api_key: str | None = None,
+    workspace_dir: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+    reference_transport: httpx.BaseTransport | None = None,
+    allow_offline_fallback: bool = False,
+) -> VirallsScriptResult:
+    """Chạy duy nhất Đạo diễn 2 Pha (3.6 -> 3.5 -> 3.1) & xuất `VirallsScriptResult` sạch."""
+    _ = mute_source_on_vo
+    src = Path(source_path)
+    cs_path = (
+        Path(contact_sheet_path)
+        if contact_sheet_path
+        else (
+            src.parent.parent / "contact_sheet.jpg"
+            if src.parent.name == "build"
+            else src.with_name("contact_sheet.jpg")
+        )
+    )
+    shots = list(source_meta.shots or [])
+    if not shots and not reuse_existing_contact_sheet and src.is_file():
+        shots = detect_shots(src)
+    eff_tr = (transcript or source_meta.transcript or "").strip()
+    if shots and any(s.audio_tag is None for s in shots) and src.is_file():
+        shots = analyze_shot_audio_highlights(src, shots, transcript=eff_tr)
+    if shots and eff_tr and not any(s.source_transcript for s in shots):
+        shots = attach_shot_transcripts(shots, eff_tr)
+
+    if reuse_existing_contact_sheet and cs_path.is_file():
+        with Image.open(cs_path) as im:
+            cw, ch = im.size
+        cs_meta = ContactSheetMeta(
+            image_path=cs_path,
+            extra_image_paths=sorted(cs_path.parent.glob(f"{cs_path.stem}_p*{cs_path.suffix}")),
+            width=cw,
+            height=ch,
+            cols=6 if cw >= 1400 else 4,
+            rows=4,
+            frame_count=len(shots) or 16,
+            duration_sec=float(source_meta.duration_sec or 15.0),
+            shot_ids=[s.shot_id for s in shots],
+        )
+    elif shots:
+        cs_meta = extract_shot_contact_sheet(src, shots[:108], cs_path)
+    else:
+        cs_meta = extract_timestamped_contact_sheet(src, cs_path, max_frames=24)
+
+    if shots:
+        shots = (
+            [
+                s.model_copy(
+                    update={
+                        "visual_cluster_id": cs_meta.shot_clusters.get(
+                            s.shot_id, s.visual_cluster_id
+                        )
+                    }
+                )
+                for s in shots
+            ]
+            if cs_meta.shot_clusters
+            else dedupe_visual_shots(src if src.is_file() else None, shots)
+        )
+
+    dur = float(source_meta.duration_sec or cs_meta.duration_sec or 5.0)
+    s_info = probe_media_info(src) if src.is_file() else None
+    src_aspect = (
+        (float(s_info.width) / float(s_info.height))
+        if (s_info and s_info.width and s_info.height)
+        else None
+    )
+    eff_mode: NarrativeMode = narrative_mode or default_narrative_mode_for_tone(tone)
+    lock_src = should_lock_source_video_only(
+        source_duration_sec=dur,
+        src_aspect=src_aspect,
+        narrative_mode=eff_mode,
+        original_duration_sec=source_meta.original_duration_sec,
+        selected_story_chapter=source_meta.selected_story_chapter,
+    )
+    eff_notes = (context_notes or source_meta.context_notes or "").strip()
+    ref_snippets = fetch_reference_snippets(
+        reference_urls or source_meta.reference_urls, transport=reference_transport
+    )
+    eff_preset, _cfg, _ = compute_density_capped_preset(eff_tr, target_duration_preset)
+    model_used = resolve_viralls_director_model(director_model)[0]
+    used_fb = False
+    fb_reason = ""
+
+    try:
+        p1, m1 = _pass1_write_narrative_script(
+            source_meta,
+            dur,
+            tone,
+            eff_tr,
+            narrative_mode=eff_mode,
+            contact_sheet_path=cs_meta.image_path,
+            attach_cs=bool(lock_src and eff_mode == "plot_twist_misdirect"),
+            context_notes=eff_notes,
+            reference_snippets=ref_snippets,
+            callout_reveal_mode=callout_reveal_mode,
+            target_duration_preset=eff_preset,
+            director_model=str(director_model),
+            api_key=api_key,
+            workspace_dir=workspace_dir,
+            transport=transport,
+        )
+        do_val = (
+            (transport is None and dur >= 15.0)
+            if validate_blueprint_retry is None
+            else validate_blueprint_retry
+        )
+        if do_val:
+            chk = validate_viral_blueprint(
+                p1,
+                narrative_mode=eff_mode,
+                transcript=eff_tr,
+                duration_sec=dur,
+                target_duration_preset=eff_preset,
+            )
+            if not chk["ok"]:
+                p1_retry, m1_retry = _pass1_write_narrative_script(
+                    source_meta,
+                    dur,
+                    tone,
+                    eff_tr,
+                    narrative_mode=eff_mode,
+                    contact_sheet_path=cs_meta.image_path,
+                    attach_cs=bool(lock_src and eff_mode == "plot_twist_misdirect"),
+                    context_notes=eff_notes,
+                    reference_snippets=ref_snippets,
+                    callout_reveal_mode=callout_reveal_mode,
+                    target_duration_preset=eff_preset,
+                    director_model=m1,
+                    extra_feedback="\n".join(f"- {x}" for x in chk["issues"]),
+                    api_key=api_key,
+                    workspace_dir=workspace_dir,
+                    transport=transport,
+                )
+                chk2 = validate_viral_blueprint(
+                    p1_retry,
+                    narrative_mode=eff_mode,
+                    transcript=eff_tr,
+                    duration_sec=dur,
+                    target_duration_preset=eff_preset,
+                )
+                if len(chk2["issues"]) <= len(chk["issues"]):
+                    p1, m1 = p1_retry, m1_retry
+        p2, model_used = _pass2_cast_visuals_to_beats(
+            p1,
+            cs_meta.image_path,
+            dur,
+            narrative_mode=eff_mode,
+            lock_source_video=lock_src,
+            extra_sheets=cs_meta.extra_image_paths,
+            shots=shots,
+            callout_reveal_mode=callout_reveal_mode,
+            director_model=m1,
+            api_key=api_key,
+            workspace_dir=workspace_dir,
+            transport=transport,
+        )
+    except Exception as exc:
+        if not allow_offline_fallback:
+            raise
+        used_fb, fb_reason = True, str(exc)
+        p1 = _offline_fallback_script(source_meta, dur, tone, narrative_mode=eff_mode)
+        p2 = {}
+
+    p1_beats = [b for b in (p1.get("beats") or []) if isinstance(b, dict)]
+    p2_by_id = {
+        str(b.get("id") or "").strip(): b
+        for b in (p2.get("beats") or [])
+        if isinstance(b, dict) and b.get("id")
+    }
+    merged_raw: list[dict[str, Any]] = []
+    for idx, b1 in enumerate(p1_beats):
+        bid = str(b1.get("id") or f"b{idx + 1:02d}").strip()
+        b2 = p2_by_id.get(bid, {})
+        merged_raw.append(
+            {
+                **b1,
+                **b2,
+                "id": bid,
+                "slot_type": infer_slot_type(b1, idx, len(p1_beats)),
+                "voice": b1.get("voice") or b2.get("voice") or "",
+            }
+        )
+
+    def _upper_ids(v: Any) -> list[str]:
+        return list(dict.fromkeys(str(x).strip().upper() for x in (v or ()) if str(x).strip()))
+
+    burned = _upper_ids(p2.get("burned_in_text_banned_ids"))
+    meme = _upper_ids(p2.get("off_topic_meme_banned_ids"))
+    spoiler = _upper_ids(p2.get("spoiler_shot_ids"))
+    base_ban = _upper_ids(p2.get("banned_shot_ids"))
+    auto_ban = [s.upper() for s in cs_meta.auto_banned_shot_ids]
+    all_ban = list(dict.fromkeys([*base_ban, *burned, *meme, *auto_ban]))
+    hard_ban = set(burned) | set(meme) | set(auto_ban)
+
+    beats, fb_hero = _build_beats_from_merged(
+        merged_raw,
+        dur,
+        shots=shots,
+        hard_banned=hard_ban,
+        spoiler_set=set(spoiler),
+        lock_source_video=lock_src,
+        narrative_mode=eff_mode,
+        callout_reveal_mode=callout_reveal_mode,
+        preset=eff_preset,
+    )
+    headline = _clean_text(
+        str(
+            p1.get("headline_text")
+            or p2.get("headline_text")
+            or source_meta.original_title
+            or "SỰ THẬT BẤT NGỜ"
+        ),
+        56,
+    ).upper()
+    thumb_hook = _clean_text(str(p1.get("thumbnail_hook") or headline), 42).upper()
+    hero_id = str(p2.get("hero_beat_id") or p1.get("hero_beat_id") or fb_hero)
+    if hero_id not in {b.id for b in beats}:
+        hero_id = fb_hero
+    hero_b = next((b for b in beats if b.id == hero_id), beats[0] if beats else None)
+    bp = parse_story_blueprint(p1.get("story_blueprint"), fallback_mode=eff_mode)
+
+    return VirallsScriptResult(
+        headline_text=headline,
+        thumbnail_hook=thumb_hook,
+        hero_beat_id=hero_id,
+        beats=beats,
+        thumbnail=ThumbnailConfig(
+            preset="red_spotlight",
+            hook_text=thumb_hook,
+            hero_beat_id=hero_id,
+            focus_xy=hero_b.focus_xy if hero_b else (0.5, 0.5),
+        ),
+        contact_sheet=cs_meta,
+        shots=shots,
+        banned_shot_ids=all_ban,
+        burned_in_text_banned_ids=burned,
+        off_topic_meme_banned_ids=meme,
+        story_blueprint=bp,
+        model=model_used,
+        director_model_used=model_used,
+        used_fallback=used_fb,
+        fallback_reason=fb_reason,
+    )
+
+
+def story_plan_from_project(project: VirallsProject) -> StoryPlan:
+    """Chuyển `VirallsProject` thành `StoryPlan` bất biến kèm `PronunciationResult` từng beat."""
+    eff_mode: NarrativeMode = project.style.narrative_mode or default_narrative_mode_for_tone(
+        project.style.narrative_tone
+    )
+    total = len(project.beats)
+    specs: list[StoryBeatSpec] = []
+    for idx, b in enumerate(project.beats):
+        pron = analyze_pronunciation(b.voice or "")
+        specs.append(
+            StoryBeatSpec(
+                beat_id=b.id,
+                slot_type=infer_slot_type(b, idx, total),
+                beat_role=b.beat_role,
+                fact_ids=tuple(b.fact_ids),
+                voice=b.voice,
+                spoken_text=pron.spoken_text,
+                display_tokens=pron.display_tokens,
+                spoken_syllables=pron.spoken_syllables,
+                token_map=pron.token_map,
+                intensity=b.intensity,
+                preferred_shot_id=b.shot_ids[0].upper() if b.shot_ids else None,
+                src_start=float(b.src_start),
+                src_end=float(b.src_end),
+                visual_intent=b.visual_intent,
+                broll_entity_en=b.broll_entity_en,
+                broll_query=b.broll_query,
+                visual_source=b.visual_source,
+                visual_match=b.visual_match,
+                impact_fx=b.impact_fx,
+                impact_offset_ratio=float(b.impact_offset_ratio),
+                focus_xy=tuple(b.focus_xy),  # type: ignore[arg-type]
+                callout_text=b.callout_text or "",
+                sfx_query=b.sfx_query,
+                orig_audio_mode=b.orig_audio_mode,
+                evidence_mode=b.evidence_mode,
+            )
+        )
+    return StoryPlan(
+        slug=project.slug,
+        headline_text=project.style.headline_text,
+        narrative_mode=eff_mode,
+        narrative_tone=project.style.narrative_tone,
+        preset=project.style.target_duration_preset,
+        blueprint=project.script_meta.story_blueprint,
+        beats=tuple(specs),
+        banned_shot_ids=tuple(s.upper() for s in project.source.banned_shot_ids),
+        hard_banned_shot_ids=(),
+        spoiler_shot_ids=(),
+        director_model_used=project.script_meta.director_model_used or project.style.director_model,
+    )
+
+
+def normalize_updated_beats(
+    beats: Sequence[VirallsBeat],
+    duration_sec: float,
+    *,
+    hero_beat_id: str = "",
+) -> tuple[list[VirallsBeat], str]:
+    """Chuẩn hóa [src_start, src_end], PacingGovernor (<=2 intensity=5) và hero_beat_id."""
+    dur = max(1.0, float(duration_sec or 60.0))
+    out: list[VirallsBeat] = []
+    high_cnt = 0
+    prev_freeze = False
+    for idx, b in enumerate(beats):
+        bid = str(b.id or f"b{idx + 1:02d}").strip()
+        s = max(0.0, min(dur - 0.5, float(b.src_start)))
+        e = max(s + 0.5, min(dur, float(b.src_end)))
+        inten = int(b.intensity)
+        if inten >= 5:
+            if high_cnt >= 2:
+                inten = 4
+            else:
+                high_cnt += 1
+        fx = b.impact_fx
+        if fx == "freeze_red_callout":
+            if prev_freeze:
+                fx = "slow_push_in"
+            else:
+                prev_freeze = True
+        else:
+            prev_freeze = False
+        out.append(
+            b.model_copy(
+                update={
+                    "id": bid,
+                    "src_start": round(s, 3),
+                    "src_end": round(e, 3),
+                    "intensity": inten,
+                    "impact_fx": fx,
+                }
+            )
+        )
+    ids = {b.id for b in out}
+    if hero_beat_id and hero_beat_id in ids:
+        return out, hero_beat_id
+    fallback_hero = next((b.id for b in out if b.intensity == 5), out[0].id if out else "")
+    return out, fallback_hero

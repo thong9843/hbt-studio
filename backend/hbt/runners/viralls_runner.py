@@ -39,8 +39,9 @@ def unique_viralls_slug(ws: Path, url: str, requested_slug: str | None = None) -
 def run_viralls_create(manager: JobManager, job: Job) -> None:
     """Thực thi chuỗi Ingest -> Contact Sheet -> AI Vision Director cho dự án Viralls."""
     from hbt.jobs import CANCELLED, DONE, FAILED
-    from hbt.viralls.broll import resolve_viralls_wikimedia_broll
-    from hbt.viralls.ingest import ingest_source
+    from hbt.viralls.director.ingest import ingest_source
+    from hbt.viralls.director.story_director import generate_viralls_script
+    from hbt.viralls.media.wikimedia_filter import resolve_wikimedia_for_beats
     from hbt.viralls.models import (
         DEFAULT_VIRALLS_DIRECTOR_MODEL,
         ScriptMeta,
@@ -49,7 +50,6 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
         default_narrative_mode_for_tone,
     )
     from hbt.viralls.storage import save_viralls_project, viralls_project_dir
-    from hbt.viralls.vision_director import generate_viralls_script
 
     opts: dict[str, Any] = getattr(job, "viralls_create_options", {}) or {}
     url = str(opts.get("url") or "").strip()
@@ -57,9 +57,7 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
     tone = str(opts.get("narrative_tone") or "shock_twist")
     voice_id = str(opts.get("voice_id") or "adam_bua")
     context_notes = str(opts.get("context_notes") or "").strip()
-    reference_urls = [
-        str(u).strip() for u in (opts.get("reference_urls") or []) if str(u).strip()
-    ]
+    reference_urls = [str(u).strip() for u in (opts.get("reference_urls") or []) if str(u).strip()]
     callout_reveal_mode = str(opts.get("callout_reveal_mode") or "off")
     mute_source_on_vo = bool(opts.get("mute_source_on_vo", True))
     target_duration_preset = str(opts.get("target_duration_preset") or "standard_65s")
@@ -127,11 +125,17 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
             final_wiki_credits = list(script_res.wikimedia_credits)
             if any(b.visual_source == "wikimedia_photo" for b in final_beats):
                 try:
-                    final_beats, final_wiki_credits = resolve_viralls_wikimedia_broll(
+                    subj = (
+                        script_res.story_blueprint.central_subject
+                        if script_res.story_blueprint
+                        else ""
+                    )
+                    final_beats, final_wiki_credits = resolve_wikimedia_for_beats(
                         final_beats,
                         manager.library_dir,
                         source_path=ing.source_path,
                         shots=script_res.shots or eff_source.shots,
+                        story_subject=subj,
                     )
                 except Exception as exc:
                     log.warning("Không tải được ảnh Wikimedia cho '%s': %s", job.slug, exc)
@@ -185,9 +189,7 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
                 output={
                     "slug": saved.slug,
                     "project": saved.model_dump(mode="json"),
-                    "contact_sheet": (
-                        f"/api/viralls/projects/{saved.slug}/file/contact_sheet.jpg"
-                    ),
+                    "contact_sheet": (f"/api/viralls/projects/{saved.slug}/file/contact_sheet.jpg"),
                     "used_fallback": script_res.used_fallback,
                     "fallback_reason": script_res.fallback_reason,
                 },
@@ -202,7 +204,7 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
 def run_viralls_render(manager: JobManager, job: Job) -> None:
     """Thực thi pipeline render_viralls."""
     from hbt.jobs import CANCELLED, DONE, FAILED
-    from hbt.viralls.render import render_viralls
+    from hbt.viralls.pipeline import render_viralls
     from hbt.viralls.storage import load_viralls_project, viralls_project_dir
 
     def on_progress(pct: float, stage: str, msg: str) -> None:

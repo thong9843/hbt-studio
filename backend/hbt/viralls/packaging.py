@@ -23,8 +23,8 @@ from hbt.shared.thumbnail_pro import (
     ThumbnailProResult,
     generate_thumbnail_pro,
 )
+from hbt.viralls.contracts import MediaBeatSpec, MediaPlan
 from hbt.viralls.models import VirallsBeat, VirallsProject
-from hbt.viralls.timelock import LockedBeat, TimeLockPlan
 
 logger = logging.getLogger(__name__)
 
@@ -110,11 +110,11 @@ def _extract_raw_frame(video_path: Path, t_sec: float, w: int, h: int) -> Image.
 
 def _resolve_beat_sample_window(
     video_path: Path,
-    beat: VirallsBeat | LockedBeat,
-    plan: TimeLockPlan | None,
+    beat: VirallsBeat | MediaBeatSpec,
+    plan: MediaPlan | None,
     vid_dur: float,
 ) -> tuple[float, float, float]:
-    if isinstance(beat, LockedBeat):
+    if isinstance(beat, MediaBeatSpec):
         use_timeline = (
             plan is not None
             and vid_dur > 0.0
@@ -124,12 +124,12 @@ def _resolve_beat_sample_window(
         if use_timeline:
             s, e = beat.timeline_start, beat.timeline_end
         else:
-            s, e = beat.eff_src_start, beat.eff_src_end
-        ratio = float(beat.impact_offset_ratio)
-        return s, e, ratio
+            sc0 = beat.subclips[0]
+            s, e = sc0.src_start, sc0.src_end
+        return s, e, float(beat.impact_offset_ratio)
 
     if plan is not None:
-        matched = next((lb for lb in plan.beats if lb.beat_id == beat.id), None)
+        matched = next((mb for mb in plan.beats if mb.beat_id == beat.id), None)
         if matched is not None:
             return _resolve_beat_sample_window(video_path, matched, plan, vid_dur)
     return float(beat.src_start), float(beat.src_end), float(beat.impact_offset_ratio)
@@ -137,10 +137,10 @@ def _resolve_beat_sample_window(
 
 def extract_sharpest_hero_frame(
     video_path: Path,
-    hero_beat: VirallsBeat | LockedBeat,
+    hero_beat: VirallsBeat | MediaBeatSpec,
     *,
     out_path: Path,
-    plan: TimeLockPlan | None = None,
+    plan: MediaPlan | None = None,
     num_samples: int = 7,
 ) -> tuple[Path, list[dict[str, float]]]:
     """Lấy mẫu 5–7 khung quanh điểm nhấn của `hero_beat` và lưu khung nét nhất (Laplacian)."""
@@ -335,7 +335,7 @@ def generate_viralls_thumbnails(
     video_path: Path,
     out_dir: Path,
     *,
-    plan: TimeLockPlan | None = None,
+    plan: MediaPlan | None = None,
     build_dir: Path | None = None,
     brand_dir: Path | None = None,
     all_presets: bool = False,

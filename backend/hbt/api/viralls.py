@@ -16,15 +16,16 @@ from hbt.api.deps import State
 from hbt.config import BRAND_DIR
 from hbt.shared.thumbnail_pro import VIRALLS_3X2_SIZE, generate_thumbnail_pro
 from hbt.storage import BadRequest, Conflict, NotFound, Unprocessable
-from hbt.viralls.audio_evidence import analyze_shot_audio_highlights
-from hbt.viralls.broll import resolve_viralls_wikimedia_broll
-from hbt.viralls.ingest import (
+from hbt.viralls.director.ingest import (
     _count_transcript_words,
+    analyze_shot_audio_highlights,
     attach_shot_transcripts,
     detect_shots,
     extract_source_transcript_whisper,
     scan_channel_or_search,
 )
+from hbt.viralls.director.story_director import generate_viralls_script, normalize_updated_beats
+from hbt.viralls.media.wikimedia_filter import resolve_wikimedia_for_beats
 from hbt.viralls.models import (
     DEFAULT_VIRALLS_DIRECTOR_MODEL,
     CalloutRevealMode,
@@ -54,7 +55,6 @@ from hbt.viralls.storage import (
     save_viralls_project,
     viralls_project_dir,
 )
-from hbt.viralls.vision_director import generate_viralls_script, sanitize_viralls_beats
 
 router = APIRouter(prefix="/viralls", tags=["viralls"])
 
@@ -301,17 +301,10 @@ def update_viralls_project(slug: str, body: VirallsUpdateBody, state: State) -> 
             if next_source.duration_sec > 0.0
             else max((b.src_end for b in body.beats), default=10.0)
         )
-        sanitized_beats, resolved_hero = sanitize_viralls_beats(
+        sanitized_beats, resolved_hero = normalize_updated_beats(
             body.beats,
             ref_dur,
             hero_beat_id=next_thumb.hero_beat_id,
-            source_has_speech=next_source.source_has_speech,
-            mute_source_on_vo=next_style.mute_source_on_vo,
-            callout_reveal_mode=next_style.callout_reveal_mode,
-            target_duration_preset=next_style.target_duration_preset,
-            shots=next_source.shots,
-            banned_shot_ids=next_source.banned_shot_ids,
-            original_duration_sec=next_source.original_duration_sec,
         )
         next_beats = sanitized_beats
         if resolved_hero and next_thumb.hero_beat_id != resolved_hero:
@@ -414,11 +407,13 @@ def regenerate_viralls_script(
     final_wiki_credits = list(script_res.wikimedia_credits)
     if any(b.visual_source == "wikimedia_photo" for b in final_beats):
         try:
-            final_beats, final_wiki_credits = resolve_viralls_wikimedia_broll(
+            subj = script_res.story_blueprint.central_subject if script_res.story_blueprint else ""
+            final_beats, final_wiki_credits = resolve_wikimedia_for_beats(
                 final_beats,
                 state.settings.library_dir,
                 source_path=src_video,
                 shots=script_res.shots or next_source.shots,
+                story_subject=subj,
             )
         except Exception:
             pass
