@@ -10,11 +10,13 @@ from PIL import Image, ImageDraw
 from hbt.config import BRAND_DIR
 from hbt.shared.thumbnail_pro import (
     COVER_9X16_SIZE,
+    RED_SPOTLIGHT_MIN_LABEL_GAP_PX,
     SAFE_BRAND_Y_MAX,
     SAFE_BRAND_Y_MIN,
     SAFE_TEXT_Y_MAX,
     SAFE_TEXT_Y_MIN,
     THUMBNAIL_PRESETS,
+    VIRALLS_3X2_SIZE,
     YOUTUBE_3X2_SIZE,
     build_presets_comparison_grid,
     focal_smart_crop,
@@ -95,3 +97,28 @@ def test_all_three_thumbnail_presets_safe_zone_and_outputs(tmp_path: Path) -> No
     with Image.open(grid_out) as g:
         assert g.width > 1500
         assert g.height > 1200
+
+
+def test_red_spotlight_3x2_extreme_top_focus_clears_label_and_hook_text(tmp_path: Path) -> None:
+    p1 = _make_subject_image(tmp_path / "p1.png", size=(1080, 1920))
+    for sz in (YOUTUBE_3X2_SIZE, VIRALLS_3X2_SIZE):
+        out_dir = tmp_path / f"sz_{sz[0]}x{sz[1]}"
+        res = generate_thumbnail_pro(
+            p1,
+            out_dir,
+            hook_text="SỰ THẬT CÂY ĐÁNH RĂNG",
+            preset="red_spotlight",
+            series="HAY BIẾT TUỐT",
+            brand_dir=BRAND_DIR,
+            focus_xy=(0.5, 0.08),
+            size_3x2=sz,
+        )
+        with Image.open(res.youtube_3x2) as im3:
+            assert im3.size == sz
+        assert res.circle_bbox_3x2 is not None
+        assert res.label_bbox_3x2 is not None
+        assert res.text_bbox_3x2 is not None
+        assert res.label_gap_px_3x2 is not None
+        assert res.label_gap_px_3x2 >= RED_SPOTLIGHT_MIN_LABEL_GAP_PX
+        assert res.circle_bbox_3x2[1] >= res.label_bbox_3x2[3] + RED_SPOTLIGHT_MIN_LABEL_GAP_PX
+        assert res.circle_bbox_3x2[3] <= res.text_bbox_3x2[1]

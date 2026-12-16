@@ -1,0 +1,50 @@
+[
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])twin[- ]turbo(?![A-Za-z0-9À-ỹ])", "spoken": "tuốc bô kép" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])liberty\\s+walk(?![A-Za-z0-9À-ỹ])", "spoken": "li bơ ti guốc" },
+  {
+    "pattern": "(?<![A-Za-z0-9À-ỹ])la\\s+voiture\\s+noire(?![A-Za-z0-9À-ỹ])",
+    "spoken": "la voa tua noa"
+  },
+  {
+    "pattern": "(?<![A-Za-z0-9À-ỹ])top\\s+speed\\s+key(?![A-Za-z0-9À-ỹ])",
+    "spoken": "tóp xơ pít ki"
+  },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])aston\\s+martin(?![A-Za-z0-9À-ỹ])", "spoken": "át tơn mác tin" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])volkswagen(?![A-Za-z0-9À-ỹ])", "spoken": "vôn xơ va ghen" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])n[üu]rburgring(?![A-Za-z0-9À-ỹ])", "spoken": "nua bớc rinh" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])koenigsegg(?![A-Za-z0-9À-ỹ])", "spoken": "cơ ních zếch" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])lamborghini(?![A-Za-z0-9À-ỹ])", "spoken": "lam bô ghi ni" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])ferruccio(?![A-Za-z0-9À-ỹ])", "spoken": "phê ru chi ô" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])maranello(?![A-Za-z0-9À-ỹ])", "spoken": "ma ra ne lô" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])tourbillon(?![A-Za-z0-9À-ỹ])", "spoken": "tua bi ông" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])hypercar(?![A-Za-z0-9À-ỹ])", "spoken": "hai pơ ca" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])supercar(?![A-Za-z0-9À-ỹ])", "spoken": "siêu xe" },
+  {
+    "pattern": "(?<![A-Za-z0-9À-ỹ])250\\s+gt(?![A-Za-z0-9À-ỹ])",
+    "spoken": "hai trăm năm mươi gờ tê"
+  },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])gt-?r(?![A-Za-z0-9À-ỹ])", "spoken": "gờ tê e rờ" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])w-?16(?![A-Za-z0-9À-ỹ])", "spoken": "vê kép mười sáu" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])ferrari(?![A-Za-z0-9À-ỹ])", "spoken": "phê ra-ri" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])bugatti(?![A-Za-z0-9À-ỹ])", "spoken": "bu ga ti" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])mistral(?![A-Za-z0-9À-ỹ])", "spoken": "mít tờ ran" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])chiron(?![A-Za-z0-9À-ỹ])", "spoken": "si rông" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])veyron(?![A-Za-z0-9À-ỹ])", "spoken": "vây rông" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])miswak(?![A-Za-z0-9À-ỹ])", "spoken": "mít goắc" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])enzo(?![A-Za-z0-9À-ỹ])", "spoken": "en zô" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])rimac(?![A-Za-z0-9À-ỹ])", "spoken": "ri mắc" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])motorex(?![A-Za-z0-9À-ỹ])", "spoken": "mô tô rếch" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])nissan(?![A-Za-z0-9À-ỹ])", "spoken": "nít san" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])skyline(?![A-Za-z0-9À-ỹ])", "spoken": "xì cai lai" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])scandal(?![A-Za-z0-9À-ỹ])", "spoken": "xì ken đồ" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])porsche(?![A-Za-z0-9À-ỹ])", "spoken": "pót sơ" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])mclaren(?![A-Za-z0-9À-ỹ])", "spoken": "mắc la ren" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])godzilla(?![A-Za-z0-9À-ỹ])", "spoken": "gót di la" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])toyota(?![A-Za-z0-9À-ỹ])", "spoken": "tô yô ta" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])honda(?![A-Za-z0-9À-ỹ])", "spoken": "hon đa" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])turbo(?![A-Za-z0-9À-ỹ])", "spoken": "tuốc bô" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])piston(?![A-Za-z0-9À-ỹ])", "spoken": "pít tông" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])drift(?![A-Za-z0-9À-ỹ])", "spoken": "đờ ríp" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])dyno(?![A-Za-z0-9À-ỹ])", "spoken": "đai nô" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])jdm(?![A-Za-z0-9À-ỹ])", "spoken": "di đi em" }
+]

@@ -60,8 +60,8 @@ def resolve_meme_cutin_duration(library_dir: Path | None, meme_id: str | None) -
         return 0.0
     if library_dir is not None:
         try:
-            from hbt.chatting.stickers import get_meme_metadata
             from hbt.postv.memes import resolve_meme_file
+            from hbt.shared.media_library import get_meme_metadata
 
             resolved = resolve_meme_file(library_dir, meme_id)
             lookup_key = resolved.name if resolved is not None else meme_id

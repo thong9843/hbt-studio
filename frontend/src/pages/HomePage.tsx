@@ -36,13 +36,15 @@ import { readiness } from '../utils/readiness';
 const RECENT = 4;
 const TONE = { final: 'red', preview: 'yel', none: 'neutral', broken: 'danger' } as const;
 
-const ENGINE_LABELS: Record<'all' | 'core' | 'postv' | 'chatting' | 'stickv', string> = {
-  all: 'Tất cả',
-  core: 'HBT Core',
-  postv: 'PostV',
-  chatting: 'Chatting',
-  stickv: 'StickV',
-};
+const ENGINE_LABELS: Record<'all' | 'core' | 'postv' | 'chatting' | 'stickv' | 'viralls', string> =
+  {
+    all: 'Tất cả',
+    core: 'HBT Core',
+    postv: 'PostV',
+    chatting: 'Chatting',
+    stickv: 'StickV',
+    viralls: 'Viralls',
+  };
 
 function Dot({ on, label }: { on: boolean; label: string }) {
   const t = vi.home.dot;
@@ -225,7 +227,7 @@ export function HomePage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [deleting, setDeleting] = useState<ProjectSummary | null>(null);
   const [engineFilter, setEngineFilter] = useState<
-    'all' | 'core' | 'postv' | 'chatting' | 'stickv'
+    'all' | 'core' | 'postv' | 'chatting' | 'stickv' | 'viralls'
   >('all');
   const [activeRender, setActiveRender] = useState<UnifiedRenderItem | null>(null);
   const [deletingRender, setDeletingRender] = useState<UnifiedRenderItem | null>(null);
@@ -395,7 +397,7 @@ export function HomePage() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-title font-extrabold text-text">Video đã xuất gần đây</h2>
           <div className="flex flex-wrap items-center gap-1.5">
-            {(['all', 'core', 'postv', 'chatting', 'stickv'] as const).map((eng) => {
+            {(['all', 'core', 'postv', 'chatting', 'stickv', 'viralls'] as const).map((eng) => {
               const active = engineFilter === eng;
               return (
                 <button

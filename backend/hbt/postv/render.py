@@ -196,8 +196,8 @@ def _resolve_postv_meme_file(library_dir: Path | None, meme_id: str | None) -> P
     """Phân giải `meme_id` (clip phông xanh `.mp4/.mov/.webm` hoặc ảnh/GIF tĩnh)."""
     if not meme_id or not str(meme_id).strip() or library_dir is None:
         return None
-    from hbt.chatting.stickers import resolve_meme_or_sticker_path
     from hbt.postv.memes import resolve_meme_file
+    from hbt.shared.media_library import resolve_meme_or_sticker_path
 
     found = resolve_meme_file(library_dir, meme_id)
     if found is not None and found.is_file():
@@ -211,8 +211,8 @@ def _resolve_segment_memes(
     library_dir: Path | None,
 ) -> tuple[dict[int, tuple[Path, float, float, str, bool]], dict[int, float]]:
     """Ánh xạ mọi đoạn có lời (`seg.voice`) hoặc media đính kèm và gắn `meme_id` hợp lệ."""
-    from hbt.chatting.stickers import get_meme_metadata
     from hbt.postv.timeline import resolve_meme_cutin_duration
+    from hbt.shared.media_library import get_meme_metadata
 
     resolved_memes: dict[int, tuple[Path, float, float, str, bool]] = {}
     meme_durations: dict[int, float] = {}
@@ -701,11 +701,11 @@ def _render_postv(
     if total >= LONG_SECONDS:
         warn(f"Video dài {total:.0f} s, nên dưới {LONG_SECONDS:.0f} s (3 phút)")
 
-    from hbt.chatting.stickers import extract_meme_audio
     from hbt.postv.timeline import (
         pad_voice_wav_for_memes,
         plan_meme_cutin_and_card_starts,
     )
+    from hbt.shared.media_library import extract_meme_audio
 
     resolved_memes, meme_durations = _resolve_segment_memes(segs, project, library_dir)
 

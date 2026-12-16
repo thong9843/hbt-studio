@@ -12,6 +12,7 @@ Hỗ trợ 3 preset bảng màu Hay Biết Tuốt (#D9232E, #FACC15, #FFFFFF, #0
 
 from __future__ import annotations
 
+import math
 import os
 import unicodedata
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ DEFAULT_THUMBNAIL_PRESET: ThumbnailPreset = "editorial_hook"
 
 COVER_9X16_SIZE: tuple[int, int] = (1080, 1920)
 YOUTUBE_3X2_SIZE: tuple[int, int] = (1080, 720)
+VIRALLS_3X2_SIZE: tuple[int, int] = (1500, 1000)
+RED_SPOTLIGHT_MIN_LABEL_GAP_PX = 18
 
 SAFE_TEXT_Y_MIN = 580
 SAFE_TEXT_Y_MAX = 1360
@@ -59,6 +62,10 @@ class ThumbnailProResult:
     hook_text: str
     text_bbox_9x16: tuple[int, int, int, int]
     brand_bbox_9x16: tuple[int, int, int, int]
+    circle_bbox_3x2: tuple[int, int, int, int] | None = None
+    label_bbox_3x2: tuple[int, int, int, int] | None = None
+    text_bbox_3x2: tuple[int, int, int, int] | None = None
+    label_gap_px_3x2: int | None = None
 
 
 def normalize_thumbnail_preset(preset: str | None) -> ThumbnailPreset:
@@ -109,14 +116,24 @@ def _compute_focal_center(img: Image.Image) -> tuple[float, float]:
         small.close()
 
 
-def focal_smart_crop(img: Image.Image, target_size: tuple[int, int]) -> Image.Image:
-    """Cắt ảnh theo điểm trọng tâm (ưu tiên vùng trên-giữa, giữ chủ thể) và resize LANCZOS."""
+def _focal_smart_crop_mapped(
+    img: Image.Image,
+    target_size: tuple[int, int],
+    *,
+    focus_xy: tuple[float, float] | None = None,
+) -> tuple[Image.Image, tuple[float, float] | None]:
+    """Cắt ảnh theo điểm trọng tâm (hoặc `focus_xy` tường minh) và quy đổi tọa độ sau cắt."""
     tw, th = target_size
     sw, sh = img.size
     if sw <= 0 or sh <= 0:
-        return Image.new("RGB", target_size, COLOR_INK)
+        return Image.new("RGB", target_size, COLOR_INK), focus_xy
 
-    cx, cy = _compute_focal_center(img)
+    if focus_xy is not None:
+        cx = max(0.05, min(0.95, float(focus_xy[0])))
+        cy = max(0.05, min(0.95, float(focus_xy[1])))
+    else:
+        cx, cy = _compute_focal_center(img)
+
     target_ar = tw / max(1, th)
     src_ar = sw / max(1, sh)
 
@@ -129,15 +146,29 @@ def focal_smart_crop(img: Image.Image, target_size: tuple[int, int]) -> Image.Im
     else:
         crop_w = sw
         crop_h = max(1, int(round(sw / target_ar)))
-        top = int(round(cy * sh - crop_h * 0.42))
+        anchor_ratio = 0.50 if focus_xy is not None else 0.42
+        top = int(round(cy * sh - crop_h * anchor_ratio))
         top = max(0, min(sh - crop_h, top))
         left = 0
 
     cropped = img.crop((left, top, left + crop_w, top + crop_h))
     try:
-        return cropped.resize((tw, th), Image.Resampling.LANCZOS)
+        resized = cropped.resize((tw, th), Image.Resampling.LANCZOS)
     finally:
         cropped.close()
+
+    mapped_focus: tuple[float, float] | None = None
+    if focus_xy is not None:
+        mx = max(0.05, min(0.95, (float(focus_xy[0]) * sw - left) / max(1, crop_w)))
+        my = max(0.05, min(0.95, (float(focus_xy[1]) * sh - top) / max(1, crop_h)))
+        mapped_focus = (round(mx, 4), round(my, 4))
+    return resized, mapped_focus
+
+
+def focal_smart_crop(img: Image.Image, target_size: tuple[int, int]) -> Image.Image:
+    """Cắt ảnh theo điểm trọng tâm (ưu tiên vùng trên-giữa, giữ chủ thể) và resize LANCZOS."""
+    cropped, _ = _focal_smart_crop_mapped(img, target_size)
+    return cropped
 
 
 def _split_balanced_lines(text: str, max_lines: int = 2) -> list[str]:
@@ -447,9 +478,12 @@ def _render_editorial_hook(
     hook_text: str,
     series: str,
     brand_dir: Path | None,
+    *,
+    focus_xy: tuple[float, float] | None = None,
 ) -> tuple[Image.Image, tuple[int, int, int, int], tuple[int, int, int, int]]:
-    is_vertical = target_size[1] > target_size[0]
-    cropped = focal_smart_crop(primary, target_size)
+    w, h = target_size
+    is_vertical = h > w
+    cropped, _ = _focal_smart_crop_mapped(primary, target_size, focus_xy=focus_xy)
     try:
         canvas = _apply_vignette(cropped, darkness=0.58)
     finally:
@@ -466,10 +500,30 @@ def _render_editorial_hook(
         logo_box = _paste_brand_logo(canvas, brand_dir, y_top=1440, max_w=220, max_h=120)
         return canvas, text_box, _merge_bboxes([pill_box, logo_box])
 
-    pill_box = _draw_series_pill(canvas, series, y_top=36, max_w=640, font_size=26)
-    lines, fsize, stroke = layout_hook_lines(hook_text, max_width=920, max_height=380, max_size=102)
-    text_box = _draw_hook_text_block(canvas, lines, fsize, stroke, center_y=390, accent_bar=True)
-    logo_box = _paste_brand_logo(canvas, brand_dir, y_top=608, max_w=160, max_h=78)
+    s = w / 1080.0
+    pill_box = _draw_series_pill(
+        canvas,
+        series,
+        y_top=int(round(36 * s)),
+        max_w=int(round(640 * s)),
+        font_size=max(20, int(round(26 * s))),
+    )
+    lines, fsize, stroke = layout_hook_lines(
+        hook_text,
+        max_width=int(round(920 * s)),
+        max_height=int(round(380 * s)),
+        max_size=int(round(102 * s)),
+    )
+    text_box = _draw_hook_text_block(
+        canvas, lines, fsize, stroke, center_y=int(round(h * 0.54)), accent_bar=True
+    )
+    logo_box = _paste_brand_logo(
+        canvas,
+        brand_dir,
+        y_top=int(round(h - 112 * s)),
+        max_w=int(round(160 * s)),
+        max_h=int(round(78 * s)),
+    )
     return canvas, text_box, _merge_bboxes([pill_box, logo_box])
 
 
@@ -479,46 +533,26 @@ def _render_red_spotlight(
     hook_text: str,
     series: str,
     brand_dir: Path | None,
-) -> tuple[Image.Image, tuple[int, int, int, int], tuple[int, int, int, int]]:
-    is_vertical = target_size[1] > target_size[0]
-    cropped = focal_smart_crop(primary, target_size)
+    *,
+    focus_xy: tuple[float, float] | None = None,
+) -> tuple[
+    Image.Image,
+    tuple[int, int, int, int],
+    tuple[int, int, int, int],
+    tuple[int, int, int, int],
+    tuple[int, int, int, int] | None,
+    int,
+]:
+    w, h = target_size
+    is_vertical = h > w
+    s = w / 1080.0
+    cropped, mapped_focus = _focal_smart_crop_mapped(primary, target_size, focus_xy=focus_xy)
     try:
         canvas = _apply_vignette(cropped, darkness=0.44)
     finally:
         cropped.close()
 
-    w, h = canvas.size
-    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    try:
-        d = ImageDraw.Draw(overlay)
-        ring_cx = w // 2
-        ring_cy = int(round(h * (0.35 if is_vertical else 0.36)))
-        radius = int(round(min(w, h) * (0.23 if is_vertical else 0.28)))
-        d.ellipse(
-            (
-                ring_cx - radius - 14,
-                ring_cy - radius - 14,
-                ring_cx + radius + 14,
-                ring_cy + radius + 14,
-            ),
-            outline=(*COLOR_YELLOW, 220),
-            width=4,
-        )
-        d.ellipse(
-            (ring_cx - radius, ring_cy - radius, ring_cx + radius, ring_cy + radius),
-            outline=(*COLOR_RED, 255),
-            width=12,
-        )
-        rgba = canvas.convert("RGBA")
-        try:
-            merged = Image.alpha_composite(rgba, overlay)
-            canvas.paste(merged.convert("RGB"))
-            merged.close()
-        finally:
-            rgba.close()
-    finally:
-        overlay.close()
-
+    # 1. Vẽ trước nhãn trên + khối Hook dưới để đo AABB thật, bảo đảm vòng đỏ không bao giờ chạm chữ
     if is_vertical:
         pill_box = _draw_series_pill(canvas, series, y_top=260, max_w=760, font_size=32)
         lines, fsize, stroke = layout_hook_lines(
@@ -529,26 +563,133 @@ def _render_red_spotlight(
             lines,
             fsize,
             stroke,
-            center_y=1140,
+            center_y=1180,
             card_bg=(*COLOR_INK, 232),
             card_border=(*COLOR_RED, 255),
         )
         logo_box = _paste_brand_logo(canvas, brand_dir, y_top=1445, max_w=210, max_h=115)
-        return canvas, text_box, _merge_bboxes([pill_box, logo_box])
+    else:
+        pill_box = _draw_series_pill(
+            canvas,
+            series,
+            y_top=int(round(24 * s)),
+            max_w=int(round(620 * s)),
+            font_size=max(18, int(round(24 * s))),
+        )
+        lines, fsize, stroke = layout_hook_lines(
+            hook_text,
+            max_width=int(round(860 * s)),
+            max_height=int(round(175 * s)),
+            max_size=int(round(76 * s)),
+        )
+        text_box = _draw_hook_text_block(
+            canvas,
+            lines,
+            fsize,
+            stroke,
+            center_y=int(round(h * 0.72)),
+            card_bg=(*COLOR_INK, 232),
+            card_border=(*COLOR_RED, 255),
+        )
+        logo_y = max(text_box[3] + int(round(10 * s)), h - int(round(78 * s)))
+        logo_box = _paste_brand_logo(
+            canvas,
+            brand_dir,
+            y_top=min(logo_y, h - int(round(52 * s))),
+            max_w=int(round(145 * s)),
+            max_h=int(round(60 * s)),
+        )
 
-    pill_box = _draw_series_pill(canvas, series, y_top=32, max_w=620, font_size=24)
-    lines, fsize, stroke = layout_hook_lines(hook_text, max_width=860, max_height=220, max_size=82)
-    text_box = _draw_hook_text_block(
-        canvas,
-        lines,
-        fsize,
-        stroke,
-        center_y=470,
-        card_bg=(*COLOR_INK, 232),
-        card_border=(*COLOR_RED, 255),
+    # 2. Tính khoảng đệm an toàn tuyệt đối giữa đáy nhãn trên & đỉnh khối Hook dưới
+    min_gap_px = max(RED_SPOTLIGHT_MIN_LABEL_GAP_PX, int(round(22 * s)))
+    label_bottom_y = pill_box[3] if pill_box is not None else int(round(24 * s))
+    avail_top = label_bottom_y + min_gap_px
+    avail_bot = text_box[1] - min_gap_px
+    if avail_bot - avail_top < 64:
+        avail_top = label_bottom_y + RED_SPOTLIGHT_MIN_LABEL_GAP_PX
+        avail_bot = max(avail_top + 64, text_box[1] - 12)
+
+    halo_pad = max(8, int(round(14 * s)))
+    outer_stroke = max(3, int(round(4 * s)))
+    inner_stroke = max(6, int(round(11 * s)))
+    max_total_r = max(28, (avail_bot - avail_top) // 2 - 2)
+    desired_r = int(round(min(w, h) * (0.22 if is_vertical else 0.16)))
+    radius = max(18, min(desired_r, max_total_r - halo_pad - outer_stroke))
+    total_r = radius + halo_pad + outer_stroke
+
+    margin_x = max(24, int(round(60 * s)))
+    if mapped_focus is not None:
+        raw_cx = int(round(mapped_focus[0] * w))
+        raw_cy = int(round(mapped_focus[1] * h))
+    else:
+        raw_cx = w // 2
+        raw_cy = (avail_top + avail_bot) // 2
+
+    ring_cx = max(margin_x + total_r, min(w - margin_x - total_r, raw_cx))
+    ring_cy = max(avail_top + total_r, min(avail_bot - total_r, raw_cy))
+
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    try:
+        d = ImageDraw.Draw(overlay)
+        d.ellipse(
+            (
+                ring_cx - radius - halo_pad,
+                ring_cy - radius - halo_pad,
+                ring_cx + radius + halo_pad,
+                ring_cy + radius + halo_pad,
+            ),
+            outline=(*COLOR_YELLOW, 225),
+            width=outer_stroke,
+        )
+        d.ellipse(
+            (ring_cx - radius, ring_cy - radius, ring_cx + radius, ring_cy + radius),
+            outline=(*COLOR_RED, 255),
+            width=inner_stroke,
+        )
+        # Vẽ mũi tên chỉ vào vòng tròn khi có focus_xy tường minh (trong avail_top..avail_bot)
+        if mapped_focus is not None:
+            from_left = ring_cx >= w // 2
+            tip_x = (
+                ring_cx - total_r - int(round(8 * s))
+                if from_left
+                else ring_cx + total_r + int(round(8 * s))
+            )
+            tail_x = tip_x - int(round(110 * s)) if from_left else tip_x + int(round(110 * s))
+            tail_x = max(margin_x, min(w - margin_x, tail_x))
+            tip_y = ring_cy
+            tail_y = max(avail_top + 12, min(avail_bot - 12, ring_cy - int(round(26 * s))))
+            d.line([(tail_x, tail_y), (tip_x, tip_y)], fill=(*COLOR_RED, 255), width=inner_stroke)
+            ang = math.atan2(tip_y - tail_y, tip_x - tail_x)
+            hlen = max(14, int(round(26 * s)))
+            p1 = (tip_x - hlen * math.cos(ang - 0.50), tip_y - hlen * math.sin(ang - 0.50))
+            p2 = (tip_x - hlen * math.cos(ang + 0.50), tip_y - hlen * math.sin(ang + 0.50))
+            d.polygon([(tip_x, tip_y), p1, p2], fill=(*COLOR_RED, 255))
+
+        rgba = canvas.convert("RGBA")
+        try:
+            merged = Image.alpha_composite(rgba, overlay)
+            canvas.paste(merged.convert("RGB"))
+            merged.close()
+        finally:
+            rgba.close()
+    finally:
+        overlay.close()
+
+    circle_bbox = (
+        ring_cx - total_r,
+        ring_cy - total_r,
+        ring_cx + total_r,
+        ring_cy + total_r,
     )
-    logo_box = _paste_brand_logo(canvas, brand_dir, y_top=618, max_w=150, max_h=72)
-    return canvas, text_box, _merge_bboxes([pill_box, logo_box])
+    label_gap_px = circle_bbox[1] - label_bottom_y
+    return (
+        canvas,
+        text_box,
+        _merge_bboxes([pill_box, logo_box]),
+        circle_bbox,
+        pill_box,
+        label_gap_px,
+    )
 
 
 def _render_split_contrast(
@@ -558,13 +699,15 @@ def _render_split_contrast(
     hook_text: str,
     series: str,
     brand_dir: Path | None,
+    *,
+    focus_xy: tuple[float, float] | None = None,
 ) -> tuple[Image.Image, tuple[int, int, int, int], tuple[int, int, int, int]]:
     w, h = target_size
     is_vertical = h > w
 
-    left_crop = focal_smart_crop(primary, target_size)
+    left_crop, _ = _focal_smart_crop_mapped(primary, target_size, focus_xy=focus_xy)
     if secondary is not None:
-        right_crop = focal_smart_crop(secondary, target_size)
+        right_crop, _ = _focal_smart_crop_mapped(secondary, target_size)
     else:
         enh = ImageEnhance.Contrast(left_crop)
         contrasted = enh.enhance(1.35)
@@ -583,7 +726,7 @@ def _render_split_contrast(
                 md.polygon([(0, split_y + skew), (w, split_y - skew), (w, h), (0, h)], fill=255)
             else:
                 split_x = int(round(w * 0.50))
-                skew = 70
+                skew = int(round(70 * (w / 1080.0)))
                 md.polygon([(split_x + skew, 0), (w, 0), (w, h), (split_x - skew, h)], fill=255)
             composed = Image.composite(right_crop, left_crop, mask)
         finally:
@@ -608,7 +751,7 @@ def _render_split_contrast(
             d.line([(0, split_y + skew), (w, split_y - skew)], fill=(*COLOR_RED, 255), width=6)
         else:
             split_x = int(round(w * 0.50))
-            skew = 70
+            skew = int(round(70 * (w / 1080.0)))
             d.line([(split_x + skew, 0), (split_x - skew, h)], fill=(*COLOR_YELLOW, 255), width=14)
             d.line([(split_x + skew, 0), (split_x - skew, h)], fill=(*COLOR_RED, 255), width=6)
         rgba = canvas.convert("RGBA")
@@ -638,18 +781,36 @@ def _render_split_contrast(
         logo_box = _paste_brand_logo(canvas, brand_dir, y_top=1445, max_w=210, max_h=115)
         return canvas, text_box, _merge_bboxes([pill_box, logo_box])
 
-    pill_box = _draw_series_pill(canvas, series, y_top=32, max_w=620, font_size=24)
-    lines, fsize, stroke = layout_hook_lines(hook_text, max_width=860, max_height=250, max_size=84)
+    s = w / 1080.0
+    pill_box = _draw_series_pill(
+        canvas,
+        series,
+        y_top=int(round(32 * s)),
+        max_w=int(round(620 * s)),
+        font_size=max(18, int(round(24 * s))),
+    )
+    lines, fsize, stroke = layout_hook_lines(
+        hook_text,
+        max_width=int(round(860 * s)),
+        max_height=int(round(250 * s)),
+        max_size=int(round(84 * s)),
+    )
     text_box = _draw_hook_text_block(
         canvas,
         lines,
         fsize,
         stroke,
-        center_y=390,
+        center_y=int(round(h * 0.54)),
         card_bg=(*COLOR_INK, 236),
         card_border=(*COLOR_YELLOW, 255),
     )
-    logo_box = _paste_brand_logo(canvas, brand_dir, y_top=618, max_w=150, max_h=72)
+    logo_box = _paste_brand_logo(
+        canvas,
+        brand_dir,
+        y_top=int(round(h - 102 * s)),
+        max_w=int(round(150 * s)),
+        max_h=int(round(72 * s)),
+    )
     return canvas, text_box, _merge_bboxes([pill_box, logo_box])
 
 
@@ -674,12 +835,19 @@ def generate_thumbnail_pro(
     series: str = "Hay Biết Tuốt",
     secondary_image: Path | None = None,
     brand_dir: Path | None = None,
+    focus_xy: tuple[float, float] | None = None,
+    size_3x2: tuple[int, int] = YOUTUBE_3X2_SIZE,
 ) -> ThumbnailProResult:
-    """Dựng đồng thời `cover_9x16.jpg` (1080x1920) & `youtube_3x2.jpg` (1080x720) theo preset."""
+    """Dựng đồng thời `cover_9x16.jpg` (1080x1920) & `youtube_3x2.jpg` (1080x720 / 1500x1000)."""
     chosen_preset = normalize_thumbnail_preset(preset)
     clean_hook = unicodedata.normalize("NFC", " ".join((hook_text or "").split())).strip()
     if not clean_hook:
         clean_hook = "Sự thật ít người biết"
+
+    circle_3x2: tuple[int, int, int, int] | None = None
+    label_3x2: tuple[int, int, int, int] | None = None
+    txt_3x2: tuple[int, int, int, int] | None = None
+    gap_3x2: int | None = None
 
     with Image.open(primary_image) as raw_primary:
         primary_rgb = raw_primary.convert("RGB")
@@ -692,25 +860,57 @@ def generate_thumbnail_pro(
                 sec_rgb = None
         try:
             if chosen_preset == "red_spotlight":
-                img_9x16, txt_9x16, brand_9x16 = _render_red_spotlight(
-                    primary_rgb, COVER_9X16_SIZE, clean_hook, series, brand_dir
+                img_9x16, txt_9x16, brand_9x16, _, _, _ = _render_red_spotlight(
+                    primary_rgb,
+                    COVER_9X16_SIZE,
+                    clean_hook,
+                    series,
+                    brand_dir,
+                    focus_xy=focus_xy,
                 )
-                img_3x2, _, _ = _render_red_spotlight(
-                    primary_rgb, YOUTUBE_3X2_SIZE, clean_hook, series, brand_dir
+                img_3x2, txt_3x2, _, circle_3x2, label_3x2, gap_3x2 = _render_red_spotlight(
+                    primary_rgb,
+                    size_3x2,
+                    clean_hook,
+                    series,
+                    brand_dir,
+                    focus_xy=focus_xy,
                 )
             elif chosen_preset == "split_contrast":
                 img_9x16, txt_9x16, brand_9x16 = _render_split_contrast(
-                    primary_rgb, sec_rgb, COVER_9X16_SIZE, clean_hook, series, brand_dir
+                    primary_rgb,
+                    sec_rgb,
+                    COVER_9X16_SIZE,
+                    clean_hook,
+                    series,
+                    brand_dir,
+                    focus_xy=focus_xy,
                 )
-                img_3x2, _, _ = _render_split_contrast(
-                    primary_rgb, sec_rgb, YOUTUBE_3X2_SIZE, clean_hook, series, brand_dir
+                img_3x2, txt_3x2, _ = _render_split_contrast(
+                    primary_rgb,
+                    sec_rgb,
+                    size_3x2,
+                    clean_hook,
+                    series,
+                    brand_dir,
+                    focus_xy=focus_xy,
                 )
             else:
                 img_9x16, txt_9x16, brand_9x16 = _render_editorial_hook(
-                    primary_rgb, COVER_9X16_SIZE, clean_hook, series, brand_dir
+                    primary_rgb,
+                    COVER_9X16_SIZE,
+                    clean_hook,
+                    series,
+                    brand_dir,
+                    focus_xy=focus_xy,
                 )
-                img_3x2, _, _ = _render_editorial_hook(
-                    primary_rgb, YOUTUBE_3X2_SIZE, clean_hook, series, brand_dir
+                img_3x2, txt_3x2, _ = _render_editorial_hook(
+                    primary_rgb,
+                    size_3x2,
+                    clean_hook,
+                    series,
+                    brand_dir,
+                    focus_xy=focus_xy,
                 )
 
             cover_path = Path(out_dir) / "cover_9x16.jpg"
@@ -729,6 +929,10 @@ def generate_thumbnail_pro(
                 hook_text=clean_hook,
                 text_bbox_9x16=txt_9x16,
                 brand_bbox_9x16=brand_9x16,
+                circle_bbox_3x2=circle_3x2,
+                label_bbox_3x2=label_3x2,
+                text_bbox_3x2=txt_3x2,
+                label_gap_px_3x2=gap_3x2,
             )
         finally:
             if sec_rgb is not None:
