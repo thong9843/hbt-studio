@@ -12,8 +12,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from hbt.pipeline.ffutil import run_ffmpeg
-from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP
+from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, run_ffmpeg
 
 DEFAULT_SAMPLE_RATE = 24000
 

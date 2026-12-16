@@ -12,16 +12,17 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import shutil
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from hbt.core.models import HbtCoreSegment, SegmentVoiceTiming
 from hbt.pipeline.text import RAW_TOKEN_RE, TOKEN_RE
-from hbt.postv.voice import DEFAULT_NARRATOR as DEFAULT_VOICE
-from hbt.postv.voice import SynthItem, VoiceProvider
 from hbt.shared.audio_utils import write_fallback_speech_wav_atomic
+from hbt.shared.tts import DEFAULT_NARRATOR as DEFAULT_VOICE
+from hbt.shared.tts import SynthItem, VoiceProvider
 from hbt.shared.tts_client import resolve_voice_id as _resolve_voice_id
 
 logger = logging.getLogger(__name__)
@@ -395,3 +396,19 @@ def synthesize_core_segments(
 
     tmp_wav.replace(combined_wav)
     return combined_wav, timings
+
+
+def sync_wavs_to_audio_folder(
+    timings_paths: Sequence[tuple[int, Path]],
+    project_dir: Path,
+) -> list[Path]:
+    """Sao chép các file giọng phân đoạn vào `project_dir/audio/segment_X.wav`."""
+    audio_dir = Path(project_dir) / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    out: list[Path] = []
+    for seg_id, src in timings_paths:
+        dest = audio_dir / f"segment_{seg_id}.wav"
+        if src.is_file() and src.resolve() != dest.resolve():
+            shutil.copy2(src, dest)
+        out.append(dest)
+    return out

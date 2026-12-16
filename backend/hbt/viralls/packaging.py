@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -14,8 +13,7 @@ import numpy as np
 from PIL import Image
 
 from hbt.config import BRAND_DIR
-from hbt.pipeline.ffutil import ffmpeg_exe
-from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS, probe_media_info
+from hbt.shared.ffmpeg_utils import extract_frame_rgb, probe_media_info
 from hbt.shared.publish_kit import build_publish_kit, write_publish_kit
 from hbt.shared.thumbnail_pro import (
     THUMBNAIL_PRESETS,
@@ -76,36 +74,10 @@ def select_sharpest_frame_from_images(
 
 
 def _extract_raw_frame(video_path: Path, t_sec: float, w: int, h: int) -> Image.Image:
-    cmd = [
-        ffmpeg_exe(),
-        "-hide_banner",
-        "-v",
-        "error",
-        "-threads",
-        "1",
-        "-ss",
-        f"{max(0.0, float(t_sec)):.3f}",
-        "-i",
-        str(video_path),
-        "-frames:v",
-        "1",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-",
-    ]
-    expected = w * h * 3
-    pr = subprocess.run(
-        cmd,
-        capture_output=True,
-        timeout=15.0,
-        creationflags=WINDOWS_LOW_PRIO_FLAGS,
-        check=False,
-    )
-    if pr.returncode != 0 or len(pr.stdout) < expected:
+    arr = extract_frame_rgb(video_path, t_sec, width=w, height=h, scale_mode="raw", timeout=15.0)
+    if arr is None:
         raise RuntimeError(f"FFmpeg không trích được khung tại {t_sec:.2f}s từ {video_path}")
-    return Image.frombytes("RGB", (w, h), pr.stdout[:expected])
+    return Image.fromarray(arr, mode="RGB")
 
 
 def _resolve_beat_sample_window(

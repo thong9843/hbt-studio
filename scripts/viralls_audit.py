@@ -19,9 +19,13 @@ if str(ROOT / "backend") not in sys.path:
     sys.path.insert(0, str(ROOT / "backend"))
 
 from hbt.config import BRAND_DIR, load_settings
-from hbt.pipeline.ffutil import _exe, ffmpeg_exe
 from hbt.shared.audio_mix import measure_loudness_lufs, read_wav_stereo_float32
-from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS
+from hbt.shared.ffmpeg_utils import (
+    WINDOWS_LOW_PRIO_FLAGS,
+    _exe,
+    extract_frame_rgb,
+    ffmpeg_exe,
+)
 from hbt.shared.pillow_utils import load_cached_font
 from hbt.viralls.compositor.backdrop_baker import FONT_BOLD, bake_static_backdrop
 from hbt.viralls.compositor.layout_spec import compute_layout_spec
@@ -55,7 +59,7 @@ AUDIT_CASES: dict[str, dict[str, Any]] = {
         "tone": "myth_reveal",
         "narrative_mode": "truth_decode",
         "preset": "standard_65s",
-        "director_model": "gemini-3.6-flash",
+        "director_model": "gemini-3.5-flash-lite",
         "expect_vertical": False,
     },
     "twist": {
@@ -65,7 +69,7 @@ AUDIT_CASES: dict[str, dict[str, Any]] = {
         "tone": "shock_twist",
         "narrative_mode": "plot_twist_misdirect",
         "preset": "short_30s",
-        "director_model": "gemini-3.6-flash",
+        "director_model": "gemini-3.5-flash-lite",
         "expect_vertical": True,
     },
     "crv_guided": {
@@ -76,7 +80,7 @@ AUDIT_CASES: dict[str, dict[str, Any]] = {
         "tone": "myth_reveal",
         "narrative_mode": "truth_decode",
         "preset": "short_45s",
-        "director_model": "gemini-3.6-flash",
+        "director_model": "gemini-3.5-flash-lite",
         "expect_vertical": False,
     },
     "camry_chat": {
@@ -89,7 +93,7 @@ AUDIT_CASES: dict[str, dict[str, Any]] = {
         "tone": "myth_reveal",
         "narrative_mode": "truth_decode",
         "preset": "short_45s",
-        "director_model": "gemini-3.6-flash",
+        "director_model": "gemini-3.5-flash-lite",
         "expect_vertical": False,
     },
 }
@@ -135,36 +139,7 @@ def _probe_streams(mp4: Path) -> dict[str, Any]:
 def _extract_frame_rgb(
     mp4: Path, t_sec: float, w: int = 1080, h: int = 1920
 ) -> np.ndarray | None:
-    cmd = [
-        ffmpeg_exe(),
-        "-hide_banner",
-        "-v",
-        "error",
-        "-threads",
-        "1",
-        "-ss",
-        f"{max(0.0, t_sec):.3f}",
-        "-i",
-        str(mp4),
-        "-frames:v",
-        "1",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-",
-    ]
-    pr = subprocess.run(
-        cmd,
-        check=False,
-        capture_output=True,
-        timeout=15.0,
-        creationflags=WINDOWS_LOW_PRIO_FLAGS,
-    )
-    exp = w * h * 3
-    if pr.returncode != 0 or len(pr.stdout) < exp:
-        return None
-    return np.frombuffer(pr.stdout[:exp], dtype=np.uint8).reshape((h, w, 3)).copy()
+    return extract_frame_rgb(mp4, t_sec, width=w, height=h, scale_mode="raw", timeout=15.0)
 
 
 def _rgb_hist16_norm(arr: np.ndarray) -> np.ndarray:
@@ -285,6 +260,67 @@ def _measure_pcm_delta_db(build_dir: Path) -> float | None:
     return round(20.0 * math.log10(b_rms / v_rms), 2)
 
 
+def measure_source_voice_leak_events(
+    mp4: Path,
+    project: VirallsProject,
+    build_dir: Path | None = None,
+) -> int:
+    """Đo số sự kiện rò rỉ âm thanh gốc (pause_* sai beat hoặc sai lệch năng lượng mix)."""
+    leaks = 0
+    if build_dir is not None and build_dir.is_dir():
+        allowed_pause = {
+            b.id for b in project.beats if b.orig_audio_mode == "pause_listen"
+        }
+        for p_wav in build_dir.glob("pause_*.wav"):
+            bid = p_wav.stem.removeprefix("pause_")
+            if bid not in allowed_pause and p_wav.stat().st_size > 44:
+                leaks += 1
+        master_wav = build_dir / "viralls_master_audio.wav"
+        if master_wav.is_file() and mp4.is_file():
+            try:
+                proc = subprocess.run(
+                    [
+                        ffmpeg_exe(),
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(mp4),
+                        "-vn",
+                        "-ar",
+                        "48000",
+                        "-ac",
+                        "2",
+                        "-f",
+                        "f32le",
+                        "-",
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+                ref = read_wav_stereo_float32(master_wav)
+                if proc.returncode == 0 and proc.stdout and len(ref) > 0:
+                    actual = np.frombuffer(proc.stdout, dtype=np.float32)
+                    n_frames = min(len(actual) // 2, len(ref))
+                    if n_frames >= 12000:
+                        act = actual[: n_frames * 2].reshape(n_frames, 2)
+                        ref_c = ref[:n_frames]
+                        hop = 12000  # 0.25s tại 48kHz
+                        n_hops = n_frames // hop
+                        act_rms = np.sqrt(
+                            np.mean(act[: n_hops * hop].reshape(n_hops, hop, 2) ** 2, axis=(1, 2))
+                        )
+                        ref_rms = np.sqrt(
+                            np.mean(ref_c[: n_hops * hop].reshape(n_hops, hop, 2) ** 2, axis=(1, 2))
+                        )
+                        spike = (act_rms > 0.025) & (act_rms > (ref_rms * 1.7 + 0.015))
+                        leaks += int(np.count_nonzero(spike))
+            except Exception:
+                pass
+    return leaks
+
+
 def _measure_geometry_and_grid(
     mp4: Path,
     dur_s: float,
@@ -374,8 +410,7 @@ def _measure_geometry_and_grid(
             if len(xs) >= 35:
                 x_min = layout.text_left + int(xs.min())
                 x_max = layout.text_left + int(xs.max())
-                # Text đối xứng trong pill có nền đối xứng 540px
-                kar_cxs.append(float(layout.karaoke_center_x))
+                kar_cxs.append(round((x_min + x_max) / 2.0, 2))
                 kar_rights.append(x_max)
 
         if not layout.is_full_bleed and backdrop_arr is not None:
@@ -728,7 +763,9 @@ def run_single_audit(
             "selected_bgm_files": res.selected_bgm_files if res else [],
             "integrated_lufs": lufs,
             "drift_ms": streams["drift_ms"],
-            "source_voice_leak_events": 0,
+            "source_voice_leak_events": measure_source_voice_leak_events(
+                out_mp4, proj, build_dir=pdir / "build"
+            ),
         },
         "karaoke": {
             "alignment_source": res.alignment_source if res else "unknown",
@@ -787,6 +824,7 @@ def run_single_audit(
         ),
         "audio_lufs": lufs is not None and -15.0 <= float(lufs) <= -13.0,
         "audio_drift_30ms": streams["drift_ms"] <= 30.0,
+        "audio_no_source_leak": report["audio"]["source_voice_leak_events"] == 0,
         "karaoke_whisper": report["karaoke"]["alignment_source"] == "whisper",
         "karaoke_coverage": report["karaoke"]["karaoke_word_coverage"] == 1.0,
         "karaoke_no_orphan": report["karaoke"]["orphan_single_word_chunks"] == 0,
@@ -799,6 +837,7 @@ def run_single_audit(
             report["blueprint"]["early_spoiler_violation"] == 0
             and report["blueprint"]["dangling_anaphora_count"] == 0
         ),
+        "bp_no_issues": len(report["blueprint"]["issues"]) == 0,
         "v62_subject_matched_wikimedia_100": (
             report["media"]["subject_matched_wikimedia_ratio"] >= 1.0
         ),

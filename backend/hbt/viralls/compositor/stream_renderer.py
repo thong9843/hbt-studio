@@ -13,8 +13,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from hbt.pipeline.ffutil import ffmpeg_exe
-from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS, open_rawvideo_encoder_pipe
+from hbt.shared.ffmpeg_utils import (
+    WINDOWS_LOW_PRIO_FLAGS,
+    ProcessTreeProfiler,
+    extract_frame_rgb,
+    ffmpeg_exe,
+    open_rawvideo_encoder_pipe,
+)
 from hbt.viralls.compositor.backdrop_baker import BakedBackdrop
 from hbt.viralls.compositor.karaoke_cache import KaraokePillCache
 from hbt.viralls.compositor.layout_spec import LayoutSpec
@@ -165,44 +170,18 @@ def _extract_static_shot_image(
     """Trích 1 khung hình sắc nét cho cảnh tĩnh để chạy AFFINE 60fps không giật/không bleed."""
     pad_w = max(320, int(round(stage_w * 1.15)) & ~1)
     pad_h = max(240, int(round(stage_h * 1.15)) & ~1)
-    exp = pad_w * pad_h * 3
     for attempt_t in (max(0.0, float(t_sec)), max(0.0, float(t_sec) - 0.5)):
-        cmd = [
-            ffmpeg_exe(),
-            "-hide_banner",
-            "-v",
-            "error",
-            "-threads",
-            "1",
-            "-ss",
-            f"{attempt_t:.3f}",
-            "-i",
-            str(source_path),
-            "-frames:v",
-            "1",
-            "-vf",
-            (
-                f"scale={pad_w}:{pad_h}:force_original_aspect_ratio=increase:flags=lanczos,"
-                f"crop={pad_w}:{pad_h}"
-            ),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ]
-        try:
-            pr = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=10.0,
-                creationflags=WINDOWS_LOW_PRIO_FLAGS,
-                check=False,
-            )
-            if pr.returncode == 0 and len(pr.stdout) >= exp:
-                return Image.frombytes("RGB", (pad_w, pad_h), pr.stdout[:exp])
-        except Exception:
-            pass
+        arr = extract_frame_rgb(
+            source_path,
+            attempt_t,
+            width=pad_w,
+            height=pad_h,
+            scale_mode="crop",
+            flags="lanczos",
+            timeout=10.0,
+        )
+        if arr is not None:
+            return Image.fromarray(arr, mode="RGB")
     return Image.new("RGB", (pad_w, pad_h), (18, 22, 30))
 
 
@@ -245,6 +224,7 @@ def _emit_subclip_frames(
     prev_sc: MediaSubClip | None,
     prev_end_scale: float,
     enc_stdin,
+    profiler: ProcessTreeProfiler | None = None,
 ) -> tuple[np.ndarray | None, float]:
     _, _, sw, sh = layout.stage_rect
     is_wiki = (
@@ -358,6 +338,8 @@ def _emit_subclip_frames(
         bufsize=frame_bytes * 2,
         creationflags=WINDOWS_LOW_PRIO_FLAGS,
     )
+    if profiler is not None:
+        profiler.track_proc(dec_proc)
     last_rgb = np.zeros((dec_h, dec_w, 3), dtype=np.uint8)
     eof = False
     eof_start_cf: int | None = None
@@ -447,6 +429,8 @@ def _emit_subclip_frames(
             )
             k_cache.blit_at_time(frame, phrases, (emitted_start + cf) / float(fps))
             enc_stdin.write(frame.tobytes())
+            if profiler is not None and cf % 30 == 0:
+                profiler.sample()
     finally:
         if dec_proc.stdout is not None:
             dec_proc.stdout.close()
@@ -454,65 +438,6 @@ def _emit_subclip_frames(
             dec_proc.kill()
         dec_proc.wait()
     return (last_stage.copy() if last_stage is not None else prev_stage_rgb), last_scale
-
-
-def _sample_proc_usage(
-    proc_self: object | None,
-    prev_cpu_s: float,
-    prev_wall: float,
-) -> tuple[float, float, float, float]:
-    """Đo RSS (MB) và %CPU thật của tiến trình hiện tại qua `psutil` hoặc Win32 API."""
-    now_w = time.perf_counter()
-    if proc_self is not None:
-        try:
-            rss_mb = float(proc_self.memory_info().rss) / (1024.0 * 1024.0)  # type: ignore[attr-defined]
-            cpu_p = float(proc_self.cpu_percent(interval=None)) / max(  # type: ignore[attr-defined]
-                1, os.cpu_count() or 1
-            )
-            return rss_mb, cpu_p, prev_cpu_s, now_w
-        except Exception:
-            pass
-    rss_mb = 0.0
-    if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            class _MemCounters(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                ]
-
-            pmc = _MemCounters()
-            pmc.cb = ctypes.sizeof(_MemCounters)
-            k32 = ctypes.windll.kernel32
-            k32.GetCurrentProcess.restype = wintypes.HANDLE
-            psapi = ctypes.windll.psapi
-            psapi.GetProcessMemoryInfo.argtypes = [
-                wintypes.HANDLE,
-                ctypes.POINTER(_MemCounters),
-                wintypes.DWORD,
-            ]
-            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
-            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
-                rss_mb = float(pmc.PeakWorkingSetSize or pmc.WorkingSetSize) / (1024.0 * 1024.0)
-        except Exception:
-            rss_mb = 0.0
-    t_now = os.times()
-    cur_cpu = float(t_now.user + t_now.system)
-    dw = max(0.05, now_w - prev_wall)
-    ncpu = max(1, os.cpu_count() or 1)
-    cpu_p = max(0.0, min(100.0, ((cur_cpu - prev_cpu_s) / dw / ncpu) * 100.0))
-    return rss_mb, cpu_p, cur_cpu, now_w
 
 
 def stream_viralls_video(
@@ -531,23 +456,13 @@ def stream_viralls_video(
     tmp_out = out.with_name(f"{out.stem}.tmp.mp4")
 
     t0 = time.perf_counter()
-    peak_cpu = 0.0
-    peak_rss = 0.0
-    t_init = os.times()
-    prev_cpu_s = float(t_init.user + t_init.system)
-    prev_wall = t0
-    try:
-        import psutil
-
-        proc_self = psutil.Process(os.getpid())
-        proc_self.cpu_percent(interval=None)
-    except Exception:
-        proc_self = None
+    profiler = ProcessTreeProfiler()
 
     total_frames = max(1, int(round(media_plan.total_duration_sec * fps)))
     enc_proc = open_rawvideo_encoder_pipe(
         tmp_out, width=layout.width, height=layout.height, fps=fps
     )
+    profiler.track_proc(enc_proc)
     k_cache = KaraokePillCache(layout)
 
     emitted = 0
@@ -594,16 +509,12 @@ def stream_viralls_video(
                     prev_sc=prev_sc,
                     prev_end_scale=prev_end_scale,
                     enc_stdin=enc_proc.stdin,
+                    profiler=profiler,
                 )
                 prev_sc = sc
                 seg_emitted += cf
             emitted += beat_frames
-
-            rss_mb, cpu_p, prev_cpu_s, prev_wall = _sample_proc_usage(
-                proc_self, prev_cpu_s, prev_wall
-            )
-            peak_rss = max(peak_rss, rss_mb)
-            peak_cpu = max(peak_cpu, cpu_p)
+            profiler.sample()
 
         enc_proc.stdin.close()
         stderr = enc_proc.stderr.read().decode("utf-8", errors="replace") if enc_proc.stderr else ""
@@ -617,6 +528,7 @@ def stream_viralls_video(
             enc_proc.wait()
         tmp_out.unlink(missing_ok=True)
 
+    profiler.sample()
     wall_s = round(max(0.01, time.perf_counter() - t0), 3)
     eff_fps = round(emitted / wall_s, 2)
     return RenderManifest(
@@ -629,6 +541,6 @@ def stream_viralls_video(
         overlays_used=backdrop.overlays_used,
         render_wall_s=wall_s,
         render_fps=eff_fps,
-        peak_cpu_pct=round(peak_cpu, 2),
-        peak_rss_mb=round(peak_rss, 2),
+        peak_cpu_pct=round(profiler.peak_cpu_pct, 2),
+        peak_rss_mb=round(profiler.peak_rss_mb, 2),
     )

@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from hbt.config import BRAND_DIR, load_settings
-from hbt.pipeline.audio import build_outro_audio
+from hbt.shared.audio_mix import build_outro_audio_48k
 from hbt.shared.ffmpeg_utils import (
+    FFMPEG_ENCODE_CLAMP,
     FFMPEG_RESOURCE_CLAMP,
     probe_media_info,
     run_ffmpeg_low_prio,
@@ -89,7 +90,17 @@ def _append_outro_if_enabled(
     build_dir: Path,
 ) -> Path:
     outro_clip = next(
-        (p for p in (brand_dir / "outro.mp4", brand_dir / "outro_hbt.mp4") if p.is_file()),
+        (
+            p
+            for p in (
+                brand_dir / "outro" / f"outro_4s_{fps}fps.mp4",
+                brand_dir / "outro" / "outro_4s_60fps.mp4",
+                brand_dir / "outro" / "outro_4s_50fps.mp4",
+                brand_dir / "outro.mp4",
+                brand_dir / "outro_hbt.mp4",
+            )
+            if p.is_file()
+        ),
         None,
     )
     if outro_clip is None:
@@ -98,9 +109,12 @@ def _append_outro_if_enabled(
     norm_outro = build_dir / "outro_norm.mp4"
     concat_txt = build_dir / "final_concat.txt"
     tmp_out = main_mp4.with_name(f"{main_mp4.stem}.outro.tmp.mp4")
+    built_outro_wav = build_dir / "outro_audio_48k.wav"
     try:
-        audio_in = (
-            outro_wav if outro_wav.is_file() else build_outro_audio(build_dir / "outro_silence.wav")
+        build_outro_audio_48k(
+            outro_wav if outro_wav.is_file() else None,
+            built_outro_wav,
+            build_dir,
         )
         run_ffmpeg_low_prio(
             [
@@ -108,22 +122,15 @@ def _append_outro_if_enabled(
                 "-i",
                 str(outro_clip),
                 "-i",
-                str(audio_in),
+                str(built_outro_wav),
                 "-vf",
                 (
                     f"scale={width}:{height}:force_original_aspect_ratio=increase,"
                     f"crop={width}:{height},fps={fps},format=yuv420p"
                 ),
                 "-af",
-                "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "22",
-                "-threads",
-                "2",
+                "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:4.0",
+                *FFMPEG_ENCODE_CLAMP,
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -132,7 +139,8 @@ def _append_outro_if_enabled(
                 "48000",
                 "-ac",
                 "2",
-                "-shortest",
+                "-t",
+                "4.0",
                 str(norm_outro),
             ],
             timeout=60.0,
@@ -165,6 +173,7 @@ def _append_outro_if_enabled(
         tmp_out.unlink(missing_ok=True)
         norm_outro.unlink(missing_ok=True)
         concat_txt.unlink(missing_ok=True)
+        built_outro_wav.unlink(missing_ok=True)
     return main_mp4
 
 

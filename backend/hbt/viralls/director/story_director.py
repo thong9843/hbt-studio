@@ -8,11 +8,8 @@ import io
 import json
 import logging
 import math
-import os
 import re
-import subprocess
 import tempfile
-import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -21,21 +18,17 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 
-from hbt.config import REPO_ROOT, _read_env_file
-from hbt.pipeline.ffutil import ffmpeg_exe
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_RESOURCE_CLAMP,
-    WINDOWS_LOW_PRIO_FLAGS,
+    extract_frame_rgb,
     probe_media_info,
     run_ffmpeg_low_prio,
 )
 from hbt.shared.llm.gemini import (
-    GeminiClientError,
-    _extract_json_text,
-    build_gemini_headers,
-    build_gemini_url,
-    is_valid_gemini_api_key,
-    load_gemini_api_key,
+    post_gemini_json_with_fallback,
+    post_gemini_raw_with_fallback,
+    post_gemini_text_with_fallback,
+    resolve_gemini_key_pool,
 )
 from hbt.shared.pillow_utils import load_cached_font
 from hbt.shared.tts_pronunciation import analyze_pronunciation, strip_voice_noise
@@ -220,39 +213,11 @@ def sample_shot_mid_tile(
     source_path: Path, t_sec: float, w: int = 240, h: int = 160
 ) -> Image.Image:
     """Trích 1 khung JPEG/RGB từ `source_path` tại `t_sec` bằng FFmpeg (clamp 1 thread)."""
-    cmd = [
-        ffmpeg_exe(),
-        "-hide_banner",
-        "-v",
-        "error",
-        "-threads",
-        "1",
-        "-ss",
-        f"{max(0.0, float(t_sec)):.3f}",
-        "-i",
-        str(source_path),
-        "-frames:v",
-        "1",
-        "-vf",
-        (
-            f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x0B0D12"
-        ),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-",
-    ]
-    exp = w * h * 3
-    try:
-        pr = subprocess.run(
-            cmd, capture_output=True, timeout=8.0, creationflags=WINDOWS_LOW_PRIO_FLAGS, check=False
-        )
-        if pr.returncode == 0 and len(pr.stdout) >= exp:
-            return Image.frombytes("RGB", (w, h), pr.stdout[:exp])
-    except Exception:
-        pass
+    arr = extract_frame_rgb(
+        source_path, t_sec, width=w, height=h, scale_mode="pad", flags="bilinear", timeout=8.0
+    )
+    if arr is not None:
+        return Image.fromarray(arr, mode="RGB")
     return Image.new("RGB", (w, h), (18, 22, 30))
 
 
@@ -456,41 +421,7 @@ def extract_shot_contact_sheet(
 
 
 def _resolve_key_pool(api_key: str | None = None, workspace_dir: Path | None = None) -> list[str]:
-    cands: list[str] = []
-    if api_key is not None:
-        cands.extend(re.split(r"[\s,;]+", api_key.strip()))
-        if not any(is_valid_gemini_api_key(c) for c in cands):
-            return []
-    else:
-        if loaded := load_gemini_api_key():
-            cands.append(loaded)
-        env_map = _read_env_file(REPO_ROOT / ".env")
-        for sm in (os.environ, env_map):
-            for k in (
-                "GEMINI_API_KEYS",
-                "GEMINI_API_KEY",
-                *(f"GEMINI_API_KEY_{i}" for i in range(1, 10)),
-            ):
-                cands.extend(re.split(r"[\s,;]+", str(sm.get(k, "")).strip()))
-        if workspace_dir and (Path(workspace_dir) / "settings" / "app.json").is_file():
-            try:
-                cfg = json.loads(
-                    (Path(workspace_dir) / "settings" / "app.json").read_text(encoding="utf-8")
-                )
-                if isinstance(cfg, dict):
-                    for k in ("gemini_api_keys", "gemini_api_key"):
-                        v = cfg.get(k)
-                        cands.extend(
-                            v if isinstance(v, list) else re.split(r"[\s,;]+", str(v or ""))
-                        )
-            except Exception:
-                pass
-    seen: set[str] = set()
-    return [
-        c
-        for c in (x.strip().strip("\"'") for x in cands)
-        if c and c not in seen and is_valid_gemini_api_key(c) and not seen.add(c)
-    ]  # type: ignore[func-returns-value]
+    return resolve_gemini_key_pool(api_key=api_key, workspace_dir=workspace_dir)
 
 
 def _post_gemini_raw_with_fallback(
@@ -502,63 +433,14 @@ def _post_gemini_raw_with_fallback(
     transport: httpx.BaseTransport | None = None,
     timeout: float = 60.0,
 ) -> tuple[str, str]:
-    keys = _resolve_key_pool(api_key=api_key, workspace_dir=workspace_dir)
-    if not keys:
-        raise GeminiClientError(
-            "Thiếu GEMINI_API_KEY hợp lệ trong .env.",
-            status_code=401,
-            reason="invalid_or_missing_api_key",
-        )
-    last_exc: Exception | None = None
-    with httpx.Client(timeout=timeout, transport=transport) as client:
-        for model_id in resolve_viralls_director_model(director_model):
-            url = build_gemini_url(model_id)
-            for key in keys:
-                headers = build_gemini_headers(key)
-                for attempt in range(2):
-                    try:
-                        resp = client.post(url, json=payload, headers=headers)
-                    except (httpx.TimeoutException, httpx.RequestError) as exc:
-                        last_exc = GeminiClientError(
-                            f"Gemini ({model_id}) {exc}", reason="network_error"
-                        )
-                        if attempt == 0:
-                            time.sleep(0.5)
-                            continue
-                        break
-                    if resp.status_code >= 400:
-                        last_exc = GeminiClientError(
-                            f"Gemini ({model_id}) HTTP {resp.status_code}: {resp.text[:180]}",
-                            status_code=resp.status_code,
-                            reason="http_error",
-                        )
-                        if resp.status_code in (500, 502, 503, 504) and attempt == 0:
-                            time.sleep(0.5)
-                            continue
-                        break
-                    try:
-                        parts = (
-                            (resp.json().get("candidates") or [{}])[0]
-                            .get("content", {})
-                            .get("parts", [])
-                        )
-                        raw_txt = "".join(str(p.get("text", "")) for p in parts).strip()
-                        if raw_txt:
-                            return raw_txt, model_id
-                    except Exception as exc:
-                        last_exc = (
-                            exc
-                            if isinstance(exc, GeminiClientError)
-                            else GeminiClientError(
-                                f"Phản hồi lỗi: {exc}", reason="invalid_response"
-                            )
-                        )
-                        if attempt == 0:
-                            time.sleep(0.5)
-                            continue
-                        break
-    assert last_exc is not None
-    raise last_exc
+    return post_gemini_raw_with_fallback(
+        payload,
+        models=resolve_viralls_director_model(director_model),
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+        timeout=timeout,
+    )
 
 
 def _post_gemini_with_fallback(
@@ -570,33 +452,14 @@ def _post_gemini_with_fallback(
     transport: httpx.BaseTransport | None = None,
     timeout: float = 60.0,
 ) -> tuple[dict[str, Any], str]:
-    last_exc: Exception | None = None
-    for attempt in range(2):
-        raw_txt, model_id = _post_gemini_raw_with_fallback(
-            payload,
-            director_model=director_model,
-            api_key=api_key,
-            workspace_dir=workspace_dir,
-            transport=transport,
-            timeout=timeout,
-        )
-        try:
-            parsed = json.loads(_extract_json_text(raw_txt))
-            if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
-                parsed = parsed[0]
-            if isinstance(parsed, dict):
-                return parsed, model_id
-        except Exception as exc:
-            last_exc = (
-                exc
-                if isinstance(exc, GeminiClientError)
-                else GeminiClientError(f"JSON lỗi: {exc}", reason="invalid_response")
-            )
-            if attempt == 0:
-                time.sleep(0.3)
-                continue
-    assert last_exc is not None
-    raise last_exc
+    return post_gemini_json_with_fallback(
+        payload,
+        models=resolve_viralls_director_model(director_model),
+        api_key=api_key,
+        workspace_dir=workspace_dir,
+        transport=transport,
+        timeout=timeout,
+    )
 
 
 def _post_gemini_text_with_fallback(
@@ -609,23 +472,15 @@ def _post_gemini_text_with_fallback(
     transport: httpx.BaseTransport | None = None,
     timeout: float = 55.0,
 ) -> tuple[str, str]:
-    raw_txt, model_id = _post_gemini_raw_with_fallback(
-        {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": temperature},
-        },
-        director_model=director_model,
+    return post_gemini_text_with_fallback(
+        prompt,
+        models=resolve_viralls_director_model(director_model),
+        temperature=temperature,
         api_key=api_key,
         workspace_dir=workspace_dir,
         transport=transport,
         timeout=timeout,
     )
-    clean_lines = [
-        re.sub(r"^\s*(?:[-*•]+|\d+[.)]|\*\*[^*]+:\*\*)\s*", "", ln).replace("**", "").strip()
-        for ln in raw_txt.splitlines()
-        if ln.strip() and not ln.strip().startswith("#")
-    ]
-    return " ".join(clean_lines).strip(), model_id
 
 
 def _encode_cs_b64(path: Path) -> str:

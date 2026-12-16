@@ -153,11 +153,6 @@ def _should_use_playwright(
 ) -> bool:
     if use_browser is not None:
         return use_browser
-    # Tránh gọi trình duyệt thật khi unit test chỉ mock httpx.Client.get với URL giả
-    httpx_mocked = hasattr(httpx.Client.get, "assert_called")
-    browser_mocked = hasattr(_scrape_threads_with_playwright, "assert_called")
-    if httpx_mocked and not browser_mocked:
-        return False
     return had_ssr_error or ssr_comment_count < min_comments
 
 

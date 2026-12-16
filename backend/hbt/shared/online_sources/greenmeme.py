@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from hbt.pipeline.ffutil import media_duration, run_ffmpeg
+from hbt.shared.ffmpeg_utils import FFMPEG_RESOURCE_CLAMP, media_duration, run_ffmpeg_low_prio
 from hbt.shared.fs_utils import safe_slug
 from hbt.shared.online_sources.meme_tagging import (
     auto_tag_meme,
@@ -179,11 +179,9 @@ async def import_greenmeme(
         thumb_path.write_bytes(p_bytes)
     else:
         try:
-            run_ffmpeg(
+            run_ffmpeg_low_prio(
                 [
-                    "-y",
-                    "-v",
-                    "error",
+                    *FFMPEG_RESOURCE_CLAMP,
                     "-ss",
                     "0.2",
                     "-i",

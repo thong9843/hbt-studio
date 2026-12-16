@@ -10,8 +10,8 @@ from urllib.parse import quote
 
 import httpx
 
-from hbt.pipeline.ffutil import media_duration, run_ffmpeg
 from hbt.shared.audio_utils import normalize_audio_lufs
+from hbt.shared.ffmpeg_utils import media_duration, run_ffmpeg
 from hbt.shared.fs_utils import safe_slug
 
 TUNA_SEARCH_API = "https://api.tuna.voicemod.net/v1/sounds/search"

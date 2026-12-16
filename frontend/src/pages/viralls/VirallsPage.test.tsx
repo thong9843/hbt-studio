@@ -576,7 +576,7 @@ describe('VirallsPage & Navigation Integration (Packet V4)', () => {
     );
 
     const createModelSel = await screen.findByRole('combobox', { name: 'Mô hình AI đạo diễn' });
-    expect(createModelSel).toHaveTextContent('Gemini 3.6 Flash · Kịch bản sâu');
+    expect(createModelSel).toHaveTextContent('Gemini 3.5 Flash Lite · 500 lượt/ngày');
     await user.click(createModelSel);
     expect(
       screen.getByRole('option', { name: 'Gemini 3.6 Flash · Kịch bản sâu' }),

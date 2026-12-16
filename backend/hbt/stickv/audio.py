@@ -17,12 +17,10 @@ from typing import Any
 import numpy as np
 
 from hbt.app_settings import resolve_online_api_key
-from hbt.core.audio import build_topic_bgm_playlist
-from hbt.pipeline.ffutil import run_ffmpeg
 from hbt.pipeline.render import whisper_alignment
 from hbt.pipeline.text import parse_voice
 from hbt.pipeline.whisper import WhisperConfig, WhisperFailed
-from hbt.postv.voice import SynthItem, VoiceProvider
+from hbt.shared.audio_mix import build_topic_bgm_playlist
 from hbt.shared.audio_utils import extract_wav_rms_frames, write_fallback_speech_wav_atomic
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_RESOURCE_CLAMP,
@@ -30,12 +28,16 @@ from hbt.shared.ffmpeg_utils import (
     measure_audio_duration,
     resolve_filter_complex_script_flag,
 )
+from hbt.shared.ffmpeg_utils import (
+    run_ffmpeg_low_prio as run_ffmpeg,
+)
 from hbt.shared.fs_utils import atomic_write_bytes as _atomic_write_bytes
 from hbt.shared.fs_utils import atomic_write_text as _atomic_write_text
 from hbt.shared.online_sources.freesound_audio import (
     import_freesound_audio,
     search_freesound_audio,
 )
+from hbt.shared.tts import SynthItem, VoiceProvider
 from hbt.shared.tts_client import DEFAULT_VIENEU_VOICE, resolve_voice_id
 from hbt.stickv.models import StickvBeat
 

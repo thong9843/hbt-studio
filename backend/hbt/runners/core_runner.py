@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hbt.models import Voice
-from hbt.pipeline import cancel
-from hbt.pipeline.cancel import RenderCancelled
+from hbt.shared import cancel
+from hbt.shared.cancel import RenderCancelled
 
 if TYPE_CHECKING:
     from hbt.jobs import Job, JobManager
@@ -46,20 +46,22 @@ def run_hbt_core_auto(manager: JobManager, job: Job) -> None:
             "video": rel(result.video),
             "publish": rel(result.publish),
             "log": rel(result.log),
-            "srt": None,
-            "cover": None,
-            "youtube_cover": None,
+            "srt": rel(result.srt) if result.srt else None,
+            "cover": rel(result.cover_9x16) if result.cover_9x16 else None,
+            "youtube_cover": rel(result.youtube_3x2) if result.youtube_3x2 else None,
             "fps": result.fps,
             "width": result.width,
             "height": result.height,
             "duration": round(result.duration, 3),
-            "lufs": -14.0,
+            "lufs": result.lufs,
             "preview_seconds": None,
-            "aligner": "vieneu_microsecond",
+            "aligner": result.aligner,
             "seconds": round(result.seconds, 1),
             "warnings": result.warnings,
             "bgm_tracks": result.bgm_tracks,
             "sfx_used": result.sfx_used,
+            "publish_kit": result.publish_kit,
+            "thumbnail_preset": result.thumbnail_preset,
             "timings": [t.model_dump(mode="json") for t in result.timings],
         }
         write_run_stats(result.job_dir, result.seconds, False)
@@ -69,6 +71,7 @@ def run_hbt_core_auto(manager: JobManager, job: Job) -> None:
             title=getattr(script, "title", None) or job.slug,
             video_path=result.video,
             duration_sec=result.duration,
+            cover_path=result.cover_9x16,
             publish_path=result.publish,
         )
         job._finish(DONE, output=output)
@@ -82,12 +85,9 @@ def run_hbt_core_auto(manager: JobManager, job: Job) -> None:
 def run_hbt_core_images(manager: JobManager, job: Job) -> None:
     """Thực thi job sinh ảnh tuần tự 1/N -> N/N cho HBT Core và cập nhật `project.json`."""
     from hbt.app_settings import resolve_cloudflare_config
+    from hbt.core.render import CoreImageItemSpec, generate_core_scene_images
     from hbt.jobs import CANCELLED, DONE, FAILED
-    from hbt.shared.image_gen.cloudflare_flux import (
-        CloudflareImageError,
-        derive_project_seed,
-        generate_scene_image,
-    )
+    from hbt.shared.image_gen.cloudflare_flux import CloudflareImageError, derive_project_seed
 
     overwrite = bool(getattr(job, "core_images_overwrite", False))
     economy_mode = bool(getattr(job, "core_images_economy", False))
@@ -102,9 +102,6 @@ def run_hbt_core_images(manager: JobManager, job: Job) -> None:
 
         project = manager.storage.load(job.slug)
         folder = manager.storage.project_dir(job.slug)
-        images_dir = folder / "images"
-        images_dir.mkdir(parents=True, exist_ok=True)
-
         core_script_path = folder / "core_script.json"
         core_script_data: dict[str, Any] | None = None
         prompt_by_index: list[str] = []
@@ -120,74 +117,37 @@ def run_hbt_core_images(manager: JobManager, job: Job) -> None:
             except Exception:  # noqa: BLE001
                 core_script_data = None
 
-        total = len(project.scenes)
-        seed = derive_project_seed(job.slug)
-        generated = 0
-        skipped = 0
-        saved_images: list[str] = []
-        scene1_ref: Path | None = None
-        if project.scenes and project.scenes[0].image:
-            cand_ref = folder / project.scenes[0].image
-            if cand_ref.is_file():
-                scene1_ref = cand_ref
-
+        specs: list[CoreImageItemSpec] = []
         for idx, scene in enumerate(project.scenes, start=1):
-            job.token.check()
-            rel_img = f"images/scene-{idx:02d}.png"
-            dest = images_dir / f"scene-{idx:02d}.png"
-            existing_file = folder / scene.image if scene.image else dest
-
-            if not overwrite and existing_file.is_file() and scene.image:
-                skipped += 1
-                saved_images.append(scene.image)
-                if idx == 1:
-                    scene1_ref = existing_file
-                pct = round((idx / max(1, total)) * 98.0, 1)
-                job._progress(
-                    pct,
-                    "images",
-                    f"Giữ ảnh có sẵn cảnh {idx}/{total}",
-                    stage="Tự vẽ ảnh 2D",
-                    current_beat=idx,
-                    total_beats=total,
-                )
-                continue
-
-            pct_start = round(((idx - 1) / max(1, total)) * 96.0 + 2.0, 1)
-            job._progress(
-                pct_start,
-                "images",
-                f"Đang vẽ ảnh cảnh {idx}/{total}",
-                stage="Tự vẽ ảnh 2D",
-                current_beat=idx,
-                total_beats=total,
-            )
-
             raw_prompt = prompt_by_index[idx - 1] if idx - 1 < len(prompt_by_index) else ""
             card_text = " ".join(ln.text for ln in scene.card.lines).strip()
-            fallback_ctx = f"{card_text}. {scene.voice}".strip(". ")
-            fallback_ref = images_dir / "scene-01.png"
-            reference_image = (
-                (scene1_ref if scene1_ref and scene1_ref.is_file() else fallback_ref)
-                if idx > 1
-                else None
+            specs.append(
+                CoreImageItemSpec(
+                    prompt=raw_prompt,
+                    fallback_context=f"{card_text}. {scene.voice}".strip(". "),
+                    existing_rel=scene.image or "",
+                )
             )
-            if reference_image is not None and not reference_image.is_file():
-                reference_image = None
+        initial_ref = (
+            folder / project.scenes[0].image if project.scenes and project.scenes[0].image else None
+        )
 
-            generate_scene_image(
-                raw_prompt,
-                dest,
-                account_id=account_id,
-                api_token=api_token,
-                model=model,
-                seed=seed,
-                reference_image=reference_image,
-                economy_mode=economy_mode,
-                fallback_context=fallback_ctx,
+        def _on_progress(kind: str, idx: int, total_n: int, msg: str) -> None:
+            pct = (
+                round(((idx - 1) / max(1, total_n)) * 96.0 + 2.0, 1)
+                if kind == "start"
+                else round((idx / max(1, total_n)) * 98.0, 1)
             )
-            generated += 1
+            job._progress(
+                pct,
+                "images",
+                msg,
+                stage="Tự vẽ ảnh 2D",
+                current_beat=idx,
+                total_beats=total_n,
+            )
 
+        def _on_saved(idx: int, rel_img: str) -> str:
             latest = manager.storage.load(job.slug)
             actual_rel = rel_img
             if idx - 1 < len(latest.scenes):
@@ -195,11 +155,6 @@ def run_hbt_core_images(manager: JobManager, job: Job) -> None:
                 manager.storage.save(job.slug, latest)
                 reloaded = manager.storage.load(job.slug)
                 actual_rel = reloaded.scenes[idx - 1].image or rel_img
-                if idx == 1:
-                    cand1 = folder / actual_rel
-                    if cand1.is_file():
-                        scene1_ref = cand1
-            saved_images.append(actual_rel)
             if core_script_data is not None and idx - 1 < len(core_script_data["segments"]):
                 if isinstance(core_script_data["segments"][idx - 1], dict):
                     core_script_data["segments"][idx - 1]["image"] = actual_rel
@@ -207,16 +162,24 @@ def run_hbt_core_images(manager: JobManager, job: Job) -> None:
                         json.dumps(core_script_data, ensure_ascii=False, indent=2),
                         encoding="utf-8",
                     )
+            return actual_rel
 
-            pct_done = round((idx / max(1, total)) * 98.0, 1)
-            job._progress(
-                pct_done,
-                "images",
-                f"Đã vẽ xong cảnh {idx}/{total}",
-                stage="Tự vẽ ảnh 2D",
-                current_beat=idx,
-                total_beats=total,
-            )
+        total = len(specs)
+        res = generate_core_scene_images(
+            specs,
+            project_dir=folder,
+            account_id=account_id,
+            api_token=api_token,
+            model=model,
+            seed=derive_project_seed(job.slug),
+            overwrite=overwrite,
+            economy_mode=economy_mode,
+            fail_fast=True,
+            initial_scene1_ref=initial_ref,
+            on_scene_progress=_on_progress,
+            on_scene_saved=_on_saved,
+            check_cancel=job.token.check,
+        )
 
         job._progress(
             100.0,
@@ -230,10 +193,10 @@ def run_hbt_core_images(manager: JobManager, job: Job) -> None:
             DONE,
             output={
                 "slug": job.slug,
-                "generated": generated,
-                "skipped": skipped,
+                "generated": res.generated,
+                "skipped": res.skipped,
                 "total": total,
-                "images": saved_images,
+                "images": res.saved_images,
             },
         )
     except RenderCancelled:
@@ -249,15 +212,14 @@ def run_hbt_core_prepare(manager: JobManager, job: Job) -> None:
     """Thực thi chuỗi 3 pha HBT Core: Kịch bản Gemini -> Giọng VieNeu -> Ảnh 2D Cloudflare."""
     from hbt.app_settings import resolve_cloudflare_config
     from hbt.core.gemini_client import GeminiClientError, generate_script_from_prompt
-    from hbt.core.render import sync_script_to_project
-    from hbt.core.tts_pipeline import sync_wavs_to_audio_folder
-    from hbt.core.voice import synthesize_core_segments
-    from hbt.jobs import CANCELLED, DONE, FAILED
-    from hbt.shared.image_gen.cloudflare_flux import (
-        CloudflareImageError,
-        derive_project_seed,
-        generate_scene_image,
+    from hbt.core.render import (
+        CoreImageItemSpec,
+        generate_core_scene_images,
+        sync_script_to_project,
     )
+    from hbt.core.voice import sync_wavs_to_audio_folder, synthesize_core_segments
+    from hbt.jobs import CANCELLED, DONE, FAILED
+    from hbt.shared.image_gen.cloudflare_flux import derive_project_seed
 
     opts: dict[str, Any] = getattr(job, "core_prepare_options", {})
     prompt_text = str(opts.get("prompt") or "").strip()
@@ -343,7 +305,7 @@ def run_hbt_core_prepare(manager: JobManager, job: Job) -> None:
                 if idx_t < len(script_dict["segments"]):
                     seg_d = script_dict["segments"][idx_t]
                     seg_d["duration"] = round(float(t.duration_s), 2)
-                    seg_d["audio_path"] = f"audio/scene_{t.order:02d}.wav"
+                    seg_d["audio_path"] = f"audio/segment_{t.order}.wav"
                     seg_d["start_time"] = round(float(t.start_s), 3)
                     seg_d["end_time"] = round(float(t.end_s), 3)
             core_script_path.write_text(
@@ -391,73 +353,39 @@ def run_hbt_core_prepare(manager: JobManager, job: Job) -> None:
                 )
                 return
 
-            images_dir = folder / "images"
-            images_dir.mkdir(parents=True, exist_ok=True)
-            seed = derive_project_seed(job.slug)
-            scene1_ref: Path | None = None
-            generated_images = 0
+            img_specs = [
+                CoreImageItemSpec(
+                    prompt=str(seg_d.get("image_prompt") or "").strip(),
+                    fallback_context=(
+                        f"{seg_d.get('title') or ''}. {seg_d.get('text') or ''}".strip(". ")
+                    ),
+                    existing_rel=str(seg_d.get("image") or ""),
+                )
+                for seg_d in script_dict["segments"]
+            ]
 
-            for idx_i, seg_d in enumerate(script_dict["segments"], start=1):
-                job.token.check()
-                rel_img = f"images/scene-{idx_i:02d}.png"
-                dest = images_dir / f"scene-{idx_i:02d}.png"
-                cur_img_rel = str(seg_d.get("image") or "")
-                existing_f = folder / cur_img_rel if cur_img_rel else dest
-
-                if not overwrite_images and existing_f.is_file() and cur_img_rel:
-                    if idx_i == 1:
-                        scene1_ref = existing_f
-                    pct = round(55.0 + (idx_i / max(1, total)) * 43.0, 1)
-                    job._progress(
-                        pct,
-                        "images",
-                        f"Pha 3/3: Giữ ảnh có sẵn cảnh {idx_i}/{total}",
-                        stage="Vẽ ảnh 2D",
-                        current_beat=idx_i,
-                        total_beats=total,
-                    )
-                    continue
-
-                pct_s = round(55.0 + ((idx_i - 1) / max(1, total)) * 43.0, 1)
+            def _on_prep_progress(kind: str, idx_i: int, total_n: int, _msg: str) -> None:
+                pct = (
+                    round(55.0 + ((idx_i - 1) / max(1, total_n)) * 43.0, 1)
+                    if kind == "start"
+                    else round(55.0 + (idx_i / max(1, total_n)) * 43.0, 1)
+                )
+                action_lbl = "Giữ ảnh có sẵn" if kind == "skip" else "Đã vẽ xong"
+                label = (
+                    f"Pha 3/3: Đang vẽ ảnh cảnh {idx_i}/{total_n}"
+                    if kind == "start"
+                    else f"Pha 3/3: {action_lbl} cảnh {idx_i}/{total_n}"
+                )
                 job._progress(
-                    pct_s,
+                    pct,
                     "images",
-                    f"Pha 3/3: Đang vẽ ảnh cảnh {idx_i}/{total}",
+                    label,
                     stage="Vẽ ảnh 2D",
                     current_beat=idx_i,
-                    total_beats=total,
+                    total_beats=total_n,
                 )
 
-                fallback_ref = images_dir / "scene-01.png"
-                ref_img = (
-                    (scene1_ref if scene1_ref and scene1_ref.is_file() else fallback_ref)
-                    if idx_i > 1
-                    else None
-                )
-                if ref_img is not None and not ref_img.is_file():
-                    ref_img = None
-
-                raw_prompt = str(seg_d.get("image_prompt") or "").strip()
-                fallback_ctx = f"{seg_d.get('title') or ''}. {seg_d.get('text') or ''}".strip(". ")
-                try:
-                    generate_scene_image(
-                        raw_prompt,
-                        dest,
-                        account_id=account_id,
-                        api_token=api_token,
-                        model=cf_model,
-                        seed=seed,
-                        reference_image=ref_img,
-                        economy_mode=economy_mode,
-                        fallback_context=fallback_ctx,
-                    )
-                    generated_images += 1
-                except CloudflareImageError as exc:
-                    w = f"Vẽ ảnh cảnh {idx_i} lỗi: {exc}"
-                    warnings.append(w)
-                    log.warning(w)
-                    continue
-
+            def _on_prep_saved(idx_i: int, rel_img: str) -> str:
                 latest = manager.storage.load(job.slug)
                 actual_rel = rel_img
                 if idx_i - 1 < len(latest.scenes):
@@ -465,25 +393,29 @@ def run_hbt_core_prepare(manager: JobManager, job: Job) -> None:
                     manager.storage.save(job.slug, latest)
                     reloaded = manager.storage.load(job.slug)
                     actual_rel = reloaded.scenes[idx_i - 1].image or rel_img
-                    if idx_i == 1:
-                        cand1 = folder / actual_rel
-                        if cand1.is_file():
-                            scene1_ref = cand1
-                seg_d["image"] = actual_rel
+                script_dict["segments"][idx_i - 1]["image"] = actual_rel
                 core_script_path.write_text(
                     json.dumps(script_dict, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
+                return actual_rel
 
-                pct_e = round(55.0 + (idx_i / max(1, total)) * 43.0, 1)
-                job._progress(
-                    pct_e,
-                    "images",
-                    f"Pha 3/3: Đã vẽ xong cảnh {idx_i}/{total}",
-                    stage="Vẽ ảnh 2D",
-                    current_beat=idx_i,
-                    total_beats=total,
-                )
+            img_res = generate_core_scene_images(
+                img_specs,
+                project_dir=folder,
+                account_id=account_id,
+                api_token=api_token,
+                model=cf_model,
+                seed=derive_project_seed(job.slug),
+                overwrite=overwrite_images,
+                economy_mode=economy_mode,
+                fail_fast=False,
+                on_scene_progress=_on_prep_progress,
+                on_scene_saved=_on_prep_saved,
+                check_cancel=job.token.check,
+            )
+            warnings.extend(img_res.warnings)
+            generated_images = img_res.generated
 
             job._progress(
                 100.0,
