@@ -66,11 +66,34 @@ def test_wave0_process_tree_profiler_extract_frame_and_pipe_writer(tmp_path: Pat
     try:
         profiler.track_proc(child)
         time.sleep(0.2)
-        cpu_pct, rss_mb = profiler.sample()
+        rss_mb, cpu_pct = profiler.sample()
         assert cpu_pct >= 0.0
         assert rss_mb > 0.0
+        assert profiler.peak_rss_mb >= rss_mb
+        assert profiler.peak_children_count >= 1
     finally:
         child.wait(timeout=5)
+
+    # 1b. Bộ đọc `/proc/<pid>/stat` (Linux CI không cài psutil): comm có ngoặc & cây con
+    proc_dir = tmp_path / "proc"
+    (proc_dir / "100").mkdir(parents=True)
+    (proc_dir / "101").mkdir(parents=True)
+    (proc_dir / "100" / "stat").write_text(
+        "100 (python (main)) S 1 1 1 0 -1 0 0 0 0 0 50 10 0 0 20 0 1 0 1000 0 2048\n",
+        encoding="utf-8",
+    )
+    (proc_dir / "101" / "stat").write_text(
+        "101 (ffmpeg worker) S 100 1 1 0 -1 0 0 0 0 0 150 50 0 0 20 0 1 0 1000 0 4096\n",
+        encoding="utf-8",
+    )
+    sysconf = getattr(__import__("os"), "sysconf", None)
+    pg_sz = int(sysconf("SC_PAGESIZE")) if callable(sysconf) else 4096
+    hz = max(1, int(sysconf("SC_CLK_TCK")) if callable(sysconf) else 100)
+    proc_snap = ffmpeg_utils._sample_linux_proc_tree(100, proc_root=proc_dir)
+    assert set(proc_snap.keys()) == {100, 101}
+    assert proc_snap[100][0] == "python (main)"
+    assert abs(proc_snap[101][1] - (4096 * pg_sz) / (1024.0 * 1024.0)) < 1e-6
+    assert abs(proc_snap[101][2] - (200.0 / float(hz))) < 1e-6
 
     # 2. extract_frame_rgb trên MP4 lavfi thật
     mp4 = tmp_path / "lavfi.mp4"

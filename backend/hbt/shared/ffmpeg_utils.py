@@ -279,6 +279,60 @@ def extract_frame_rgb(
     return None
 
 
+def _sample_linux_proc_tree(
+    target_root: int,
+    *,
+    extra_pids: Sequence[int] = (),
+    proc_root: Path = Path("/proc"),
+) -> dict[int, tuple[str, float, float]]:
+    """Đọc `/proc/<pid>/stat` (không cần `psutil`) trả `{pid: (comm, rss_mb, cpu_s)}`."""
+    sysconf = getattr(os, "sysconf", None)
+    page_size = int(sysconf("SC_PAGESIZE")) if callable(sysconf) else 4096
+    clk_tck = max(1, int(sysconf("SC_CLK_TCK")) if callable(sysconf) else 100)
+    parsed: dict[int, tuple[str, float, float]] = {}
+    children: dict[int, list[int]] = {}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lp, rp = raw.find("("), raw.rfind(")")
+        if lp < 0 or rp <= lp:
+            continue
+        comm = raw[lp + 1 : rp]
+        rest = raw[rp + 2 :].split()
+        if len(rest) <= 21:
+            continue
+        try:
+            ppid = int(rest[1])
+            cpu_s = (int(rest[11]) + int(rest[12])) / float(clk_tck)
+            rss_mb = (int(rest[21]) * page_size) / (1024.0 * 1024.0)
+        except ValueError:
+            continue
+        parsed[pid] = (comm, rss_mb, cpu_s)
+        children.setdefault(ppid, []).append(pid)
+
+    out: dict[int, tuple[str, float, float]] = {}
+    stack = [target_root, *(int(p) for p in extra_pids if p > 0)]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        if cur in parsed:
+            out[cur] = parsed[cur]
+        stack.extend(children.get(cur, []))
+    return out
+
+
 def sample_process_tree(
     root_pid: int | None = None,
     *,
@@ -382,7 +436,12 @@ def sample_process_tree(
                 k32.CloseHandle(h)
         return out
 
-    # POSIX fallback via psutil if installed, else self process only
+    # Linux `/proc` fallback không phụ thuộc `psutil`, kế tiếp mới thử `psutil` rồi `resource`
+    if Path("/proc").is_dir():
+        proc_snap = _sample_linux_proc_tree(target_root, extra_pids=extra_pids)
+        if proc_snap:
+            return proc_snap
+
     try:
         import psutil  # type: ignore[import-untyped]
 
@@ -407,8 +466,18 @@ def sample_process_tree(
                 pass
         return out_posix
     except Exception:
+        import sys
+
         t_now = os.times()
-        return {target_root: ("python", 0.0, float(t_now.user + t_now.system))}
+        rss_mb = 0.0
+        try:
+            import resource
+
+            ru = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            rss_mb = ru / (1024.0 * 1024.0) if sys.platform == "darwin" else ru / 1024.0
+        except Exception:
+            pass
+        return {target_root: ("python", rss_mb, float(t_now.user + t_now.system))}
 
 
 class ProcessTreeProfiler:
