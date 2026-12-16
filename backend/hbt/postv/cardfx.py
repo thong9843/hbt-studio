@@ -28,6 +28,7 @@ from hbt.postv.models import PostvProject, PostvSegment
 CARD_CODE = cache.code_digest(_card, sys.modules[__name__])
 DEFAULT_CARD = {"hook": "hook", "post": "post", "comment": "comment", "commentary": "none"}
 ADJACENT = 1e-6
+MAX_FFCONCAT_SLICE_S = 0.25
 
 
 @dataclass(frozen=True)
@@ -304,6 +305,51 @@ def write_card_concat(asset: CardAsset, seconds: float, path: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def write_card_concat_slice(
+    asset: CardAsset,
+    card_seconds: float,
+    rel_start: float,
+    rel_end: float,
+    path: Path,
+    *,
+    max_slice_s: float = MAX_FFCONCAT_SLICE_S,
+) -> bool:
+    """Cắt ffconcat của một thẻ theo đoạn `[rel_start, rel_end)` với slice <= `max_slice_s`."""
+    lo_bound = max(0.0, float(rel_start))
+    hi_bound = min(float(card_seconds), float(rel_end))
+    if hi_bound - lo_bound <= 1e-4:
+        return False
+
+    states = [(p, t) for p, t in asset.states if t < card_seconds - 1e-3]
+    if not states:
+        return False
+
+    lines = ["ffconcat version 1.0"]
+    last_png: Path | None = None
+    step_cap = max(0.05, float(max_slice_s))
+    for i, (png, at) in enumerate(states):
+        nxt = states[i + 1][1] if i + 1 < len(states) else card_seconds
+        s_lo = max(lo_bound, at)
+        s_hi = min(hi_bound, nxt)
+        if s_hi - s_lo <= 1e-4:
+            continue
+        rem = s_hi - s_lo
+        posix_p = png.resolve().as_posix().replace("'", "'\\''")
+        while rem > step_cap + 1e-4:
+            lines += [f"file '{posix_p}'", f"duration {step_cap:.6f}"]
+            rem -= step_cap
+        lines += [f"file '{posix_p}'", f"duration {rem:.6f}"]
+        last_png = png
+
+    if last_png is None:
+        return False
+    posix_last = last_png.resolve().as_posix().replace("'", "'\\''")
+    lines.append(f"file '{posix_last}'")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return True
+
+
 def _num(v: float) -> str:
     return f"{v:.4f}".rstrip("0").rstrip(".") or "0"
 
@@ -393,4 +439,101 @@ def card_chain(
         vchain,
         f"[{prev}][{vlabel}]overlay={vpos}:eval=frame:eof_action=pass:repeatlast=0:format=auto[{bg_label}]",
         f"[{bg_label}][{label}]overlay={pos}:eval=frame:eof_action=pass:repeatlast=0:format=auto[{out}]",
+    ]
+
+
+def card_chain_chunk(
+    index: int,
+    label: str,
+    asset: CardAsset,
+    span: CardSpan,
+    timing: dict,
+    tpl: dict,
+    fps: int,
+    scale: float,
+    prev: str,
+    out: str,
+    *,
+    chunk_start: float,
+    chunk_end: float,
+    video_index: int | None = None,
+    overlay_format: str = "yuv420",
+) -> list[str]:
+    """Filtergraph 1 thẻ trong `[chunk_start, chunk_end]` (xả RAM thấp, không đệm PTS xa)."""
+    _ = tpl
+    card_end = span.start + float(timing["seconds"])
+    ov_start = max(float(chunk_start), span.start)
+    ov_end = min(float(chunk_end), card_end)
+    card_rel_start = max(0.0, ov_start - span.start)
+    card_rel_end = max(card_rel_start, ov_end - span.start)
+    local_start = max(0.0, ov_start - float(chunk_start))
+
+    t_in = float(timing["in"])
+    visible = float(timing["visible"])
+    out_d = float(timing["out"])
+    has_fade_in = card_rel_start < t_in - 1e-4
+    has_fade_out = card_rel_end > visible + 1e-4
+    has_slide = bool(timing["slide"]) and has_fade_in
+
+    chain = [f"[{index}:v]fps={fps},format=rgba"]
+    if scale != 1.0:
+        chain.append(f"scale=w='round(iw*{_num(scale)})':h='round(ih*{_num(scale)})':flags=lanczos")
+    if has_fade_in or has_fade_out:
+        chain.append(f"setpts=PTS-STARTPTS+{_num(card_rel_start)}/TB")
+        if has_fade_in:
+            chain.append(f"fade=t=in:st=0:d={_num(t_in)}:alpha=1")
+        if has_fade_out:
+            chain.append(f"fade=t=out:st={_num(visible)}:d={_num(out_d)}:alpha=1")
+    chain.append(f"setpts=PTS-STARTPTS+{_num(local_start)}/TB[{label}]")
+
+    x0, y0 = asset.x * scale, asset.y * scale
+    s_rel = span.start - float(chunk_start)
+    t_minus_s = f"t-{_num(s_rel)}" if s_rel >= 0 else f"t+{_num(-s_rel)}"
+    if has_slide:
+        slide = float(timing["slide"]) * scale
+        pos = (
+            f"x={_num(x0)}:y='{_num(y0)}+{_num(slide)}*pow(max(1-({t_minus_s})/{_num(t_in)},0),3)'"
+        )
+        eval_mode = "frame"
+    else:
+        pos = f"x={_num(x0)}:y={_num(y0)}"
+        eval_mode = "init"
+
+    if video_index is None or asset.video_box is None:
+        return [
+            ",".join(chain),
+            f"[{prev}][{label}]overlay={pos}:eval={eval_mode}:eof_action=pass:repeatlast=0:format={overlay_format}[{out}]",
+        ]
+
+    rx, ry, vw, vh = asset.video_box
+    svw = _even(max(2, round(vw * scale)))
+    svh = _even(max(2, round(vh * scale)))
+    vx, vy = x0 + rx * scale, y0 + ry * scale
+    if has_slide:
+        slide = float(timing["slide"]) * scale
+        vpos = (
+            f"x={_num(vx)}:y='{_num(vy)}+{_num(slide)}*pow(max(1-({t_minus_s})/{_num(t_in)},0),3)'"
+        )
+    else:
+        vpos = f"x={_num(vx)}:y={_num(vy)}"
+
+    vlabel = f"{label}_vid"
+    bg_label = f"{label}_bg"
+    v_parts = [
+        f"[{video_index}:v]fps={fps},setsar=1",
+        f"scale={svw}:{svh}:force_original_aspect_ratio=increase:flags=bilinear",
+        f"crop={svw}:{svh},format=rgba",
+    ]
+    if has_fade_in or has_fade_out:
+        v_parts.append(f"setpts=PTS-STARTPTS+{_num(card_rel_start)}/TB")
+        if has_fade_in:
+            v_parts.append(f"fade=t=in:st=0:d={_num(t_in)}:alpha=1")
+        if has_fade_out:
+            v_parts.append(f"fade=t=out:st={_num(visible)}:d={_num(out_d)}:alpha=1")
+    v_parts.append(f"setpts=PTS-STARTPTS+{_num(local_start)}/TB[{vlabel}]")
+    return [
+        ",".join(chain),
+        ",".join(v_parts),
+        f"[{prev}][{vlabel}]overlay={vpos}:eval={eval_mode}:eof_action=pass:repeatlast=0:format={overlay_format}[{bg_label}]",
+        f"[{bg_label}][{label}]overlay={pos}:eval={eval_mode}:eof_action=pass:repeatlast=0:format={overlay_format}[{out}]",
     ]

@@ -749,6 +749,7 @@ def mix_voice_with_bgm_ducking(
     highpass_hz: int | None = None,
     normalize_voice_lufs: float | None = None,
     bgm_prenorm_lufs: float | None = None,
+    max_sfx_volume: float = 0.48,
 ) -> float | None:
     """Trộn giọng + BGM (-27 LUFS) + SFX + ducking & 2-pass `-14.0 LUFS` @ 48kHz."""
     out_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -809,8 +810,9 @@ def mix_voice_with_bgm_ducking(
         inputs.extend(["-i", str(sp)])
         lbl = f"[sfx{sfx_i}]"
         delay_val = max(0, int(delay_ms))
+        max_vol = max(0.15, float(max_sfx_volume))
         vol = (
-            max(0.15, min(0.48, float(sfx_volumes[sfx_i])))
+            max(0.15, min(max_vol, float(sfx_volumes[sfx_i])))
             if sfx_volumes is not None and sfx_i < len(sfx_volumes)
             else 0.36
         )

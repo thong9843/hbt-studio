@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import random
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from hbt.library import MusicLibrary
 from hbt.models import Music
@@ -147,9 +149,17 @@ def run_postv_auto(manager: JobManager, job: Job) -> None:
                 duration_sec=float(getattr(render_res, "duration", 0.0) or 0.0),
                 publish_path=render_res.publish,
             )
+            publish_kit_data: dict[str, Any] | None = None
+            kit_json = render_res.job_dir / "publish_kit.json"
+            if kit_json.is_file():
+                try:
+                    publish_kit_data = json.loads(kit_json.read_text(encoding="utf-8"))
+                except Exception:
+                    publish_kit_data = None
             output = {
                 "video": rel(render_res.video),
                 "publish": rel(render_res.publish),
+                "publish_kit": publish_kit_data,
                 "preview_seconds": 10.0,
                 "project": loaded_proj.model_dump(mode="json"),
             }
@@ -173,15 +183,21 @@ def run_postv_quick(manager: JobManager, job: Job) -> None:
         vpath = manager.storage.workspace_dir / vrel
         if not vpath.is_file():
             vpath = manager.storage.project_dir(job.slug) / vrel
+        if not vpath.is_file() and Path(vrel).is_file():
+            vpath = Path(vrel)
         if vpath.is_file():
             try:
                 ptitle = manager.storage.load_any(job.slug).title
             except Exception:  # noqa: BLE001
                 ptitle = job.slug
+            cover_cand = vpath.parent / "cover_9x16.jpg"
+            pub_cand = vpath.parent / "publish.txt"
             manager._upsert_render_index(
                 engine="postv",
                 slug=job.slug,
                 title=ptitle,
                 video_path=vpath,
+                cover_path=cover_cand if cover_cand.is_file() else "",
                 duration_sec=float(job.output.get("duration") or 0.0),
+                publish_path=pub_cand if pub_cand.is_file() else None,
             )

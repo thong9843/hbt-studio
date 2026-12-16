@@ -11,6 +11,7 @@ Chuỗi 6 bước tự động:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import random
@@ -1176,9 +1177,12 @@ def _step_script(
     if music_opt == "none":
         project.music = None
     elif project.music is None or preferred_music:
+        ws_dir = getattr(getattr(job_manager, "storage", None), "workspace_dir", None)
         track = pick_default_bgm(
             getattr(job_manager, "library_dir", None),
             preferred_id=preferred_music if isinstance(preferred_music, str) else None,
+            workspace_dir=ws_dir,
+            record_usage=True,
         )
         if track and track.path.is_file():
             # Chép file BGM đầu vào thư mục project nếu có, giữ nguyên credit
@@ -1386,11 +1390,20 @@ def _step_render(
             "Gợi ý: Trên Threads cuộn và bấm Xem thêm bình luận trước khi copy cả trang."
         )
 
+    publish_kit_data: dict[str, Any] | None = None
+    kit_json = res.job_dir / "publish_kit.json"
+    if kit_json.is_file():
+        try:
+            publish_kit_data = json.loads(kit_json.read_text(encoding="utf-8"))
+        except Exception:
+            publish_kit_data = None
+
     output = {
         "video": _safe_rel(job_manager.storage, res.video),
         "cover": _safe_rel(job_manager.storage, res.cover),
         "youtube_cover": _safe_rel(job_manager.storage, res.youtube_cover),
         "publish": _safe_rel(job_manager.storage, res.publish),
+        "publish_kit": publish_kit_data,
         "log": _safe_rel(job_manager.storage, res.log),
         "duration": duration_rounded,
         "fps": res.fps,

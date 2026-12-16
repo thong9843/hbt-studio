@@ -122,3 +122,25 @@ def test_red_spotlight_3x2_extreme_top_focus_clears_label_and_hook_text(tmp_path
         assert res.label_gap_px_3x2 >= RED_SPOTLIGHT_MIN_LABEL_GAP_PX
         assert res.circle_bbox_3x2[1] >= res.label_bbox_3x2[3] + RED_SPOTLIGHT_MIN_LABEL_GAP_PX
         assert res.circle_bbox_3x2[3] <= res.text_bbox_3x2[1]
+
+
+def test_red_spotlight_3x2_default_focus_clears_series_label(tmp_path: Path) -> None:
+    p1 = _make_subject_image(tmp_path / "p1.png", size=(1080, 1920))
+    res = generate_thumbnail_pro(
+        p1,
+        tmp_path / "default_focus",
+        hook_text="Sự thật bất ngờ",
+        preset="red_spotlight",
+        series="Hay Biết Tuốt",
+        brand_dir=BRAND_DIR,
+        focus_xy=None,
+        size_3x2=YOUTUBE_3X2_SIZE,
+    )
+    assert res.circle_bbox_3x2 is not None
+    assert res.label_bbox_3x2 is not None
+    assert res.text_bbox_3x2 is not None
+    assert res.label_gap_px_3x2 is not None
+    assert res.label_gap_px_3x2 > 0
+    assert res.label_gap_px_3x2 >= RED_SPOTLIGHT_MIN_LABEL_GAP_PX
+    assert res.circle_bbox_3x2[1] > res.label_bbox_3x2[3]
+    assert res.circle_bbox_3x2[3] < res.text_bbox_3x2[1]
