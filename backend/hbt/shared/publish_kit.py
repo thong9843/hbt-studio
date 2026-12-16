@@ -498,7 +498,7 @@ def build_publish_kit(
     series: str = "",
     use_llm: bool = True,
     api_key: str | None = None,
-    timeout: float = 10.0,
+    timeout: float = 15.0,
     transport: httpx.BaseTransport | None = None,
     engine: str = "core",
     source_credit: str = "",

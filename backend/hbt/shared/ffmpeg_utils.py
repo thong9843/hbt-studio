@@ -712,13 +712,22 @@ def normalize_outro_clip(
     height: int = 1920,
     fps: int = 60,
     duration_s: float = 4.0,
+    trim_start_s: float = 0.12,
 ) -> Path:
-    """Chuẩn hóa clip outro 1-pass (H.264 High/L4.1, timescale 15360, `-an`) khớp segment concat."""
+    """Chuẩn hóa outro 1-pass (H.264 High/L4.1, timescale 15360, `-an`), cắt frame đen đầu."""
     out_p = Path(out_mp4)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = out_p.with_name(f"{out_p.stem}.tmp.mp4")
+    # Cắt bỏ đoạn fade đen đầu outro (~0.12s) rồi clone frame cuối vừa đủ để giữ đúng duration_s
+    lead_cut = max(0.0, float(trim_start_s))
+    trim_head = f"trim=start={lead_cut:.3f},setpts=PTS-STARTPTS," if lead_cut > 0.0 else ""
+    tpad_tail = (
+        f"tpad=stop_mode=clone:stop_duration={lead_cut + 0.15:.3f}," if lead_cut > 0.0 else ""
+    )
     vf = (
-        f"fps={int(fps)},scale={int(width)}:{int(height)}:flags=lanczos,"
+        f"fps={int(fps)},{trim_head}"
+        f"scale={int(width)}:{int(height)}:flags=lanczos,"
+        f"{tpad_tail}trim=duration={duration_s:.3f},setpts=PTS-STARTPTS,"
         f"format=yuv420p,setsar=1,settb=1/15360"
     )
     try:
