@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../api/endpoints';
+import type { ChatRadarIdea } from '../../api/types';
 import { StudioTopBar } from '../../components/studio/StudioTopBar';
 import { Button } from '../../components/ui/Button';
 import { StudioSelect } from '../../components/ui/StudioSelect';
@@ -29,6 +30,13 @@ const DURATION_OPTIONS = [
   { id: '300', label: '5 phút (300s)' },
 ];
 
+const RADAR_CHIPS = [
+  { id: 'cong_so', label: vi.chatting.radar.chips.cong_so },
+  { id: 'tinh_cam', label: vi.chatting.radar.chips.tinh_cam },
+  { id: 'gia_dinh', label: vi.chatting.radar.chips.gia_dinh },
+  { id: 'hai_huoc', label: vi.chatting.radar.chips.hai_huoc },
+] as const;
+
 export function ChattingHome() {
   const navigate = useNavigate();
   const renderJob = useRenderJobStatus();
@@ -50,6 +58,10 @@ export function ChattingHome() {
   const [autoFetchOnline, setAutoFetchOnline] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [radarIdeas, setRadarIdeas] = useState<ChatRadarIdea[]>([]);
+  const [radarNotice, setRadarNotice] = useState<string | null>(null);
+  const [radarLoading, setRadarLoading] = useState(false);
+  const [activeRadarChip, setActiveRadarChip] = useState<string | null>(null);
 
   // 1. Kiểm tra trạng thái Ollama
   const { data: status, isLoading: isStatusLoading } = useQuery({
@@ -109,6 +121,38 @@ export function ChattingHome() {
     } catch (err) {
       console.error(err);
     }
+  };
+
+  const handleDiscover = async (source: 'reddit' | 'topic', topicHint = '') => {
+    setRadarLoading(true);
+    setRadarNotice(null);
+    setActiveRadarChip(source === 'reddit' ? 'reddit' : topicHint || null);
+    try {
+      const res = await api.discoverChattingIdeas({
+        source,
+        topic_hint: topicHint,
+        limit: 5,
+      });
+      setRadarIdeas(res.ideas || []);
+      if (res.notice) {
+        setRadarNotice(res.notice);
+      }
+    } catch {
+      setRadarNotice(vi.chatting.radar.errorFallback);
+    } finally {
+      setRadarLoading(false);
+    }
+  };
+
+  const handlePickIdea = (idea: ChatRadarIdea) => {
+    const charsLine =
+      idea.suggested_characters.length > 0
+        ? `\nNhân vật gợi ý: ${idea.suggested_characters.join(', ')}`
+        : '';
+    const srcLine = idea.source_url ? `\nNguồn tham khảo: ${idea.source_url}` : '';
+    setIsDirectScript(false);
+    setPlatform(idea.platform_hint === 'instagram' ? 'instagram' : 'messenger');
+    setInputText(`${idea.title}\n${idea.hook}\n${idea.premise}${charsLine}${srcLine}`);
   };
 
   const isGeminiMissing =
@@ -290,6 +334,86 @@ export function ChattingHome() {
             </Button>
           </div>
         </div>
+
+        {/* Khối Story Radar & Ý tưởng 1 chạm */}
+        <section
+          aria-label={vi.chatting.radar.title}
+          className="mt-6 rounded-card border border-line bg-card p-5 shadow-card"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-body font-bold text-text">{vi.chatting.radar.title}</h2>
+              <p className="mt-0.5 text-tiny text-muted">{vi.chatting.radar.hint}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={radarLoading || isSubmitting}
+                onClick={() => handleDiscover('reddit')}
+                className={`rounded-full px-3.5 py-1.5 text-tiny font-bold transition-colors focus:outline-none focus:ring-2 focus:ring-accent ${
+                  activeRadarChip === 'reddit'
+                    ? 'bg-primary text-on-primary'
+                    : 'bg-accent text-on-accent hover:opacity-90'
+                }`}
+              >
+                {radarLoading && activeRadarChip === 'reddit'
+                  ? vi.chatting.radar.hunting
+                  : vi.chatting.radar.huntHotBtn}
+              </button>
+              {RADAR_CHIPS.map((chip) => {
+                const selected = activeRadarChip === chip.id;
+                return (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    disabled={radarLoading || isSubmitting}
+                    onClick={() => handleDiscover('topic', chip.id)}
+                    className={`rounded-full px-3 py-1.5 text-tiny font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-accent ${
+                      selected ? 'bg-primary text-on-primary' : 'bg-soft text-text hover:bg-soft-2'
+                    }`}
+                  >
+                    {chip.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {radarNotice && (
+            <p className="mt-3 rounded-xl bg-soft-2 px-3 py-2 text-tiny font-medium text-muted">
+              {radarNotice}
+            </p>
+          )}
+
+          {radarIdeas.length > 0 && (
+            <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+              {radarIdeas.map((idea, idx) => (
+                <button
+                  key={`${idea.title}-${idx}`}
+                  type="button"
+                  onClick={() => handlePickIdea(idea)}
+                  className="flex flex-col items-start justify-between rounded-2xl border border-line bg-soft-2 p-3.5 text-left transition-transform hover:-translate-y-0.5 focus:outline-none focus:ring-2 focus:ring-accent"
+                >
+                  <div className="w-full">
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="rounded-full bg-card px-2 py-0.5 text-[11px] font-bold uppercase text-muted">
+                        {idea.platform_hint}
+                      </span>
+                      <span className="text-[11px] font-semibold text-muted">
+                        {idea.suggested_characters.join(' · ')}
+                      </span>
+                    </div>
+                    <h3 className="text-small font-bold text-text">{idea.title}</h3>
+                    <p className="mt-1 line-clamp-2 text-tiny text-muted">{idea.hook}</p>
+                  </div>
+                  <span className="mt-2.5 text-tiny font-bold text-text underline">
+                    {vi.chatting.radar.useIdeaBtn}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
 
         {/* Lưới dự án Chatting gần đây */}
         <div className="mt-12">
