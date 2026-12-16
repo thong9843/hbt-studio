@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import random
 import re
 import threading
@@ -65,6 +64,9 @@ STAGE_PROGRESS = {
     STAGE_RENDER: 95.0,
     STAGE_DONE: 100.0,
 }
+
+DEFAULT_USE_AI_RANKER: bool = True
+DEFAULT_USE_AI_VOICE: bool = True
 
 
 def _setup_auto_logger(workspace_dir: Path | None) -> logging.Logger:
@@ -848,11 +850,9 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
         key=lambda c: (-score_comment(c, _subtree_count(c.id)), c.id),
     )
 
-    # Tầng 2 AI Curator (mặc định bật ngoài pytest, hoặc khi caller truyền use_ai_ranker=True)
+    # Tầng 2 AI Curator (hoặc khi caller truyền use_ai_ranker=True/False tường minh)
     explicit_ai = options.get("use_ai_ranker")
-    use_ai = (
-        bool(explicit_ai) if explicit_ai is not None else (not os.getenv("PYTEST_CURRENT_TEST"))
-    )
+    use_ai = bool(explicit_ai) if explicit_ai is not None else DEFAULT_USE_AI_RANKER
     explicit_max = options.get("max_comments")
     max_pick = int(explicit_max) if explicit_max is not None else MAX_AUTO_COMMENTS
 
@@ -1104,9 +1104,7 @@ def _step_script(
     if explicit_ai_voice is None:
         explicit_ai_voice = options.get("use_ai_ranker")
     use_ai_voice = (
-        bool(explicit_ai_voice)
-        if explicit_ai_voice is not None
-        else (not os.getenv("PYTEST_CURRENT_TEST"))
+        bool(explicit_ai_voice) if explicit_ai_voice is not None else DEFAULT_USE_AI_VOICE
     )
     normalized_voices = normalize_segments_voice_with_llm(
         [raw for _, raw in raw_segments],

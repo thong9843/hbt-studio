@@ -5,16 +5,23 @@ from __future__ import annotations
 import logging
 import random
 import re
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from hbt.chatting.audio import build_bgm_playlist, list_music_files, render_bgm_playlist_wav
 from hbt.config import REPO_ROOT
 from hbt.library import MusicLibrary
 from hbt.models import Music
-from hbt.pipeline.ffutil import ffmpeg_exe
 from hbt.postv.models import PostvProject
+from hbt.shared.audio_mix import (
+    BGM_PRENORM_LUFS,
+    MASTER_SR,
+    build_bgm_playlist,
+    list_music_files,
+    render_bgm_playlist_wav,
+)
+from hbt.shared.audio_mix import (
+    prepare_sfx_clip as _shared_prepare_sfx_clip,
+)
 
 SFX_EXTS = (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac")
 _TRANSITION_KEYWORDS = ("swoosh", "whoosh", "pop", "retrieve", "ting", "chime", "click", "swipe")
@@ -167,6 +174,8 @@ def build_postv_bgm_playlist_wav(
         crossfade_s=crossfade_s,
         fade_out_s=2.0,
         volume_db=None,
+        bgm_lufs=BGM_PRENORM_LUFS,
+        sample_rate=MASTER_SR,
     )
     return playlist
 
@@ -202,33 +211,8 @@ def prepare_sfx_clip(
     max_duration: float = 0.75,
     fade_out: float = 0.12,
 ) -> Path:
-    """Giải mã, cắt gọn theo `max_duration` và fade-out mượt cho một clip SFX/meme."""
+    """Giải mã, cắt gọn theo `max_duration` @ 48kHz stereo clamped cho clip SFX/meme."""
+    _ = fade_out
     if out_wav.is_file() and out_wav.stat().st_size > 1000:
         return out_wav
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
-    dur = max(0.15, float(max_duration))
-    fo = min(max(0.05, float(fade_out)), dur * 0.45)
-    st = max(0.0, dur - fo)
-    af = f"afade=t=in:st=0:d=0.015,afade=t=out:st={st:.4f}:d={fo:.4f}"
-    cmd = [
-        ffmpeg_exe(),
-        "-v",
-        "error",
-        "-y",
-        "-threads",
-        "2",
-        "-i",
-        str(src),
-        "-t",
-        f"{dur:.4f}",
-        "-vn",
-        "-ac",
-        "2",
-        "-ar",
-        "48000",
-        "-af",
-        af,
-        str(out_wav),
-    ]
-    subprocess.run(cmd, check=True)
-    return out_wav
+    return _shared_prepare_sfx_clip(src, out_wav, max_dur_s=max_duration, sample_rate=MASTER_SR)

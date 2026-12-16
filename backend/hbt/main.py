@@ -38,9 +38,9 @@ from hbt.library import MusicLibrary
 from hbt.postv.backgrounds import BackgroundLibrary
 from hbt.postv.censor import CensorStore
 from hbt.postv.memes import MemeLibrary
-from hbt.postv.voice import VieNeuProvider, VoiceProvider
 from hbt.sensitive import SensitiveStore
 from hbt.shared.db.media_index import init_db, sync_renders_from_disk
+from hbt.shared.tts import VieNeuProvider, VoiceProvider
 from hbt.state import AppState
 from hbt.storage import (
     BadRequest,

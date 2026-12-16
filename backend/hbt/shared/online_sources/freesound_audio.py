@@ -9,8 +9,8 @@ from typing import Any, Literal
 
 import httpx
 
-from hbt.pipeline.ffutil import media_duration
 from hbt.shared.audio_utils import normalize_audio_lufs
+from hbt.shared.ffmpeg_utils import media_duration
 from hbt.shared.fs_utils import safe_slug
 
 FREESOUND_SEARCH_API = "https://freesound.org/apiv2/search/text/"

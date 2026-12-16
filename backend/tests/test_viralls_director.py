@@ -67,7 +67,7 @@ def _make_sample_video(path: Path, duration: float = 16.0) -> Path:
 
 def test_director_model_fallback_chain_never_uses_2x() -> None:
     chain = resolve_viralls_director_model("gemini-3.6-flash")
-    assert chain == ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert chain == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
     assert all("gemini-2." not in m for m in chain)
     assert resolve_viralls_director_model("gemini-3.5-flash-lite") == [
         "gemini-3.5-flash-lite",

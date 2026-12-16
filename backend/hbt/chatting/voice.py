@@ -10,9 +10,9 @@ from pathlib import Path
 
 from hbt.chatting.models import ChatDoc
 from hbt.chatting.sources import is_scene_transition
-from hbt.pipeline.ffutil import media_duration
-from hbt.postv.censor import CensorStore, compile_censor, find_censor_hits
-from hbt.postv.voice import SynthItem, VoiceProvider
+from hbt.shared.ffmpeg_utils import media_duration
+from hbt.shared.tts import SynthItem, VoiceProvider
+from hbt.shared.tts_pronunciation import EMOJI_REGEX, normalize_chat_tts
 
 logger = logging.getLogger(__name__)
 
@@ -202,26 +202,10 @@ TIME_PATTERNS = [
     re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM|am|pm)?\b"),
 ]
 
-_TTS_SLANG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\b(\d{1,2})h(\d{1,2})\b", re.IGNORECASE), r"\1 giờ \2"),
-    (re.compile(r"\b(\d{1,2})h\b", re.IGNORECASE), r"\1 giờ"),
-    (re.compile(r"\b(\d+)p\b", re.IGNORECASE), r"\1 phút"),
-    (re.compile(r"\b(\d+)k\b", re.IGNORECASE), r"\1 nghìn"),
-    (re.compile(r"\brep\b", re.IGNORECASE), "rép"),
-    (re.compile(r"\bcrush\b", re.IGNORECASE), "cờ rớt"),
-    (re.compile(r"\b(?:inbox|ib)\b", re.IGNORECASE), "in bốc"),
-    (re.compile(r"\bfb\b", re.IGNORECASE), "phây búc"),
-)
-
 
 def normalize_vietnamese_for_tts(text: str) -> str:
     """Chuẩn hóa giờ viết tắt & từ lóng chat sang cách đọc tiếng Việt tự nhiên cho VieNeu-TTS."""
-    s = (text or "").strip()
-    if not s:
-        return ""
-    for pat, repl in _TTS_SLANG_RULES:
-        s = pat.sub(repl, s)
-    return re.sub(r"\s+", " ", s).strip()
+    return normalize_chat_tts(text)
 
 
 META_PATTERNS = [
@@ -231,12 +215,6 @@ META_PATTERNS = [
 
 PAREN_ACTION_PATTERN = re.compile(r"\(.*?\)", re.DOTALL)
 BRACKET_META_PATTERN = re.compile(r"\[.*?\]", re.DOTALL)
-
-EMOJI_REGEX = re.compile(
-    r"(\u00a9|\u00ae|[\u2000-\u3300]|\ud83c[\ud000-\udfff]|\ud83d[\ud000-\udfff]|\ud83e[\ud000-\udfff]|[\U00010000-\U0010ffff])"
-    r"(?:[\ufe00-\ufe0f]|[\U0001F3FB-\U0001F3FF]|\u200d(?:\u00a9|\u00ae|[\u2000-\u3300]|\ud83c[\ud000-\udfff]|\ud83d[\ud000-\udfff]|\ud83e[\ud000-\udfff]|[\U00010000-\U0010ffff])(?:[\ufe00-\ufe0f]|[\U0001F3FB-\U0001F3FF])?)*",
-    re.UNICODE,
-)
 
 
 def clean_spoken_text(text: str) -> str:
@@ -295,17 +273,6 @@ def get_wav_duration(wav_path: Path) -> float:
     except Exception:
         dur = media_duration(wav_path)
         return dur if dur is not None else 1.0
-
-
-def check_censor_text(workspace_dir: Path, text: str) -> bool:
-    """Kiểm tra có từ che K-41 trong text không."""
-    try:
-        store = CensorStore(workspace_dir)
-        matchers = compile_censor(store.load().words)
-        hits = find_censor_hits(text, matchers)
-        return len(hits) > 0
-    except Exception:
-        return False
 
 
 def synthesize_chat_voices(

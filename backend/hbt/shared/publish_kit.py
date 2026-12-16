@@ -27,6 +27,7 @@ from hbt.shared.llm.gemini import generate_structured_json
 logger = logging.getLogger(__name__)
 
 PUBLISH_KIT_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_USE_LLM: bool = True
 MAX_TITLE_CHARS = 65
 MIN_HASHTAGS = 5
 MAX_HASHTAGS = 8
@@ -525,9 +526,7 @@ def build_publish_kit(
         wikimedia_credits=wikimedia_credits,
     )
 
-    # Trong pytest không gọi mạng thật trừ khi test truyền mock transport hoặc api_key tường minh
-    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-    if not use_llm or (in_pytest and transport is None and api_key is None):
+    if not use_llm or (not DEFAULT_USE_LLM and transport is None and api_key is None):
         return offline_kit
 
     seg_preview = "\n".join(

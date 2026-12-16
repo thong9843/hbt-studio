@@ -12,8 +12,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
-from hbt.pipeline.ffutil import ffmpeg_exe
-from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS, probe_media_info
+from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS, ffmpeg_exe, probe_media_info
 from hbt.viralls.contracts import (
     MediaBeatSpec,
     MediaPlan,
@@ -26,8 +25,11 @@ from hbt.viralls.director.blueprint import (
 )
 from hbt.viralls.director.story_director import compute_tile_dhash64, dhash_hamming
 from hbt.viralls.media.wikimedia_filter import (
+    _has_foreign_brand_cooccurrence,
+    extract_subject_tokens,
     normalize_wikimedia_series_key,
     resolve_wikimedia_for_beat,
+    subject_matches_candidate,
 )
 from hbt.viralls.models import ShotInfo, VirallsProject, WikimediaCredit
 
@@ -167,6 +169,25 @@ def count_zoom_snapback_events(plan: MediaPlan) -> int:
                     events += 1
             prev = sc
     return events
+
+
+def count_foreign_brand_broll(beats: Sequence[MediaBeatSpec], story_subject: str) -> int:
+    """Đếm số beat dùng ảnh B-roll mang tên hãng đối thủ ngoài `story_subject`."""
+    target_brands, _ = extract_subject_tokens(story_subject)
+    if not target_brands:
+        return 0
+    foreign = 0
+    for beat in beats:
+        parts: list[str] = []
+        if beat.wikimedia_credit is not None:
+            parts.extend([beat.wikimedia_credit.title, beat.wikimedia_credit.artist])
+        for sc in beat.subclips:
+            if sc.visual_source == "wikimedia_photo" and sc.image_path:
+                parts.append(Path(sc.image_path).stem.replace("_", " ").replace("-", " "))
+        hay = " ".join(p for p in parts if p).strip()
+        if hay and _has_foreign_brand_cooccurrence(hay, target_brands=target_brands):
+            foreign += 1
+    return foreign
 
 
 def _rgb_hist8_norm(arr: np.ndarray) -> np.ndarray:
@@ -853,8 +874,18 @@ def build_media_plan(
                     used_clusters.add(wiki_key)
                     prev_cluster_id = wiki_key
                     prev_was_talking_head = False
+                    wiki_hay = " ".join(
+                        p
+                        for p in (
+                            b_model.broll_credit if b_model else "",
+                            Path(pre_wiki_path).stem.replace("_", " ").replace("-", " "),
+                        )
+                        if p
+                    )
+                    is_subj_match = subject_matches_candidate(story_subject, wiki_hay)
                     total_wiki_count += 1
-                    matched_wiki_count += 1
+                    if is_subj_match:
+                        matched_wiki_count += 1
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -867,7 +898,7 @@ def build_media_plan(
                             motion_style=motion,
                             visual_cluster_id=wiki_key,
                             is_static_clip=True,
-                            subject_matched_wikimedia=True,
+                            subject_matched_wikimedia=is_subj_match,
                         )
                     )
                     continue
@@ -896,8 +927,12 @@ def build_media_plan(
                     used_clusters.add(cid)
                     prev_cluster_id = cid
                     prev_was_talking_head = False
+                    is_subj_match = subject_matches_candidate(
+                        story_subject, f"{cred.title} {cred.artist}"
+                    )
                     total_wiki_count += 1
-                    matched_wiki_count += 1
+                    if is_subj_match:
+                        matched_wiki_count += 1
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -910,7 +945,7 @@ def build_media_plan(
                             motion_style=motion,
                             visual_cluster_id=cid,
                             is_static_clip=True,
-                            subject_matched_wikimedia=True,
+                            subject_matched_wikimedia=is_subj_match,
                         )
                     )
                     continue
@@ -975,8 +1010,12 @@ def build_media_plan(
                     used_clusters.add(cid)
                     prev_cluster_id = cid
                     prev_was_talking_head = False
+                    is_subj_match = subject_matches_candidate(
+                        story_subject, f"{cred.title} {cred.artist}"
+                    )
                     total_wiki_count += 1
-                    matched_wiki_count += 1
+                    if is_subj_match:
+                        matched_wiki_count += 1
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -989,7 +1028,7 @@ def build_media_plan(
                             motion_style=motion,
                             visual_cluster_id=cid,
                             is_static_clip=True,
-                            subject_matched_wikimedia=True,
+                            subject_matched_wikimedia=is_subj_match,
                         )
                     )
                     continue
@@ -1051,8 +1090,12 @@ def build_media_plan(
                     used_clusters.add(cid)
                     prev_cluster_id = cid
                     prev_was_talking_head = False
+                    is_subj_match = subject_matches_candidate(
+                        story_subject, f"{cred.title} {cred.artist}"
+                    )
                     total_wiki_count += 1
-                    matched_wiki_count += 1
+                    if is_subj_match:
+                        matched_wiki_count += 1
                     subclips.append(
                         MediaSubClip(
                             visual_source="wikimedia_photo",
@@ -1065,7 +1108,7 @@ def build_media_plan(
                             motion_style=motion,
                             visual_cluster_id=cid,
                             is_static_clip=True,
-                            subject_matched_wikimedia=True,
+                            subject_matched_wikimedia=is_subj_match,
                         )
                     )
                     continue
@@ -1139,6 +1182,7 @@ def build_media_plan(
             )
         )
 
+    foreign_broll = count_foreign_brand_broll(locked_beats, story_subject)
     tmp_plan = MediaPlan(
         source_path=src,
         source_width=src_w,
@@ -1152,7 +1196,7 @@ def build_media_plan(
         repeated_shot_ids=tuple(repeated_shots),
         repeated_visual_cluster_beats=tuple(repeated_clusters),
         consecutive_same_motion=consec_same_motion,
-        foreign_brand_broll_used=0,
+        foreign_brand_broll_used=foreign_broll,
     )
     max_hold = compute_max_visual_cluster_hold_s(tmp_plan)
     mono_viol = count_monotonic_timeline_violations(tmp_plan)
@@ -1172,7 +1216,7 @@ def build_media_plan(
         repeated_shot_ids=tmp_plan.repeated_shot_ids,
         repeated_visual_cluster_beats=tmp_plan.repeated_visual_cluster_beats,
         consecutive_same_motion=tmp_plan.consecutive_same_motion,
-        foreign_brand_broll_used=0,
+        foreign_brand_broll_used=foreign_broll,
         monotonic_timeline_violations=mono_viol,
         zoom_snapback_events=snap_ev,
         talking_head_cabin_ratio=th_ratio,

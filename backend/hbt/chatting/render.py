@@ -38,7 +38,6 @@ from hbt.chatting.themes import get_theme
 from hbt.chatting.timeline import MAX_VIDEO_DURATION_S, build_timeline
 from hbt.chatting.voice import synthesize_chat_voices
 from hbt.pipeline.ffutil import media_duration
-from hbt.postv.voice import VoiceProvider
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_ENCODE_CLAMP,
     FFMPEG_RESOURCE_CLAMP,
@@ -46,6 +45,7 @@ from hbt.shared.ffmpeg_utils import (
     run_ffmpeg_low_prio,
 )
 from hbt.shared.pipeline.aspect import AspectMode, build_aspect_filter
+from hbt.shared.tts import VoiceProvider
 
 logger = logging.getLogger(__name__)
 
