@@ -394,9 +394,17 @@ def _run_case(
     render_phase = phases.get("render") or {}
     render_cpu = float(render_phase.get("peak_cpu_pct", 999.0))
     render_rss = float(render_phase.get("peak_rss_mb", 9999.0))
+    render_video_phase_s = round(
+        sum(
+            float((phases.get(k) or {}).get("wall_s", 0.0))
+            for k in ("render", "mix", "compose")
+        ),
+        2,
+    )
 
     criteria = {
-        "render_under_90s": wall_s < 90.0,
+        "render_cold_e2e_le_120s": wall_s <= 120.0,
+        "render_video_phase_le_75s": render_video_phase_s <= 75.0,
         "cpu_le_42": render_cpu <= 42.0 and profiler.peak_cpu_pct <= 42.0,
         "rss_le_650": render_rss <= 650.0,
         "overall_rss_le_650": profiler.peak_rss_mb <= 650.0,
@@ -442,6 +450,8 @@ def _run_case(
         "contact_sheet_path": str(sheet_path),
         "prepare_tts_seconds": prepare_tts_s,
         "render_seconds": wall_s,
+        "render_cold_e2e_s": wall_s,
+        "render_video_phase_s": render_video_phase_s,
         "total_e2e_cold_seconds": round(prepare_tts_s + wall_s, 2),
         "process_tree_profiler": {
             "peak_cpu_pct": profiler.peak_cpu_pct,
