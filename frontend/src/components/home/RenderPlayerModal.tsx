@@ -9,11 +9,12 @@ import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
 
-const ENGINE_LABELS: Record<'core' | 'postv' | 'chatting' | 'stickv', string> = {
+const ENGINE_LABELS: Record<'core' | 'postv' | 'chatting' | 'stickv' | 'viralls', string> = {
   core: 'HBT Core',
   postv: 'PostV',
   chatting: 'Chatting',
   stickv: 'StickV',
+  viralls: 'Viralls',
 };
 
 interface RenderPlayerModalProps {
@@ -95,13 +96,15 @@ export function RenderPlayerModal({
                 {item.slug && (
                   <Link
                     to={
-                      item.engine === 'stickv'
-                        ? `/stickv?slug=${encodeURIComponent(item.slug)}`
-                        : item.engine === 'chatting'
-                          ? `/chatting/${item.slug}`
-                          : item.engine === 'postv'
-                            ? `/postv/${item.slug}`
-                            : `/p/${item.slug}`
+                      item.engine === 'viralls'
+                        ? `/viralls?slug=${encodeURIComponent(item.slug)}`
+                        : item.engine === 'stickv'
+                          ? `/stickv?slug=${encodeURIComponent(item.slug)}`
+                          : item.engine === 'chatting'
+                            ? `/chatting/${item.slug}`
+                            : item.engine === 'postv'
+                              ? `/postv/${item.slug}`
+                              : `/p/${item.slug}`
                     }
                     className="ui-btn ui-btn-soft ui-btn-sm"
                     onClick={onClose}

@@ -999,14 +999,14 @@ def _db_path(state: State) -> Path:
 
 @router.get("/renders")
 def list_unified_renders(state: State, engine: str | None = None) -> dict[str, Any]:
-    """Liệt kê hợp nhất toàn bộ Video đã xuất từ 4 động cơ (core, postv, chatting, stickv)."""
+    """Liệt kê hợp nhất video đã xuất từ 5 động cơ (core, postv, chatting, stickv, viralls)."""
     from hbt.shared.db.media_index import resolve_media_path, sync_renders_from_disk
 
     db = _db_path(state)
     base_dir = state.settings.workspace_dir.parent
     renders_root = state.settings.assets_dir / "renders"
     sync_renders_from_disk(renders_root, db_path=db, workspace_dir=state.settings.workspace_dir)
-    valid_eng = engine if engine in ("core", "postv", "chatting", "stickv") else None
+    valid_eng = engine if engine in ("core", "postv", "chatting", "stickv", "viralls") else None
     rows = list_renders(engine=valid_eng, db_path=db)
     items: list[dict[str, Any]] = []
     for r in rows:

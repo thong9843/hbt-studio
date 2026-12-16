@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,8 +12,9 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont
 from hbt.chatting.models import Character, Message
 from hbt.chatting.sources import format_scene_transition, is_scene_transition
 from hbt.chatting.themes.base import ChatTheme
-from hbt.pipeline.ffutil import probe
+from hbt.shared.ffmpeg_utils import probe
 from hbt.shared.pillow_utils import LayerCache, load_cached_font
+from hbt.shared.tts_pronunciation import EMOJI_REGEX
 
 MEDIA_MAX_WIDTH = 520
 MEDIA_MAX_HEIGHT = 480
@@ -33,12 +33,6 @@ FONT_EMOJI_CANDIDATES = [
 _RESOLVED_EMOJI_FONT_PATH: Path | None = next(
     (p for p in FONT_EMOJI_CANDIDATES if p.is_file()),
     None,
-)
-
-EMOJI_REGEX = re.compile(
-    r"(\u00a9|\u00ae|[\u2000-\u3300]|\ud83c[\ud000-\udfff]|\ud83d[\ud000-\udfff]|\ud83e[\ud000-\udfff]|[\U00010000-\U0010ffff])"
-    r"(?:[\ufe00-\ufe0f]|[\U0001F3FB-\U0001F3FF]|\u200d(?:\u00a9|\u00ae|[\u2000-\u3300]|\ud83c[\ud000-\udfff]|\ud83d[\ud000-\udfff]|\ud83e[\ud000-\udfff]|[\U00010000-\U0010ffff])(?:[\ufe00-\ufe0f]|[\U0001F3FB-\U0001F3FF])?)*",
-    re.UNICODE,
 )
 
 CANVAS_WIDTH = 1080

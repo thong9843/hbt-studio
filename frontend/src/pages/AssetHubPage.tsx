@@ -60,13 +60,15 @@ const TABS: {
   { id: 'watermarks', emoji: '🏷️', label: 'Logo Watermark', cta: 'Tải lên Watermark' },
 ];
 
-const ENGINE_LABELS: Record<'all' | 'core' | 'postv' | 'chatting' | 'stickv', string> = {
-  all: 'Tất cả',
-  core: 'HBT Core',
-  postv: 'PostV',
-  chatting: 'Chatting',
-  stickv: 'StickV',
-};
+const ENGINE_LABELS: Record<'all' | 'core' | 'postv' | 'chatting' | 'stickv' | 'viralls', string> =
+  {
+    all: 'Tất cả',
+    core: 'HBT Core',
+    postv: 'PostV',
+    chatting: 'Chatting',
+    stickv: 'StickV',
+    viralls: 'Viralls',
+  };
 
 function formatBytes(bytes: number): string {
   const safe = typeof bytes === 'number' && Number.isFinite(bytes) ? bytes : 0;
@@ -100,7 +102,7 @@ export function AssetHubPage() {
   const [previewItem, setPreviewItem] = useState<AssetHubItem | null>(null);
   const [previewRender, setPreviewRender] = useState<UnifiedRenderItem | null>(null);
   const [engineFilter, setEngineFilter] = useState<
-    'all' | 'core' | 'postv' | 'chatting' | 'stickv'
+    'all' | 'core' | 'postv' | 'chatting' | 'stickv' | 'viralls'
   >('all');
   const [memeSearch, setMemeSearch] = useState('');
   const [memeTagFilter, setMemeTagFilter] = useState<string>('all');
@@ -457,10 +459,10 @@ export function AssetHubPage() {
         <section aria-label="Video đã xuất trên hệ thống" className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-small text-muted">
-              Toàn bộ video 9:16 đã dựng từ HBT Core, PostV và Chatting trong workspace.
+              Toàn bộ video 9:16 đã dựng từ 5 động cơ HBT Studio trong workspace.
             </p>
             <div className="flex flex-wrap items-center gap-1.5">
-              {(['all', 'core', 'postv', 'chatting', 'stickv'] as const).map((eng) => {
+              {(['all', 'core', 'postv', 'chatting', 'stickv', 'viralls'] as const).map((eng) => {
                 const active = engineFilter === eng;
                 return (
                   <button

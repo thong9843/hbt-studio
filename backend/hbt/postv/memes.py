@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
-import json
 import logging
-import os
 import random
 import re
 import unicodedata
@@ -14,15 +12,31 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from hbt.pipeline.ffutil import FFmpegError, probe
+from hbt.shared.ffmpeg_utils import FFmpegError, probe
+from hbt.shared.media_library import (
+    SUPPORTED_VIDEO_EXTS as MEME_VIDEO_EXTS,
+)
+from hbt.shared.media_library import (
+    load_media_index,
+    resolve_meme_or_sticker_path,
+    resolve_memes_dir,
+    save_media_index,
+)
 from hbt.storage import BadRequest, NotFound, Unprocessable
+
+
+def resolve_meme_file(library_dir: str | Path | None, meme_id: str | None) -> Path | None:
+    """Tìm file meme/sticker theo `id`, tên file, stem hoặc thư mục con."""
+    if library_dir is None:
+        return None
+    return resolve_meme_or_sticker_path(Path(library_dir), meme_id)
+
 
 logger = logging.getLogger("hbt.postv.memes")
 
 GREENSCREEN_API = "https://greenscreenmemes.com/wp-json/wp/v2/posts"
-MEME_VIDEO_EXTS = frozenset({".mp4", ".mov", ".webm"})
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -43,54 +57,6 @@ FILENAME_TAG_CUES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def resolve_memes_dir(library_dir: str | Path) -> Path:
-    """Trả về đường dẫn tuyệt đối thư mục meme cục bộ (`library/memes/` hoặc `library/meme/`)."""
-    base = Path(library_dir).resolve()
-    primary = base / "memes"
-    alt = base / "meme"
-    if primary.is_dir():
-        has_videos = any(
-            p.is_file() and p.suffix.lower() in MEME_VIDEO_EXTS for p in primary.iterdir()
-        )
-        if has_videos or not alt.is_dir():
-            return primary
-    if alt.is_dir():
-        return alt
-    return primary
-
-
-def resolve_meme_file(library_dir: str | Path | None, meme_id: str | None) -> Path | None:
-    """Tìm file video meme theo `id`, tên file, stem hoặc thư mục con trong library/memes/."""
-    if not meme_id or not str(meme_id).strip() or library_dir is None:
-        return None
-    needle = str(meme_id).strip()
-    memes_dir = resolve_memes_dir(library_dir)
-    if not memes_dir.is_dir():
-        return None
-
-    direct = memes_dir / needle
-    if direct.is_file():
-        return direct
-    for ext in MEME_VIDEO_EXTS:
-        candidate = memes_dir / f"{needle}{ext}"
-        if candidate.is_file():
-            return candidate
-
-    try:
-        _, found = MemeLibrary(library_dir).find(needle)
-        if found.is_file():
-            return found
-    except NotFound:
-        pass
-
-    stem_needle = Path(needle).stem
-    for p in sorted(memes_dir.rglob("*"), key=lambda x: x.name.lower()):
-        if p.is_file() and p.suffix.lower() in MEME_VIDEO_EXTS:
-            if p.name == needle or p.stem == needle or p.stem == stem_needle:
-                return p
-    return None
-
-
 def _infer_tags_from_name(filename: str) -> list[str]:
     low = filename.lower()
     tags = [tag for tag, cues in FILENAME_TAG_CUES if any(cue in low for cue in cues)]
@@ -102,8 +68,10 @@ class MemeEntry(BaseModel):
     title: str = Field(min_length=1)
     file: str = ""  # tên file cục bộ trong library/memes/ (vd: 68061.mp4)
     video_url: str = ""  # link CDN gốc
-    poster_url: str = ""  # link ảnh bìa webp
-    duration: float = 0.0  # thời lượng tính bằng giây
+    poster_url: str = ""  # alias tương thích ngược cho `thumb`
+    thumb: str = ""  # tên file/URL ảnh bìa chuẩn hóa
+    duration: float = 0.0  # alias tương thích ngược cho `duration_sec`
+    duration_sec: float = 0.0  # thời lượng tính bằng giây
     width: int = 0
     height: int = 0
     downloaded: bool = False
@@ -112,6 +80,24 @@ class MemeEntry(BaseModel):
     tags: list[str] = Field(default_factory=list)
     emojis: list[str] = Field(default_factory=list)
     start_time: float = 0.0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_alias_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        dur = (
+            out.get("duration_sec") if out.get("duration_sec") is not None else out.get("duration")
+        )
+        if dur is not None:
+            out["duration_sec"] = dur
+            out["duration"] = dur
+        th = out.get("thumb") or out.get("poster_url") or ""
+        if th:
+            out["thumb"] = th
+            out.setdefault("poster_url", th)
+        return out
 
 
 class MemeLibrary:
@@ -125,28 +111,8 @@ class MemeLibrary:
             self._save_index([])
 
     def _read_index(self) -> list[MemeEntry]:
-        if not self.index_file.is_file():
-            return []
-        try:
-            raw = json.loads(self.index_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
-
-        items = raw.get("memes", []) if isinstance(raw, dict) else raw
-        if not isinstance(items, list):
-            return []
         entries: list[MemeEntry] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            fname = str(item.get("file") or "").strip()
-            if not item.get("id") and fname:
-                item = {
-                    **item,
-                    "id": Path(fname).stem,
-                    "title": item.get("title") or Path(fname).stem.replace("-", " "),
-                    "downloaded": True,
-                }
+        for item in load_media_index(self.root, kind="meme"):
             try:
                 entries.append(MemeEntry.model_validate(item))
             except ValueError:
@@ -154,12 +120,7 @@ class MemeLibrary:
         return entries
 
     def _save_index(self, entries: list[MemeEntry]) -> None:
-        # Ghi an toàn qua file tạm rồi replace
-        payload = [e.model_dump() for e in entries]
-        text = json.dumps(payload, ensure_ascii=False, indent=2)
-        tmp = self.root / f".tmp_{os.getpid()}_{id(self)}.json"
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(self.index_file)
+        save_media_index(self.root, [e.model_dump() for e in entries], kind="meme")
 
     def scan_local(self) -> list[MemeEntry]:
         """Quét toàn bộ file video meme có sẵn trong library/memes/ (hoặc library/meme/)."""

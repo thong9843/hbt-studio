@@ -16,7 +16,6 @@ from hbt.api import (
     assets,
     backgrounds,
     chatting,
-    cinema,
     core,
     files,
     health,
@@ -27,6 +26,7 @@ from hbt.api import (
     projects,
     script,
     stickv,
+    viralls,
     voices,
 )
 from hbt.api import render as render_api
@@ -38,9 +38,9 @@ from hbt.library import MusicLibrary
 from hbt.postv.backgrounds import BackgroundLibrary
 from hbt.postv.censor import CensorStore
 from hbt.postv.memes import MemeLibrary
-from hbt.postv.voice import VieNeuProvider, VoiceProvider
 from hbt.sensitive import SensitiveStore
 from hbt.shared.db.media_index import init_db, sync_renders_from_disk
+from hbt.shared.tts import VieNeuProvider, VoiceProvider
 from hbt.state import AppState
 from hbt.storage import (
     BadRequest,
@@ -114,12 +114,6 @@ def create_app(
         except Exception:
             pass
         yield
-        try:
-            from hbt.api.cinema import evict_all_tts_pools
-
-            evict_all_tts_pools()
-        except Exception:
-            pass
         state.jobs.shutdown()  # huỷ việc đang dựng khi tắt server
 
     app = FastAPI(title="HBT Studio", version="0.3.0", lifespan=lifespan)
@@ -163,7 +157,7 @@ def create_app(
         chatting,
         core,
         stickv,
-        cinema,
+        viralls,
     ):
         app.include_router(module.router, prefix="/api")
     return app
