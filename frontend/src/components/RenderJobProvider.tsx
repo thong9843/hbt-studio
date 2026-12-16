@@ -115,7 +115,22 @@ export function RenderJobProvider({ children }: { children: ReactNode }) {
         void queryClient.invalidateQueries({ queryKey: ['renders', job.project] });
         void queryClient.invalidateQueries({ queryKey: ['projects'] });
         void queryClient.invalidateQueries({ queryKey: ['unified-renders'] });
-        if (effEngine === 'stickv') {
+        if (effEngine === 'viralls') {
+          const targetSlug = job.slug ?? job.project;
+          void queryClient.invalidateQueries({ queryKey: ['viralls-projects'] });
+          if (targetSlug) {
+            void queryClient.invalidateQueries({ queryKey: ['viralls-project', targetSlug] });
+          }
+          if (job.status === 'done') {
+            toast.info(
+              job.kind === 'viralls_create' ? vi.viralls.job.createDone : vi.viralls.job.renderDone,
+            );
+          } else if (job.status === 'failed') {
+            toast.error(job.error || vi.viralls.job.failed);
+          } else if (job.status === 'cancelled') {
+            toast.info(vi.viralls.job.cancelled);
+          }
+        } else if (effEngine === 'stickv') {
           void queryClient.invalidateQueries({ queryKey: ['stickv-list'] });
           if (job.status === 'done') toast.info(vi.stickvJob.renderDone);
           else if (job.status === 'failed') toast.error(job.error || vi.stickvJob.renderFailed);

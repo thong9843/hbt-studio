@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import httpx
 
-from hbt.pipeline.ffutil import media_duration
+from hbt.shared.ffmpeg_utils import media_duration
 from hbt.shared.fs_utils import safe_slug
 
 PIXABAY_AUDIO_API = "https://pixabay.com/api/"

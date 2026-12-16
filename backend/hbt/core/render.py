@@ -18,10 +18,9 @@ from __future__ import annotations
 import gc
 import json
 import logging
-import os
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,26 +38,32 @@ from hbt.core.audio import (
     tighten_core_voice_timings,
 )
 from hbt.core.models import HbtCoreScript, HbtCoreSegment, SegmentVoiceTiming, infer_music_topic
-from hbt.core.tts_pipeline import sync_wavs_to_audio_folder
 from hbt.core.voice import (
     LEAD_PAD_US,
     build_core_voice_full_wav,
+    sync_wavs_to_audio_folder,
     synthesize_core_segments,
     trim_wav_speech_bounds,
 )
 from hbt.models import Card, CardLine, Music, Project, Scene, Voice
 from hbt.pipeline import cache, cancel, captions
 from hbt.pipeline import whisper as _whisper
-from hbt.pipeline.audio import OUTRO_CROSSFADE, build_outro_audio, join_audio
 from hbt.pipeline.ffutil import media_duration, probe
 from hbt.pipeline.render import whisper_alignment
 from hbt.pipeline.text import parse_voice, weight
 from hbt.pipeline.visual import CARD_Y, CREAM, SIZES, H, W, color_of, font
 from hbt.pipeline.whisper import WhisperConfig, WhisperFailed
-from hbt.postv.voice import VoiceProvider
+from hbt.shared.audio_mix import (
+    build_outro_audio_48k,
+    join_audio_48k,
+    mix_voice_with_bgm_ducking,
+)
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_ENCODE_CLAMP,
     FFMPEG_RESOURCE_CLAMP,
+    concat_video_clips_copy,
+    normalize_outro_clip,
+    resolve_outro_clip,
 )
 from hbt.shared.ffmpeg_utils import (
     run_ffmpeg_low_prio as run_ffmpeg,
@@ -71,8 +76,12 @@ from hbt.shared.thumbnail_pro import (
     generate_thumbnail_pro,
     normalize_thumbnail_preset,
 )
+from hbt.shared.tts import VoiceProvider
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_AUTO_GENERATE_IMAGES: bool = True
+DEFAULT_AUTO_WHISPER_KARAOKE: bool = True
 
 
 @dataclass
@@ -96,6 +105,9 @@ class CoreRenderResult:
     cover_9x16: Path | None = None
     youtube_3x2: Path | None = None
     thumbnail_preset: str = DEFAULT_THUMBNAIL_PRESET
+    srt: Path | None = None
+    lufs: float | None = None
+    aligner: str = "rms_syllable"
 
 
 TOPIC_SERIES_LABELS: dict[str, str] = {
@@ -299,6 +311,129 @@ def sync_script_to_project(
         encoding="utf-8",
     )
     return project
+
+
+@dataclass
+class CoreImageItemSpec:
+    """Đặc tả tối thiểu để sinh ảnh 2D Cloudflare cho 1 cảnh HBT Core."""
+
+    prompt: str
+    fallback_context: str
+    existing_rel: str = ""
+
+
+@dataclass
+class CoreImagesBatchResult:
+    """Kết quả tổng hợp 1 đợt sinh ảnh 2D Cloudflare cho HBT Core."""
+
+    generated: int = 0
+    skipped: int = 0
+    saved_images: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def generate_core_scene_images(
+    items: Sequence[CoreImageItemSpec],
+    *,
+    project_dir: Path,
+    account_id: str,
+    api_token: str,
+    model: str,
+    seed: int,
+    overwrite: bool = False,
+    economy_mode: bool = False,
+    fail_fast: bool = False,
+    initial_scene1_ref: Path | None = None,
+    on_scene_progress: Callable[[str, int, int, str], None] | None = None,
+    on_scene_saved: Callable[[int, str], str] | None = None,
+    check_cancel: Callable[[], None] | None = None,
+) -> CoreImagesBatchResult:
+    """Hàm dùng chung sinh tuần tự ảnh 2D Cloudflare Flux (giữ đồng nhất `scene1_ref`)."""
+    from hbt.shared.image_gen.cloudflare_flux import CloudflareImageError, generate_scene_image
+
+    images_dir = Path(project_dir) / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    scene1_ref: Path | None = (
+        initial_scene1_ref
+        if initial_scene1_ref is not None and initial_scene1_ref.is_file()
+        else None
+    )
+    total = len(items)
+    res = CoreImagesBatchResult()
+
+    for idx, item in enumerate(items, start=1):
+        if check_cancel is not None:
+            check_cancel()
+        rel_img = f"images/scene-{idx:02d}.png"
+        dest = images_dir / f"scene-{idx:02d}.png"
+        existing_rel = (item.existing_rel or "").strip()
+        cand_existing = (project_dir / existing_rel) if existing_rel else None
+        has_real = (
+            (cand_existing is not None and cand_existing.is_file())
+            if existing_rel
+            else dest.is_file()
+        )
+        if not overwrite and has_real:
+            kept_rel = (
+                existing_rel
+                if (existing_rel and cand_existing is not None and cand_existing.is_file())
+                else rel_img
+            )
+            kept_path = project_dir / kept_rel
+            res.skipped += 1
+            res.saved_images.append(kept_rel)
+            if idx == 1 and kept_path.is_file():
+                scene1_ref = kept_path
+            if on_scene_progress is not None:
+                on_scene_progress("skip", idx, total, f"Giữ ảnh có sẵn cảnh {idx}/{total}")
+            continue
+
+        if on_scene_progress is not None:
+            on_scene_progress("start", idx, total, f"Đang vẽ ảnh cảnh {idx}/{total}")
+
+        fallback_ref = images_dir / "scene-01.png"
+        ref_img = (
+            (scene1_ref if scene1_ref and scene1_ref.is_file() else fallback_ref)
+            if idx > 1
+            else None
+        )
+        if ref_img is not None and not ref_img.is_file():
+            ref_img = None
+
+        try:
+            generate_scene_image(
+                item.prompt,
+                dest,
+                account_id=account_id,
+                api_token=api_token,
+                model=model,
+                seed=seed,
+                reference_image=ref_img,
+                economy_mode=economy_mode,
+                fallback_context=item.fallback_context,
+            )
+            res.generated += 1
+        except CloudflareImageError as exc:
+            if fail_fast:
+                raise
+            msg = f"Cloudflare vẽ ảnh cảnh {idx} lỗi: {exc}"
+            logger.warning(msg)
+            res.warnings.append(msg)
+            res.saved_images.append(existing_rel)
+            continue
+
+        actual_rel = rel_img
+        if on_scene_saved is not None:
+            actual_rel = on_scene_saved(idx, rel_img) or rel_img
+        if idx == 1:
+            cand1 = project_dir / actual_rel
+            if cand1.is_file():
+                scene1_ref = cand1
+        res.saved_images.append(actual_rel)
+        if on_scene_progress is not None:
+            on_scene_progress("done", idx, total, f"Đã vẽ xong cảnh {idx}/{total}")
+
+    return res
 
 
 def layout_cream_card_lines(
@@ -706,7 +841,7 @@ def token_spoken_weight(tok: Any) -> float:
     return base
 
 
-def build_core_karaoke_phrases(
+def _align_core_karaoke_phrases(
     segments: list[HbtCoreSegment],
     timings: list[SegmentVoiceTiming],
     *,
@@ -715,13 +850,8 @@ def build_core_karaoke_phrases(
     cache_dir: Path | None = None,
     whisper_cfg: WhisperConfig | None = None,
     log: Callable[[str], None] | None = None,
-) -> list[captions.Phrase]:
-    """Tách lời thoại thành các cụm Karaoke ngắn 4-7 từ (tối đa 2 dòng, `y=1400`, `max_width=900`).
-
-    Ưu tiên dùng Whisper word-timestamps thật trên `voice_full_wav` (kèm cache `timing.json`).
-    Khi không có Whisper, tự cắt khoảng lặng đầu/cuối từng `.wav` (RMS) và phân bổ theo trọng số
-    âm tiết chuẩn cho chữ số / từ viết tắt trên đúng trục `scene_starts`.
-    """
+) -> tuple[list[captions.Phrase], str]:
+    """Căn cụm Karaoke từ Whisper (kèm cache) hoặc fallback RMS+âm tiết, trả `(phrases, source)`."""
     all_tokens: list[Any] = []
     all_scenes: list[int] = []
     per_scene_tokens: list[tuple[int, SegmentVoiceTiming, list[Any]]] = []
@@ -735,9 +865,8 @@ def build_core_karaoke_phrases(
         per_scene_tokens.append((seg_idx, timing, toks))
 
     if not all_tokens:
-        return []
+        return [], "none"
 
-    # 1. Ưu tiên Whisper word-timestamps thật trên `core_voice_full.wav` + cache `timing.json`
     if voice_full_wav is not None and voice_full_wav.is_file() and whisper_cfg is not None:
         timing_file = (cache_dir / "timing.json") if cache_dir is not None else None
         script_sig = "|".join(s.text or "" for s in segments)
@@ -748,7 +877,8 @@ def build_core_karaoke_phrases(
                 raw_times = cached.get("times") if isinstance(cached, dict) else None
                 if isinstance(raw_times, list) and len(raw_times) == len(all_tokens):
                     times_loaded = [(float(a), float(b)) for a, b in raw_times]
-                    return captions.build_phrases(all_tokens, times_loaded, all_scenes)
+                    src = str(cached.get("aligner") or "whisper_cache")
+                    return captions.build_phrases(all_tokens, times_loaded, all_scenes), src
             except Exception:
                 pass
         try:
@@ -760,12 +890,13 @@ def build_core_karaoke_phrases(
                 log or (lambda _m: None),
             )
             if len(aligned.times) == len(all_tokens):
+                src = str(aligned.aligner or "whisper")
                 if timing_file is not None:
                     timing_file.parent.mkdir(parents=True, exist_ok=True)
                     timing_file.write_text(
                         json.dumps(
                             {
-                                "aligner": aligned.aligner,
+                                "aligner": src,
                                 "info": aligned.info,
                                 "times": [[round(a, 4), round(b, 4)] for a, b in aligned.times],
                             },
@@ -775,11 +906,10 @@ def build_core_karaoke_phrases(
                         encoding="utf-8",
                     )
                     cache.mark(timing_file, cache_key)
-                return captions.build_phrases(all_tokens, aligned.times, all_scenes)
+                return captions.build_phrases(all_tokens, aligned.times, all_scenes), src
         except (WhisperFailed, RuntimeError, ImportError, OSError) as exc:
             logger.info("Whisper chưa chạy được cho HBT Core (%s), dùng fallback RMS+âm tiết", exc)
 
-    # 2. Fallback: cắt khoảng lặng đầu/cuối thực tế của từng .wav + trọng số âm tiết số/viết tắt
     lead_pad_s = LEAD_PAD_US / 1_000_000
     all_times: list[tuple[float, float]] = []
     for seg_idx, timing, toks in per_scene_tokens:
@@ -807,7 +937,58 @@ def build_core_karaoke_phrases(
             all_times.append((round(cursor, 4), round(max(cursor + 0.02, t_hi), 4)))
             cursor = t_hi
 
-    return captions.build_phrases(all_tokens, all_times, all_scenes)
+    return captions.build_phrases(all_tokens, all_times, all_scenes), "rms_syllable"
+
+
+def build_core_karaoke_phrases(
+    segments: list[HbtCoreSegment],
+    timings: list[SegmentVoiceTiming],
+    *,
+    voice_full_wav: Path | None = None,
+    scene_starts: list[float] | None = None,
+    cache_dir: Path | None = None,
+    whisper_cfg: WhisperConfig | None = None,
+    log: Callable[[str], None] | None = None,
+) -> list[captions.Phrase]:
+    """Tách lời thoại thành cụm Karaoke ngắn 4-7 từ (Whisper ưu tiên hoặc fallback RMS+âm tiết)."""
+    phrases, _ = _align_core_karaoke_phrases(
+        segments,
+        timings,
+        voice_full_wav=voice_full_wav,
+        scene_starts=scene_starts,
+        cache_dir=cache_dir,
+        whisper_cfg=whisper_cfg,
+        log=log,
+    )
+    return phrases
+
+
+def _write_segment_caption_ffconcat(
+    cap_timeline: Sequence[tuple[Path, float]],
+    seg_start: float,
+    seg_dur: float,
+    out_path: Path,
+) -> Path | None:
+    """Cắt đoạn timeline PNG Karaoke toàn cục `[seg_start, seg_start + seg_dur]` cho 1 segment."""
+    if not cap_timeline or seg_dur <= 0.01:
+        return None
+    seg_end = seg_start + seg_dur
+    cur = 0.0
+    sub: list[tuple[Path, float]] = []
+    for png, dur in cap_timeline:
+        nxt = cur + dur
+        ov_lo = max(cur, seg_start)
+        ov_hi = min(nxt, seg_end)
+        if ov_hi - ov_lo > 1e-4:
+            sub.append((png, ov_hi - ov_lo))
+        cur = nxt
+        if cur >= seg_end:
+            break
+    if not sub:
+        return None
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    captions.write_ffconcat(sub, out_path)
+    return out_path
 
 
 def render_core_segment_clip(
@@ -823,11 +1004,13 @@ def render_core_segment_clip(
     punch: bool = False,
     scene_role: str | None = None,
     aspect_mode: AspectMode = "fill",
+    caption_concat: Path | None = None,
+    fade_in_s: float = 0.0,
+    fade_out_s: float = 0.0,
 ) -> Path:
-    """Dựng video clip 60fps cho 1 phân đoạn: phóng ảnh tĩnh 4x (`4320x7680` lanczos) trước
-    `zoompan` để khử hoàn toàn jitter làm tròn pixel, kẹp chuẩn tài nguyên FFmpeg."""
+    """Dựng video clip 60fps 1-pass chuẩn `width x height` (không upscale 4x, hỗ trợ phụ đề)."""
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    dur = max(0.8, round(duration_s, 3))
+    dur = max(0.8, round(duration_s, 6))
     n_frames = max(1, int(round(dur * fps)))
 
     _, zp_filter = build_ken_burns_filter(
@@ -839,7 +1022,6 @@ def render_core_segment_clip(
         punch=punch,
         scene_role=scene_role,
     )
-    sw, sh = width * 4, height * 4
     aspect_fc = build_aspect_filter(
         aspect_mode,
         width=width,
@@ -847,12 +1029,48 @@ def render_core_segment_clip(
         input_label="0:v",
         output_label="bg_norm",
     )
-    fc = (
-        f"{aspect_fc};"
-        f"[bg_norm]scale={sw}:{sh}:flags=lanczos,{zp_filter}[bg];"
-        f"[1:v]scale={width}:{height},format=rgba,fade=t=in:st=0.10:d=0.30:alpha=1[card];"
-        f"[bg][card]overlay=0:0:shortest=1,fps={fps},format=yuv420p,settb=AVTB[v]"
-    )
+    card_loop_dur = min(dur, 0.45)
+    scale_ov = f"scale={width}:{height}," if (width != W or height != H) else ""
+    inputs: list[str | Path] = [
+        "-i",
+        base_png,
+        "-framerate",
+        str(fps),
+        "-loop",
+        "1",
+        "-t",
+        f"{card_loop_dur:.3f}",
+        "-i",
+        card_png,
+    ]
+    super_w, super_h = int(width) * 2, int(height) * 2
+    fc_parts = [
+        aspect_fc,
+        f"[bg_norm]scale={super_w}:{super_h}:flags=lanczos,{zp_filter},format=yuv420p[bg]",
+        f"[1:v]{scale_ov}format=rgba,fade=t=in:st=0.10:d=0.30:alpha=1[card]",
+        "[bg][card]overlay=0:0:eof_action=repeat:shortest=0:format=yuv420[vc]",
+    ]
+    cur_v = "[vc]"
+    if caption_concat is not None and caption_concat.is_file():
+        inputs.extend(["-f", "concat", "-safe", "0", "-i", caption_concat])
+        cap_in = "[2:v]"
+        if scale_ov:
+            fc_parts.append(f"[2:v]{scale_ov}format=rgba[cap]")
+            cap_in = "[cap]"
+        fc_parts.append(
+            f"{cur_v}{cap_in}overlay=0:0:eof_action=pass:repeatlast=1:format=yuv420[vcap]"
+        )
+        cur_v = "[vcap]"
+
+    fade_filters: list[str] = []
+    if fade_in_s > 0.02:
+        fade_filters.append(f"fade=t=in:st=0:d={fade_in_s:.3f}")
+    if fade_out_s > 0.02 and dur > fade_out_s + 0.1:
+        fade_st = max(0.0, dur - fade_out_s)
+        fade_filters.append(f"fade=t=out:st={fade_st:.3f}:d={fade_out_s:.3f}")
+    fade_chain = (",".join(fade_filters) + ",") if fade_filters else ""
+    fc_parts.append(f"{cur_v}{fade_chain}setsar=1,settb=1/15360[v]")
+    fc = ";".join(fc_parts)
 
     tmp_mp4 = out_mp4.with_name(out_mp4.stem + ".tmp.mp4")
     # KHÔNG dùng `-loop 1` cho `base_png` vì `zoompan` sẽ reset `on=0` mỗi frame làm ảnh đứng im.
@@ -860,21 +1078,8 @@ def render_core_segment_clip(
         [
             *FFMPEG_RESOURCE_CLAMP,
             "-filter_complex_threads",
-            "1",
-            "-threads",
-            "1",
-            "-i",
-            base_png,
-            "-threads",
-            "1",
-            "-framerate",
-            str(fps),
-            "-loop",
-            "1",
-            "-t",
-            f"{dur:.3f}",
-            "-i",
-            card_png,
+            "2",
+            *inputs,
             "-filter_complex",
             fc,
             "-map",
@@ -884,8 +1089,17 @@ def render_core_segment_clip(
             "-r",
             str(fps),
             *FFMPEG_ENCODE_CLAMP,
+            "-profile:v",
+            "high",
+            "-level",
+            "4.1",
+            "-pix_fmt",
+            "yuv420p",
+            "-video_track_timescale",
+            "15360",
             "-x264-params",
             "threads=2:lookahead_threads=1:sync-lookahead=0:rc-lookahead=10",
+            "-an",
             tmp_mp4,
         ]
     )
@@ -904,133 +1118,19 @@ def mix_core_audio_track(
     punch_duck_windows: list[tuple[float, float]] | None = None,
     sfx_volumes: list[float] | None = None,
 ) -> Path:
-    """Trộn giọng đọc VieNeu-TTS (-14 LUFS) + BGM (-27 LUFS + sidechaincompress & punch ducking)
-    + SFX theo mốc thời gian, chuẩn hóa tổng đầu ra `-14 LUFS`, `TP=-1.5` (kẹp `-threads 2`).
-    """
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
-    inputs: list[str | Path] = ["-i", voice_wav]
-    has_bgm = bgm_wav is not None and bgm_wav.is_file()
-
-    voice_chain = (
-        f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        f"highpass=f=70,loudnorm=I=-14:TP=-1.5:LRA=11,"
-        f"apad=whole_dur={total_duration_s:.3f},atrim=0:{total_duration_s:.3f}"
+    """Ủy quyền sang `hbt.shared.audio_mix` (48kHz, BGM -27 LUFS + ducking, 2-pass -14 LUFS)."""
+    mix_voice_with_bgm_ducking(
+        voice_wav,
+        bgm_wav,
+        out_wav,
+        total_duration=total_duration_s,
+        sfx_events=sfx_events,
+        sfx_volumes=sfx_volumes,
+        punch_duck_windows=punch_duck_windows,
+        highpass_hz=70,
+        normalize_voice_lufs=-14.0,
+        bgm_prenorm_lufs=None,
     )
-    filter_parts: list[str] = []
-    mix_labels: list[str] = ["[voice]"]
-    input_idx = 1
-
-    if has_bgm and bgm_wav is not None:
-        filter_parts.append(f"{voice_chain},asplit=2[voice][sc]")
-        inputs.extend(["-i", bgm_wav])
-        filter_parts.append(
-            f"[{input_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"apad=whole_dur={total_duration_s:.3f},atrim=0:{total_duration_s:.3f},"
-            f"loudnorm=I=-27:TP=-6:LRA=11[bgm_raw]"
-        )
-        valid_ducks = [
-            (max(0.0, float(a)), max(0.0, float(b)))
-            for a, b in (punch_duck_windows or [])
-            if b - a >= 0.05
-        ]
-        if valid_ducks:
-            between_expr = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in valid_ducks)
-            filter_parts.append(
-                "[bgm_raw][sc]sidechaincompress=threshold=0.03:ratio=3:attack=40:release=350[bgm_sc]"
-            )
-            filter_parts.append(
-                f"[bgm_sc]volume=volume='if({between_expr},0.18,1.0)':eval=frame[bgm]"
-            )
-        else:
-            filter_parts.append(
-                "[bgm_raw][sc]sidechaincompress=threshold=0.03:ratio=3:attack=40:release=350[bgm]"
-            )
-        mix_labels.append("[bgm]")
-        input_idx += 1
-    else:
-        filter_parts.append(f"{voice_chain}[voice]")
-
-    for sfx_i, (sfx_path, delay_ms) in enumerate(sfx_events):
-        if not sfx_path.is_file():
-            continue
-        inputs.extend(["-i", sfx_path])
-        lbl = f"[sfx{sfx_i}]"
-        delay_val = max(0, int(delay_ms))
-        vol = (
-            max(0.15, min(0.48, float(sfx_volumes[sfx_i])))
-            if sfx_volumes is not None and sfx_i < len(sfx_volumes)
-            else 0.36
-        )
-        filter_parts.append(
-            f"[{input_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"volume={vol:.2f},adelay={delay_val}|{delay_val}{lbl}"
-        )
-        mix_labels.append(lbl)
-        input_idx += 1
-
-    if len(mix_labels) == 1:
-        filter_parts.append("[voice]loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]")
-    else:
-        filter_parts.append(
-            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first"
-            f":normalize=0:dropout_transition=0,"
-            f"atrim=0:{total_duration_s:.3f},"
-            f"loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95[aout]"
-        )
-
-    fc = ";".join(filter_parts)
-    run_ffmpeg(
-        [
-            *FFMPEG_RESOURCE_CLAMP,
-            *inputs,
-            "-filter_complex",
-            fc,
-            "-map",
-            "[aout]",
-            "-t",
-            f"{total_duration_s:.3f}",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-c:a",
-            "pcm_s16le",
-            out_wav,
-        ]
-    )
-
-    # Pass 2 linear loudnorm nếu độ ồn thực tế lệch > 0.7 LU khỏi -14 LUFS
-    if out_wav.is_file() and out_wav.stat().st_size > 1000:
-        stats = measure_loudness_lufs(out_wav)
-        if stats is not None and abs(stats["input_i"] - (-14.0)) > 0.7:
-            tmp_norm = out_wav.with_name(out_wav.stem + ".norm.wav")
-            af_linear = (
-                f"loudnorm=I=-14:TP=-1.5:LRA=11:"
-                f"measured_I={stats['input_i']:.2f}:measured_TP={stats['input_tp']:.2f}:"
-                f"measured_LRA={stats['input_lra']:.2f}:measured_thresh={stats['input_thresh']:.2f}:"
-                f"offset={stats['target_offset']:.2f}:linear=true,alimiter=limit=0.95"
-            )
-            run_ffmpeg(
-                [
-                    *FFMPEG_RESOURCE_CLAMP,
-                    "-i",
-                    out_wav,
-                    "-af",
-                    af_linear,
-                    "-t",
-                    f"{total_duration_s:.3f}",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
-                    "-c:a",
-                    "pcm_s16le",
-                    tmp_norm,
-                ]
-            )
-            if tmp_norm.is_file():
-                os.replace(tmp_norm, out_wav)
-
     return out_wav
 
 
@@ -1119,64 +1219,48 @@ def _render_hbt_core_auto_impl(
             slug=project_dir.name, title=script.title, scenes=[Scene() for _ in range(3)]
         )
 
-    # Tự vẽ ảnh 2D Cloudflare cho các cảnh chưa có ảnh thật (bỏ qua khi chạy pytest)
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
+    # Tự vẽ ảnh 2D Cloudflare cho các cảnh chưa có ảnh thật
+    if DEFAULT_AUTO_GENERATE_IMAGES:
         from hbt.app_settings import resolve_cloudflare_config
-        from hbt.shared.image_gen.cloudflare_flux import (
-            CloudflareImageError,
-            derive_project_seed,
-            generate_scene_image,
-        )
+        from hbt.shared.image_gen.cloudflare_flux import derive_project_seed
 
         cf_acc, cf_tok, cf_model = resolve_cloudflare_config(settings.workspace_dir)
         if cf_acc and cf_tok:
-            images_dir = project_dir / "images"
-            images_dir.mkdir(parents=True, exist_ok=True)
-            seed = derive_project_seed(project.slug)
-            scene1_ref: Path | None = None
-            total_s = len(script.segments)
+            img_specs: list[CoreImageItemSpec] = []
             for idx_s, seg in enumerate(script.segments, start=1):
                 existing_rel = (
-                    project.scenes[idx_s - 1].image
-                    if idx_s - 1 < len(project.scenes)
-                    else seg.image
-                )
-                cand_existing = (project_dir / existing_rel) if existing_rel else None
-                cand_named = images_dir / f"scene-{idx_s:02d}.png"
-                has_real = (
-                    cand_existing is not None and cand_existing.is_file()
-                ) or cand_named.is_file()
-                if has_real:
-                    if idx_s == 1:
-                        scene1_ref = (
-                            cand_existing
-                            if cand_existing is not None and cand_existing.is_file()
-                            else cand_named
-                        )
-                    continue
-                emit(
-                    round(2.0 + (idx_s / max(1, total_s)) * 3.0, 1),
-                    "images",
-                    f"Tự vẽ ảnh 2D Cloudflare cảnh {idx_s}/{total_s}",
-                )
-                try:
-                    generate_scene_image(
-                        seg.image_prompt or "",
-                        cand_named,
-                        account_id=cf_acc,
-                        api_token=cf_tok,
-                        model=cf_model,
-                        seed=seed,
-                        reference_image=scene1_ref if idx_s > 1 else None,
+                    project.scenes[idx_s - 1].image if idx_s - 1 < len(project.scenes) else ""
+                ) or seg.image
+                img_specs.append(
+                    CoreImageItemSpec(
+                        prompt=seg.image_prompt or "",
                         fallback_context=f"{seg.title or ''}. {seg.text}".strip(". "),
+                        existing_rel=existing_rel or "",
                     )
-                    seg.image = f"images/{cand_named.name}"
-                    if idx_s == 1:
-                        scene1_ref = cand_named
-                except CloudflareImageError as exc:
-                    warn_cf = f"Cloudflare vẽ ảnh cảnh {idx_s} lỗi: {exc}"
-                    logger.error(warn_cf)
-                    warnings.append(warn_cf)
+                )
+
+            def _on_img_prog(state: str, idx_s: int, total_s: int, _msg: str) -> None:
+                if state == "start":
+                    emit(
+                        round(2.0 + (idx_s / max(1, total_s)) * 3.0, 1),
+                        "images",
+                        f"Tự vẽ ảnh 2D Cloudflare cảnh {idx_s}/{total_s}",
+                    )
+
+            img_res = generate_core_scene_images(
+                img_specs,
+                project_dir=project_dir,
+                account_id=cf_acc,
+                api_token=cf_tok,
+                model=cf_model,
+                seed=derive_project_seed(project.slug),
+                fail_fast=False,
+                on_scene_progress=_on_img_prog,
+            )
+            warnings.extend(img_res.warnings)
+            for seg, saved_rel in zip(script.segments, img_res.saved_images, strict=False):
+                if saved_rel:
+                    seg.image = saved_rel
 
     project = sync_script_to_project(project, project_dir, script)
 
@@ -1184,7 +1268,7 @@ def _render_hbt_core_auto_impl(
     active_voice_provider = voice_provider
     if active_voice_provider is None:
         try:
-            from hbt.postv.voice import VieNeuProvider
+            from hbt.shared.tts import VieNeuProvider
 
             cache_file = settings.workspace_dir / "cache" / "vieneu_voices.json"
             cand_vp = VieNeuProvider(settings.models_dir, cache_file=cache_file)
@@ -1237,19 +1321,32 @@ def _render_hbt_core_auto_impl(
         encoding="utf-8",
     )
 
+    width, height = (540, 960) if preview else (1080, 1920)
+    out_fps = 30 if preview else (fps or DEFAULT_CORE_FPS)
     total_duration_s = (
         max(2.0, timings[-1].end_s + 1.0)
         if timings
         else max(2.0, float(media_duration(voice_wav) or 0.0))
     )
     total_segs = len(script.segments)
-    xfade_d = XFADE_DURATION_S if total_segs > 1 else 0.0
-    scene_starts, segment_durations, total_body_dur = compute_scene_timeline(
+    _, raw_seg_durs, _ = compute_scene_timeline(
         timings,
         total_duration_s,
-        transition_s=xfade_d,
+        transition_s=0.0,
     )
-    # Ghép lại trục giọng chuẩn khớp từng mili-giây với `scene_starts` sau khi trừ xfade
+    # Khóa thời lượng từng phân đoạn về bội nguyên frame để ghép concat 0 ms lệch khung
+    min_seg_frames = max(1, int(round(0.8 * out_fps)))
+    segment_durations: list[float] = []
+    scene_starts: list[float] = []
+    acc_frames = 0
+    for d in raw_seg_durs:
+        n_fr = max(min_seg_frames, int(round(d * out_fps)))
+        scene_starts.append(round(acc_frames / out_fps, 6))
+        segment_durations.append(round(n_fr / out_fps, 6))
+        acc_frames += n_fr
+    total_body_dur = round(acc_frames / out_fps, 6)
+
+    # Ghép lại trục giọng chuẩn khớp từng mili-giây với `scene_starts` concat
     voice_full_wav = build_core_voice_full_wav(
         timings,
         scene_starts,
@@ -1311,16 +1408,48 @@ def _render_hbt_core_auto_impl(
 
     punch_duck_windows = compute_punch_duck_windows(script.segments, scene_starts)
 
-    # 5. Vẽ thẻ kem & dựng clip từng phân đoạn (Pillow .close() + gc.collect() + FFmpeg kẹp luồng)
-    width, height = (540, 960) if preview else (1080, 1920)
-    out_fps = 30 if preview else (fps or DEFAULT_CORE_FPS)
+    # 5. Căn chữ Karaoke trước + dựng mỗi phân đoạn 1-pass (1080x1920 @ out_fps, kẹp CPU/RAM)
     theme_dict = project.theme.model_dump()
     segment_clips: list[Path] = []
 
     from hbt.app_settings import AppSettingsStore
     from hbt.shared.pipeline.watermark import render_watermark_png
 
-    wm_cfg = AppSettingsStore(settings.workspace_dir, settings.default_fps).load().watermark
+    app_cfg = AppSettingsStore(settings.workspace_dir, settings.default_fps).load()
+    emit(48.0, "captions", "Căn phụ đề Karaoke theo giọng đọc (Whisper / RMS)")
+    whisper_cfg: WhisperConfig | None = None
+    if DEFAULT_AUTO_WHISPER_KARAOKE:
+        whisper_cfg = WhisperConfig(
+            model=_whisper.effective_model(app_cfg.whisper_model, settings.whisper_model),
+            device=settings.whisper_device,
+            timeout=app_cfg.whisper_timeout_seconds or _whisper.DEFAULT_TIMEOUT,
+            models_dir=settings.models_dir,
+        )
+    phrases, alignment_source = _align_core_karaoke_phrases(
+        script.segments,
+        timings,
+        voice_full_wav=voice_full_wav,
+        scene_starts=scene_starts,
+        cache_dir=build_dir,
+        whisper_cfg=whisper_cfg,
+        log=lambda m: emit(49.0, "captions", m),
+    )
+    cap_timeline: list[tuple[Path, float]] = []
+    srt_path: Path | None = None
+    if phrases:
+        cap_dir = build_dir / "captions"
+        if cap_dir.is_dir():
+            shutil.rmtree(cap_dir, ignore_errors=True)
+        cap_timeline = captions.render_states(
+            phrases,
+            [captions.DEFAULT_Y] * max(1, total_segs),
+            cap_dir,
+            total_body_dur,
+        )
+        srt_path = job_dir / "captions.srt"
+        captions.write_srt(phrases, srt_path)
+
+    wm_cfg = app_cfg.watermark
     wm_png: Path | None = None
     if wm_cfg.enabled:
         wm_png = build_dir / "watermark_1080.png"
@@ -1336,20 +1465,11 @@ def _render_hbt_core_auto_impl(
     resolved_images: list[Path] = []
     scene_roles: list[str] = []
     ken_burns_modes: list[str] = []
-    for idx, (seg, seg_dur_s) in enumerate(
-        zip(script.segments, segment_durations, strict=False), start=1
+    render_tasks: list[tuple[int, Path, Path, float, bool, str, Path | None, Path]] = []
+    for idx, (seg, seg_dur_s, seg_start_s) in enumerate(
+        zip(script.segments, segment_durations, scene_starts, strict=False), start=1
     ):
         cancel.check_current()
-        seg_pct = round(50.0 + (idx / max(1, total_segs)) * 28.0, 1)
-        emit(
-            seg_pct,
-            "render",
-            f"Dựng hình phân đoạn {idx}/{total_segs}",
-            current=idx,
-            total=total_segs,
-            percent=int(round((idx / max(1, total_segs)) * 100)),
-        )
-
         scene_img_ref = (
             project.scenes[idx - 1].image
             if idx - 1 < len(project.scenes) and project.scenes[idx - 1].image
@@ -1394,34 +1514,64 @@ def _render_hbt_core_auto_impl(
         )
 
         scene_role = infer_core_scene_role(seg, idx, total_segs)
+        is_punch = bool(seg.punch or seg.sfx == "impact")
         kb_mode, _ = build_ken_burns_filter(
             idx,
             max(1, int(round(max(0.8, seg_dur_s) * out_fps))),
             width=width,
             height=height,
             fps=out_fps,
-            punch=bool(seg.punch or seg.sfx == "impact"),
+            punch=is_punch,
             scene_role=scene_role,
         )
         scene_roles.append(scene_role)
         ken_burns_modes.append(kb_mode)
 
-        clip_path = build_dir / f"seg_clip_{idx:02d}.mp4"
-        render_core_segment_clip(
-            base_png,
-            card_png,
+        seg_cap_concat = _write_segment_caption_ffconcat(
+            cap_timeline,
+            seg_start_s,
             seg_dur_s,
-            idx,
-            clip_path,
-            fps=out_fps,
-            width=width,
-            height=height,
-            punch=bool(seg.punch or seg.sfx == "impact"),
-            scene_role=scene_role,
-            aspect_mode=aspect_mode,
+            build_dir / f"cap_seg_{idx:02d}.ffconcat",
         )
-        segment_clips.append(clip_path)
-        gc.collect()
+        clip_path = build_dir / f"seg_clip_{idx:02d}.mp4"
+        render_tasks.append(
+            (idx, base_png, card_png, seg_dur_s, is_punch, scene_role, seg_cap_concat, clip_path)
+        )
+
+    active_token = cancel.current()
+
+    def _run_seg_task(
+        task: tuple[int, Path, Path, float, bool, str, Path | None, Path],
+    ) -> Path:
+        t_idx, b_png, c_png, s_dur, s_punch, s_role, cap_ff, c_out = task
+        with cancel.use_token(active_token):
+            return render_core_segment_clip(
+                b_png,
+                c_png,
+                s_dur,
+                t_idx,
+                c_out,
+                fps=out_fps,
+                width=width,
+                height=height,
+                punch=s_punch,
+                scene_role=s_role,
+                aspect_mode=aspect_mode,
+                caption_concat=cap_ff,
+            )
+
+    # Khóa tuần tự 1 worker để giữ Peak CPU <= 42% và Peak RSS <= 650 MB (INV-17) trên i5-10400
+    for done_i, task in enumerate(render_tasks, start=1):
+        emit(
+            round(50.0 + (done_i / max(1, total_segs)) * 32.0, 1),
+            "render",
+            f"Dựng hình 1-pass phân đoạn {done_i}/{total_segs}",
+            current=done_i,
+            total=total_segs,
+            percent=int(round((done_i / max(1, total_segs)) * 100)),
+        )
+        segment_clips.append(_run_seg_task(task))
+    gc.collect()
 
     # Lưu lại project.json đã đồng bộ đầy đủ ảnh, giọng, nhạc
     (project_dir / "project.json").write_text(
@@ -1429,43 +1579,8 @@ def _render_hbt_core_auto_impl(
         encoding="utf-8",
     )
 
-    # 5b. Căn chữ Karaoke trên `core_voice_full.wav` (ưu tiên Whisper thật + cache timing.json)
-    emit(80.0, "captions", "Căn phụ đề Karaoke theo giọng đọc (Whisper / RMS)")
-    whisper_cfg: WhisperConfig | None = None
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
-        app_cfg = AppSettingsStore(settings.workspace_dir, settings.default_fps).load()
-        whisper_cfg = WhisperConfig(
-            model=_whisper.effective_model(app_cfg.whisper_model, settings.whisper_model),
-            device=settings.whisper_device,
-            timeout=app_cfg.whisper_timeout_seconds or _whisper.DEFAULT_TIMEOUT,
-            models_dir=settings.models_dir,
-        )
-    phrases = build_core_karaoke_phrases(
-        script.segments,
-        timings,
-        voice_full_wav=voice_full_wav,
-        scene_starts=scene_starts,
-        cache_dir=build_dir,
-        whisper_cfg=whisper_cfg,
-        log=lambda m: emit(81.0, "captions", m),
-    )
-    cap_concat: Path | None = None
-    if phrases:
-        cap_dir = build_dir / "captions"
-        if cap_dir.is_dir():
-            shutil.rmtree(cap_dir, ignore_errors=True)
-        cap_timeline = captions.render_states(
-            phrases,
-            [captions.DEFAULT_Y] * max(1, total_segs),
-            cap_dir,
-            total_body_dur,
-        )
-        cap_concat = build_dir / "captions.ffconcat"
-        captions.write_ffconcat(cap_timeline, cap_concat)
-        captions.write_srt(phrases, job_dir / "captions.srt")
-
-    # 6. Trộn âm thanh tổng trên đúng trục `core_voice_full.wav` (-14 LUFS + ducking BGM + SFX)
-    emit(84.0, "mix", "Trộn âm thanh (-14 LUFS, ducking BGM + SFX)")
+    # 6. Trộn âm thanh tổng 48kHz (-14 LUFS + ducking BGM + SFX) & ghép Outro 60fps/48kHz
+    emit(86.0, "mix", "Trộn âm thanh 48kHz (-14 LUFS, ducking BGM + SFX)")
     mixed_wav = build_dir / "final_mix.wav"
     mix_core_audio_track(
         voice_full_wav,
@@ -1477,24 +1592,29 @@ def _render_hbt_core_auto_impl(
         sfx_volumes=sfx_volumes,
     )
 
-    # 6b. Ghép Outro 4s chuẩn thương hiệu (nếu bật và không phải preview)
     active_brand_dir = Path(brand_dir or BRAND_DIR).resolve()
-    outro_mp4 = active_brand_dir / "outro" / "outro_4s_50fps.mp4"
+    outro_mp4 = resolve_outro_clip(active_brand_dir, fps=out_fps)
     outro_voice = lib_dir / "outro" / "voice.wav"
-    use_outro = bool(project.settings.outro) and not preview and outro_mp4.is_file()
+    use_outro = bool(project.settings.outro) and not preview and outro_mp4 is not None
     final_audio_wav = mixed_wav
     if use_outro:
         try:
             outro_dir = build_dir / "outro"
             outro_dir.mkdir(parents=True, exist_ok=True)
             outro_wav = outro_dir / "outro_audio.wav"
-            build_outro_audio(
+            build_outro_audio_48k(
                 outro_voice if outro_voice.is_file() else None,
                 outro_wav,
                 outro_dir,
             )
             joined_wav = build_dir / "final_with_outro.wav"
-            join_audio(mixed_wav, outro_wav, joined_wav)
+            join_audio_48k(
+                mixed_wav,
+                outro_wav,
+                joined_wav,
+                crossfade_s=0.0,
+                normalize_lufs=(not outro_voice.is_file()),
+            )
             if joined_wav.is_file():
                 final_audio_wav = joined_wav
             else:
@@ -1504,205 +1624,25 @@ def _render_hbt_core_auto_impl(
             warnings.append(f"Bỏ qua Outro 4s do lỗi: {exc}")
             use_outro = False
 
-    # 7. Ghép các clip phân đoạn (xfade) + phủ Karaoke + nối Outro (nếu có) thành video.mp4
-    emit(90.0, "compose", "Ghép nối video hoàn chỉnh (xfade + Karaoke + kẹp CPU/RAM)")
-
-    def _encode_clamp_args() -> list[str]:
-        return [
-            *FFMPEG_ENCODE_CLAMP,
-            "-x264-params",
-            "threads=2:lookahead_threads=1:sync-lookahead=0:rc-lookahead=10",
-        ]
+    # 7. Concat segment đồng chuẩn (-c:v copy, 0 re-encode) + Outro 60fps + Mux AAC 48kHz
+    emit(92.0, "compose", "Nối concat video 1-pass & mux AAC 48kHz")
+    clips_to_concat = list(segment_clips)
+    if use_outro and outro_mp4 is not None:
+        outro_norm = build_dir / f"outro_norm_{width}x{height}_{out_fps}fps.mp4"
+        outro_key = cache.digest("core_outro_v2", outro_mp4, width, height, out_fps)
+        if not cache.is_fresh(outro_norm, outro_key):
+            normalize_outro_clip(outro_mp4, outro_norm, width=width, height=height, fps=out_fps)
+            cache.mark(outro_norm, outro_key)
+        clips_to_concat.append(outro_norm)
 
     temp_compose_files: list[Path] = []
-    # Bước 7a: Nếu > 2 phân đoạn, nối xfade từng cặp (O(1) RAM thay vì mở N luồng cùng lúc)
-    if len(segment_clips) > 2:
-        cur_clip = segment_clips[0]
-        acc_dur = float(segment_durations[0])
-        for idx in range(1, len(segment_clips)):
-            tr = XFADE_TRANSITIONS[(idx - 1) % len(XFADE_TRANSITIONS)]
-            dur_i = float(segment_durations[idx])
-            eff_t = min(xfade_d, max(0.05, dur_i * 0.4), max(0.05, acc_dur * 0.4))
-            offset = max(0.0, acc_dur - eff_t)
-            stitched = build_dir / f"stitch_{idx:02d}.mp4"
-            pair_fc = (
-                f"[0:v]fps={out_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[c0];"
-                f"[1:v]fps={out_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[c1];"
-                f"[c0][c1]xfade=transition={tr}:duration={eff_t:.3f}:offset={offset:.3f},"
-                f"format=yuv420p[v]"
-            )
-            run_ffmpeg(
-                [
-                    *FFMPEG_RESOURCE_CLAMP,
-                    "-filter_complex_threads",
-                    "1",
-                    "-threads",
-                    "1",
-                    "-i",
-                    cur_clip,
-                    "-threads",
-                    "1",
-                    "-i",
-                    segment_clips[idx],
-                    "-filter_complex",
-                    pair_fc,
-                    "-map",
-                    "[v]",
-                    "-r",
-                    str(out_fps),
-                    *_encode_clamp_args(),
-                    "-an",
-                    stitched,
-                ]
-            )
-            if cur_clip in temp_compose_files:
-                cur_clip.unlink(missing_ok=True)
-            temp_compose_files.append(stitched)
-            cur_clip = stitched
-            acc_dur = offset + dur_i
-        active_clips = [cur_clip]
-        active_durs = [round(acc_dur, 4)]
-        body_dur = round(acc_dur, 4)
-    else:
-        active_clips = list(segment_clips)
-        active_durs = list(segment_durations)
-        _, _, body_dur = build_xfade_filter(active_durs, transition_s=xfade_d, fps=out_fps)
-
-    # Bước 7b: Nếu bật Outro, dựng xong body (+ phụ đề Karaoke) trước rồi mới xfade Outro;
-    # luôn xuất video-only trước rồi mux audio `-c:v copy` (tránh backpressure FIFO tăng RAM).
-    has_caps = cap_concat is not None and cap_concat.is_file()
     video_out = job_dir / "video.mp4"
     partial_video = job_dir / "video.part.mp4"
     video_only = build_dir / "video_only.mp4"
     temp_compose_files.append(video_only)
+    concat_video_clips_copy(clips_to_concat, video_only, workdir=build_dir)
 
-    if use_outro:
-        if len(active_clips) == 1 and not has_caps:
-            body_mp4 = active_clips[0]
-        else:
-            body_mp4 = build_dir / "body_with_cap.mp4"
-            temp_compose_files.append(body_mp4)
-            body_inputs: list[str | Path] = []
-            for cp in active_clips:
-                body_inputs.extend(["-threads", "1", "-i", cp])
-            xf_fc, xf_lbl, _ = build_xfade_filter(active_durs, transition_s=xfade_d, fps=out_fps)
-            b_parts: list[str] = [xf_fc]
-            b_cur = xf_lbl
-            if has_caps and cap_concat is not None:
-                body_inputs.extend(
-                    ["-threads", "1", "-f", "concat", "-safe", "0", "-i", cap_concat]
-                )
-                cap_idx = len(active_clips)
-                scale_cap = f"scale={width}:{height}," if width != W or height != H else ""
-                b_parts.append(
-                    f"[{cap_idx}:v]{scale_cap}format=rgba[cap];"
-                    f"{b_cur}[cap]overlay=0:0:eof_action=pass:repeatlast=1:format=auto,"
-                    f"format=yuv420p[vbody_cap]"
-                )
-                b_cur = "[vbody_cap]"
-            else:
-                b_parts.append(f"{b_cur}format=yuv420p[vbody_cap]")
-                b_cur = "[vbody_cap]"
-            run_ffmpeg(
-                [
-                    *FFMPEG_RESOURCE_CLAMP,
-                    "-filter_complex_threads",
-                    "1",
-                    *body_inputs,
-                    "-filter_complex",
-                    ";".join(b_parts),
-                    "-map",
-                    b_cur,
-                    "-r",
-                    str(out_fps),
-                    *_encode_clamp_args(),
-                    "-an",
-                    body_mp4,
-                ]
-            )
-
-        outro_offset = max(0.0, round(body_dur - OUTRO_CROSSFADE, 3))
-        scale_outro = f"scale={width}:{height}:flags=lanczos," if width != W or height != H else ""
-        outro_fc = (
-            f"[0:v]fps={out_fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[vbody_fmt];"
-            f"[1:v]fps={out_fps},{scale_outro}"
-            f"format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[voutro];"
-            f"[vbody_fmt][voutro]xfade=transition=fade:duration={OUTRO_CROSSFADE:.3f}"
-            f":offset={outro_offset:.3f},format=yuv420p[vfinal]"
-        )
-        run_ffmpeg(
-            [
-                *FFMPEG_RESOURCE_CLAMP,
-                "-filter_complex_threads",
-                "1",
-                "-threads",
-                "1",
-                "-i",
-                body_mp4,
-                "-threads",
-                "1",
-                "-i",
-                outro_mp4,
-                "-filter_complex",
-                outro_fc,
-                "-map",
-                "[vfinal]",
-                "-r",
-                str(out_fps),
-                *_encode_clamp_args(),
-                "-an",
-                video_only,
-            ]
-        )
-    else:
-        if len(active_clips) == 1 and not has_caps:
-            video_only = active_clips[0]
-        else:
-            compose_inputs: list[str | Path] = []
-            for cp in active_clips:
-                compose_inputs.extend(["-threads", "1", "-i", cp])
-            xfade_fc, body_label, body_dur = build_xfade_filter(
-                active_durs, transition_s=xfade_d, fps=out_fps
-            )
-            fc_parts: list[str] = [xfade_fc]
-            cur_v = body_label
-            next_in_idx = len(active_clips)
-
-            if has_caps and cap_concat is not None:
-                compose_inputs.extend(
-                    ["-threads", "1", "-f", "concat", "-safe", "0", "-i", cap_concat]
-                )
-                cap_idx = next_in_idx
-                scale_cap = f"scale={width}:{height}," if width != W or height != H else ""
-                fc_parts.append(
-                    f"[{cap_idx}:v]{scale_cap}format=rgba[cap];"
-                    f"{cur_v}[cap]overlay=0:0:eof_action=pass:repeatlast=1:format=auto,"
-                    f"format=yuv420p[vfinal]"
-                )
-                cur_v = "[vfinal]"
-            else:
-                fc_parts.append(f"{cur_v}format=yuv420p[vfinal]")
-                cur_v = "[vfinal]"
-
-            run_ffmpeg(
-                [
-                    *FFMPEG_RESOURCE_CLAMP,
-                    "-filter_complex_threads",
-                    "1",
-                    *compose_inputs,
-                    "-filter_complex",
-                    ";".join(fc_parts),
-                    "-map",
-                    cur_v,
-                    "-r",
-                    str(out_fps),
-                    *_encode_clamp_args(),
-                    "-an",
-                    video_only,
-                ]
-            )
-
-    # Bước 7c: Mux video + audio `-c:v copy` + `aac 48000Hz` (0 re-encode, khóa đúng độ dài)
+    # Mux video + audio `-c:v copy` + `aac 48000Hz` (0 re-encode, khóa đúng độ dài)
     v_only_dur = float(media_duration(video_only) or 0.0) if video_only.is_file() else 0.0
     mux_af = (
         f"aresample=48000,apad,atrim=0:{v_only_dur:.6f}" if v_only_dur > 0.1 else "aresample=48000"
@@ -1789,8 +1729,8 @@ def _render_hbt_core_auto_impl(
     except Exception:
         actual_duration = total_duration_s
 
-    lufs_stats = measure_loudness_lufs(video_out) or measure_loudness_lufs(mixed_wav)
-    measured_lufs = round(lufs_stats["input_i"], 2) if lufs_stats else -14.0
+    lufs_stats = measure_loudness_lufs(video_out) or measure_loudness_lufs(final_audio_wav)
+    measured_lufs = round(lufs_stats["input_i"], 2) if lufs_stats else None
 
     elapsed = round(time.time() - t0, 2)
     meta = {
@@ -1803,7 +1743,9 @@ def _render_hbt_core_auto_impl(
         "height": height,
         "duration": round(actual_duration, 3),
         "lufs": measured_lufs,
-        "aligner": "vieneu_microsecond",
+        "aligner": alignment_source,
+        "alignment_source": alignment_source,
+        "srt": srt_path.name if (srt_path and srt_path.is_file()) else None,
         "render_seconds": elapsed,
         "bgm_tracks": bgm_names,
         "sfx_used": sfx_used,
@@ -1841,4 +1783,7 @@ def _render_hbt_core_auto_impl(
         cover_9x16=cover_9x16_path,
         youtube_3x2=youtube_3x2_path,
         thumbnail_preset=active_preset,
+        srt=srt_path if (srt_path and srt_path.is_file()) else None,
+        lufs=measured_lufs,
+        aligner=alignment_source,
     )

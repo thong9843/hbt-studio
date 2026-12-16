@@ -12,8 +12,8 @@ from hbt.library import MusicLibrary
 from hbt.postv.backgrounds import BackgroundLibrary
 from hbt.postv.censor import CensorStore
 from hbt.postv.memes import MemeLibrary
-from hbt.postv.voice import VoiceProvider
 from hbt.sensitive import SensitiveStore
+from hbt.shared.tts import VoiceProvider
 from hbt.storage import Storage
 
 

@@ -20,9 +20,20 @@ from pathlib import Path
 
 from PIL import Image, ImageSequence
 
-from hbt.chatting.audio import mix_voice_and_bgm_playlist
+from hbt.chatting.audio import (
+    build_outro_audio_48k,
+    join_audio_48k,
+    measure_loudness_lufs,
+    mix_voice_and_bgm_playlist,
+)
 from hbt.chatting.draw import ChatFrameRenderer, compute_meme_rect
 from hbt.chatting.models import ChatDoc, Message
+from hbt.chatting.packaging import (
+    build_chatting_publish_kit,
+    generate_chatting_thumbnails,
+    pick_peak_message_index,
+    write_chatting_publish_kit,
+)
 from hbt.chatting.sources import is_scene_transition
 from hbt.chatting.stickers import (
     SUPPORTED_IMAGE_EXTS,
@@ -34,18 +45,22 @@ from hbt.chatting.stickers import (
     resolve_meme_or_sticker_path,
     resolve_sfx_path,
 )
+from hbt.chatting.store import load_source
 from hbt.chatting.themes import get_theme
 from hbt.chatting.timeline import MAX_VIDEO_DURATION_S, build_timeline
 from hbt.chatting.voice import synthesize_chat_voices
 from hbt.pipeline.ffutil import media_duration
-from hbt.postv.voice import VoiceProvider
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_ENCODE_CLAMP,
     FFMPEG_RESOURCE_CLAMP,
+    concat_video_clips_copy,
+    normalize_outro_clip,
     probe_media_info,
+    resolve_outro_clip,
     run_ffmpeg_low_prio,
 )
 from hbt.shared.pipeline.aspect import AspectMode, build_aspect_filter
+from hbt.shared.tts import VoiceProvider
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +334,9 @@ def render_chat_video(
     preview: bool = False,
     progress: ProgressCallback | None = None,
     aspect_mode: AspectMode | None = None,
+    outro: bool | None = None,
+    thumbnail_preset: str | None = None,
+    use_llm_publish_kit: bool = True,
 ) -> Path:
     """Dựng video Chatting (preview 540x960 30fps hoặc full 1080x1920 60fps)."""
     effective_aspect: AspectMode = "fit" if aspect_mode is None else aspect_mode
@@ -1043,10 +1061,16 @@ def render_chat_video(
                     "-map",
                     f"[{prev_cv}]",
                     *FFMPEG_ENCODE_CLAMP,
-                    "-x264-params",
-                    "threads=2:lookahead_threads=1:rc-lookahead=10:sync-lookahead=0",
+                    "-profile:v",
+                    "high",
+                    "-level",
+                    "4.1",
                     "-pix_fmt",
                     "yuv420p",
+                    "-video_track_timescale",
+                    "15360",
+                    "-x264-params",
+                    "threads=2:lookahead_threads=1:rc-lookahead=10:sync-lookahead=0",
                     "-r",
                     str(fps),
                     "-an",
@@ -1075,11 +1099,10 @@ def render_chat_video(
             shutil.rmtree(vdir, ignore_errors=True)
         renderer.close()
 
-    chunks_concat = frames_dir / "chunks.ffconcat"
-    chunks_concat.write_text(
-        "ffconcat version 1.0\n" + "".join(f"file '{c.name}'\n" for c in chunk_files),
-        encoding="utf-8",
-    )
+    body_video_mp4 = frames_dir / "body_video.mp4"
+    concat_video_clips_copy(chunk_files, body_video_mp4, workdir=frames_dir)
+    probed_body = probe_media_info(body_video_mp4)
+    actual_body_dur = probed_body.duration_s if probed_body.duration_s > 0.5 else target_duration
 
     # 4. Trộn âm thanh và SFX (60-75%)
     tick(60, "Trộn âm thanh và nhạc nền")
@@ -1131,32 +1154,87 @@ def render_chat_video(
             if not meme_audio_played and sfx_ding:
                 event_tuples.append((state.start_time, sfx_ding, 0.5, -6.0))
 
-    assemble_voice_track(event_tuples, target_duration, voice_mix_wav)
+    assemble_voice_track(event_tuples, actual_body_dur, voice_mix_wav)
 
-    final_audio = build_dir / "final_audio.wav"
+    body_audio_wav = build_dir / "body_audio_48k.wav"
+    audio_info: dict[str, object] = {}
     mix_voice_and_bgm_playlist(
         voice_mix_wav=voice_mix_wav,
         library_dir=library_dir,
         music_name=doc.music,
-        total_duration=target_duration,
-        out_wav=final_audio,
+        total_duration=actual_body_dur,
+        out_wav=body_audio_wav,
         workdir=build_dir,
+        workspace_dir=workspace_dir,
+        mood=getattr(doc, "music_mood", None),
+        seed=doc.background.seed,
+        record_freshness=(not preview),
+        out_info=audio_info,
     )
 
-    # 5. Nối thẳng stream video (-c:v copy) + Audio AAC 48kHz (75-95%)
-    tick(75, "Ghép video FFmpeg theo phân đoạn")
+    # 5. Ghép Outro 4s sạch frame đen (chỉ bản đẹp) + Mux AAC 48kHz (75-92%)
+    tick(75, "Ghép Outro và xuất MP4 48kHz")
+    want_outro = (not preview) and (getattr(doc, "outro", True) if outro is None else bool(outro))
+    outro_src = (
+        resolve_outro_clip(brand_dir, fps=fps) if (want_outro and brand_dir is not None) else None
+    )
+    outro_norm_mp4 = frames_dir / "outro_norm.mp4"
+    full_video_mp4 = frames_dir / "full_video.mp4"
+    outro_audio_wav = build_dir / "outro_audio_48k.wav"
+    final_audio = build_dir / "final_audio.wav"
+    outro_applied = False
+
+    if outro_src is not None:
+        normalize_outro_clip(
+            outro_src,
+            outro_norm_mp4,
+            width=width,
+            height=height,
+            fps=fps,
+            trim_start_s=0.12,
+        )
+        probed_outro = probe_media_info(outro_norm_mp4)
+        outro_dur = probed_outro.duration_s if probed_outro.duration_s > 0.5 else 4.0
+        concat_video_clips_copy(
+            [body_video_mp4, outro_norm_mp4],
+            full_video_mp4,
+            workdir=frames_dir,
+        )
+        outro_voice_cand = Path(brand_dir) / "outro_voice.wav"
+        build_outro_audio_48k(
+            outro_voice_cand if outro_voice_cand.is_file() else None,
+            outro_audio_wav,
+            build_dir,
+            duration_s=outro_dur,
+        )
+        join_audio_48k(
+            body_audio_wav,
+            outro_audio_wav,
+            final_audio,
+            crossfade_s=0.0,
+            normalize_lufs=True,
+        )
+        video_src_for_mux = full_video_mp4
+        probed_full = probe_media_info(full_video_mp4)
+        final_dur = (
+            probed_full.duration_s
+            if probed_full.duration_s > 0.5
+            else round(actual_body_dur + outro_dur, 3)
+        )
+        outro_applied = True
+    else:
+        video_src_for_mux = body_video_mp4
+        final_audio = body_audio_wav
+        final_dur = actual_body_dur
+
     render_id = int(time.time())
     out_mp4 = renders_dir / f"render_{render_id}.mp4"
 
     cmd: list[str] = [
         "-threads",
         "1",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
         "-i",
-        str(chunks_concat),
+        str(video_src_for_mux),
         "-i",
         str(final_audio),
         "-threads",
@@ -1175,12 +1253,12 @@ def render_chat_video(
         "2",
         "-b:a",
         "192k",
+        "-af",
+        f"aresample=48000,apad,atrim=0:{final_dur:.6f}",
         "-max_muxing_queue_size",
         "512",
         "-movflags",
         "+faststart",
-        "-t",
-        f"{target_duration:.3f}",
         str(out_mp4),
     ]
 
@@ -1189,9 +1267,16 @@ def render_chat_video(
     # Dọn dẹp phân đoạn video tạm và giải phóng tài nguyên
     for cf in chunk_files:
         cf.unlink(missing_ok=True)
-    chunks_concat.unlink(missing_ok=True)
-    voice_mix_wav.unlink(missing_ok=True)
-    final_audio.unlink(missing_ok=True)
+    for tmp_p in (
+        body_video_mp4,
+        outro_norm_mp4,
+        full_video_mp4,
+        voice_mix_wav,
+        body_audio_wav,
+        outro_audio_wav,
+        final_audio,
+    ):
+        tmp_p.unlink(missing_ok=True)
     for av in avatar_images.values():
         av.close()
     avatar_images.clear()
@@ -1199,19 +1284,96 @@ def render_chat_video(
         wm_img.close()
     gc.collect()
 
-    # Lưu metadata của lần render
+    loud_stats = measure_loudness_lufs(out_mp4)
+    measured_lufs = (
+        round(float(loud_stats["input_i"]), 2)
+        if loud_stats
+        else (audio_info.get("lufs") if isinstance(audio_info.get("lufs"), float) else None)
+    )
+
+    cover_9x16_name: str | None = None
+    youtube_3x2_name: str | None = None
+    publish_txt_name: str | None = None
+    publish_kit_dict: dict[str, object] | None = None
+    used_preset = thumbnail_preset or getattr(doc, "thumbnail_preset", "editorial_hook")
+
+    if not preview:
+        tick(92, "Tạo Publish Kit Pro & Ảnh bìa High-CTR")
+        source_data = load_source(workspace_dir, slug)
+        try:
+            kit = build_chatting_publish_kit(
+                doc,
+                source_data,
+                use_llm=use_llm_publish_kit,
+            )
+            pub_txt_path, _ = write_chatting_publish_kit(renders_dir, doc, kit, source_data)
+            publish_txt_name = pub_txt_path.name
+            publish_kit_dict = kit.to_dict()
+        except Exception as exc:
+            logger.warning("Không tạo được Publish Kit cho %s: %s", slug, exc)
+            kit = None
+
+        try:
+            peak_msg_idx = pick_peak_message_index(doc)
+            peak_state = next(
+                (
+                    st
+                    for st in active_states
+                    if not st.show_typing and st.visible_count >= (peak_msg_idx + 1)
+                ),
+                None,
+            )
+            peak_t = (
+                min(max(0.8, peak_state.start_time + 0.35), max(1.0, actual_body_dur - 1.5))
+                if peak_state is not None
+                else min(max(1.0, actual_body_dur * 0.55), max(1.0, actual_body_dur - 1.5))
+            )
+            thumb_res = generate_chatting_thumbnails(
+                workspace_dir,
+                slug,
+                doc,
+                library_dir,
+                brand_dir,
+                renders_dir,
+                preset=used_preset,
+                rendered_mp4=out_mp4,
+                peak_time_s=peak_t,
+                publish_kit=kit,
+            )
+            cover_9x16_name = thumb_res.cover_9x16.name
+            youtube_3x2_name = thumb_res.youtube_3x2.name
+            used_preset = thumb_res.preset
+        except Exception as exc:
+            logger.warning("Không tạo được Thumbnail Pro cho %s: %s", slug, exc)
+
+    # Lưu metadata của lần render (đồng bộ cho API & media_index studio.db)
     meta = {
         "id": render_id,
+        "slug": slug,
+        "engine": "chatting",
+        "title": doc.title,
         "preview": preview,
         "fps": fps,
         "width": width,
         "height": height,
-        "duration": target_duration,
+        "duration": final_dur,
+        "body_duration": actual_body_dur,
+        "outro": outro_applied,
+        "lufs": measured_lufs,
+        "bgm_track": audio_info.get("bgm_track"),
+        "cover_9x16": cover_9x16_name,
+        "youtube_3x2": youtube_3x2_name,
+        "thumbnail_preset": used_preset,
+        "publish_txt": publish_txt_name,
+        "publish_kit": publish_kit_dict,
         "created_at": time.time(),
         "video_file": out_mp4.name,
     }
     meta_file = renders_dir / f"render_{render_id}.json"
     meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    sidecar_meta = renders_dir / "meta.json"
+    if not preview or not sidecar_meta.is_file():
+        sidecar_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Nếu preview: sao chép làm preview.mp4 mặc định
     if preview:

@@ -708,11 +708,9 @@ def test_mp4_compat_flags_and_legacy_shake_motion_normalized() -> None:
 
 
 def test_phase9_zero_raw_markdown_across_all_board_templates_and_shots() -> None:
-    """Mọi mẫu bảng StickV & 6 góc máy Cinema Core tuyệt đối không in ký tự `**` thô."""
+    """Mọi mẫu bảng StickV tuyệt đối không in ký tự `**` thô."""
     from PIL import ImageDraw
 
-    from hbt.cinema.schema import BeatSpec, BoardSpec
-    from hbt.cinema.shots import bake_static_shot_layer, compute_shot_layout
     from hbt.stickv.stage import (
         _draw_smart_board_content,
         parse_rich_spans,
@@ -812,30 +810,7 @@ def test_phase9_zero_raw_markdown_across_all_board_templates_and_shots() -> None
             finally:
                 canvas.close()
 
-        for shot_t in (
-            "desk_wide",
-            "card_hero",
-            "split_compare",
-            "data_spotlight",
-            "puppet_closeup",
-            "recap_grid",
-        ):
-            bs = BeatSpec(
-                id=f"c_{shot_t}",
-                narration="Kiểm thử Cinema Core.",
-                shot_type=shot_t,  # type: ignore[arg-type]
-                board=BoardSpec(
-                    board_type="myth_vs_fact" if shot_t == "split_compare" else "bullets",
-                    title="**Tiêu đề** Tactile Desk",
-                    bullets=["**Điểm 1:** Không lộ dấu sao", "**Điểm 2:** Đậm rõ từ khóa"],
-                    takeaway="**Chốt lại** không lộ sao",
-                ),
-            )
-            lay = compute_shot_layout(shot_t, "9:16", beat=bs, width=540, height=960)  # type: ignore[arg-type]
-            baked = bake_static_shot_layer(bs, lay, width=540, height=960)
-            baked.close()
-
-    assert len(drawn_texts) > 30
+    assert len(drawn_texts) >= len(board_cases)
     leaked = [t for t in drawn_texts if "**" in t]
     assert leaked == [], f"Phát hiện ký tự '**' thô bị vẽ ra màn hình: {leaked}"
 

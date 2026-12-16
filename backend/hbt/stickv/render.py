@@ -8,10 +8,8 @@ import json
 import logging
 import math
 import os
-import queue
 import shutil
 import subprocess
-import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -22,15 +20,18 @@ from hbt.app_settings import AppSettingsStore
 from hbt.config import load_settings
 from hbt.pipeline import whisper as _whisper
 from hbt.pipeline.audio import build_outro_audio
-from hbt.pipeline.cancel import CancelToken
-from hbt.pipeline.ffutil import FFmpegError, ffmpeg_exe
 from hbt.pipeline.whisper import WhisperConfig
-from hbt.postv.voice import VoiceProvider
+from hbt.shared.cancel import CancelToken
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_ENCODE_CLAMP,
     FFMPEG_RESOURCE_CLAMP,
     WINDOWS_LOW_PRIO_FLAGS,
+    FFmpegError,
+    ffmpeg_exe,
     measure_audio_duration,
+)
+from hbt.shared.ffmpeg_utils import (
+    AsyncPipeWriter as _AsyncPipeWriter,
 )
 from hbt.shared.ffmpeg_utils import (
     run_ffmpeg_low_prio as run_ffmpeg,
@@ -44,6 +45,7 @@ from hbt.shared.pipeline.watermark import (
     WatermarkSettings,
     render_watermark_png,
 )
+from hbt.shared.tts import VoiceProvider
 from hbt.stickv.animator import StickmanAnimator
 from hbt.stickv.audio import (
     GLOBAL_LEAD_SILENCE_S,
@@ -82,55 +84,7 @@ from hbt.stickv.stage import (
 
 logger = logging.getLogger(__name__)
 
-
-class _AsyncPipeWriter:
-    """Đẩy raw RGB24 vào FFmpeg qua hàng đợi nhỏ (4 frame ≈ 25MB) để không nghẽn luồng Pillow."""
-
-    def __init__(self, pipe: Any, max_buffered: int = 4) -> None:
-        self._pipe = pipe
-        self._q: queue.Queue[bytes | None] = queue.Queue(maxsize=max_buffered)
-        self._err: BaseException | None = None
-        self._closed = False
-        self._thread = threading.Thread(target=self._run, name="ffmpeg-pipe-writer", daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        try:
-            while True:
-                chunk = self._q.get()
-                if chunk is None:
-                    break
-                self._pipe.write(chunk)
-        except BaseException as exc:  # noqa: BLE001
-            self._err = exc
-
-    def write(self, data: bytes) -> None:
-        if self._err is not None:
-            raise self._err
-        self._q.put(data)
-
-    def finish(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._q.put(None)
-        self._thread.join(timeout=10.0)
-        if self._err is not None:
-            raise self._err
-
-    def abort(self) -> None:
-        if not self._closed:
-            self._closed = True
-            while not self._q.empty():
-                try:
-                    self._q.get_nowait()
-                except queue.Empty:
-                    break
-            try:
-                self._q.put_nowait(None)
-            except queue.Full:
-                pass
-        if self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+DEFAULT_AUTO_WHISPER_KARAOKE: bool = True
 
 
 # Chuẩn mã hóa tương thích tuyệt đối với Windows Media Player & mọi thiết bị di động
@@ -1406,12 +1360,6 @@ def render_stickv(
             on_progress=on_progress,
             cancel=cancel,
         )
-        try:
-            from hbt.api.cinema import evict_all_tts_pools
-
-            evict_all_tts_pools()
-        except Exception:
-            pass
 
         emit(24.0, "Đang chốt trục âm thanh chủ (48kHz) & căn mốc Karaoke Whisper...")
         check_cancel()
@@ -1427,7 +1375,7 @@ def render_stickv(
 
         eff_whisper_cfg = whisper_cfg
         whisper_init_err = ""
-        if eff_whisper_cfg is None and not os.environ.get("PYTEST_CURRENT_TEST"):
+        if eff_whisper_cfg is None and DEFAULT_AUTO_WHISPER_KARAOKE:
             try:
                 app_cfg = AppSettingsStore(project_dir.parent.parent).load()
                 s = load_settings()

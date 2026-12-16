@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import json
 import math
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -15,7 +17,7 @@ from fastapi import APIRouter, Query, Response
 from PIL import Image
 from pydantic import BaseModel, Field, model_validator
 
-from hbt.api.deps import State
+from hbt.api.deps import State, file_url
 from hbt.backups import create_backup, list_backups, read_backup, write_project_bytes
 from hbt.config import BRAND_DIR
 from hbt.models import Publish, Thumbnail
@@ -27,9 +29,26 @@ from hbt.postv.card import composite_preview, load_template, render_project_card
 from hbt.postv.censor import compile_censor
 from hbt.postv.models import PostvHook, PostvProject, PostvSegment
 from hbt.postv.parse import MAX_TEXT, ParseResult, parse_threads_text
+from hbt.postv.publish import (
+    build_postv_publish_kit,
+    format_postv_publish_text,
+    write_postv_publish_kit,
+)
+from hbt.postv.render import (
+    read_postv_thumbnail_preset,
+    resolve_postv_thumbnail_sources,
+    write_postv_thumbnail_preset,
+)
 from hbt.postv.script import check_script
 from hbt.postv.threads import ThreadsFetchError, extract_threads_post, is_threads_url
 from hbt.sensitive import SensitiveWords
+from hbt.shared.publish_kit import PublishKit
+from hbt.shared.thumbnail_pro import (
+    THUMBNAIL_PRESETS,
+    ThumbnailPreset,
+    generate_thumbnail_pro,
+    normalize_thumbnail_preset,
+)
 from hbt.storage import BadRequest, Conflict, NotFound, StorageError, Unprocessable
 
 router = APIRouter(tags=["postv"])
@@ -101,6 +120,10 @@ def postv_quick_auto(body: PostvQuickAutoBody, state: State):
     if is_threads_url(raw_input):
         project.source.url = raw_input
         state.storage.save_any(slug, project)
+    if isinstance(body.options, dict) and body.options.get("thumbnail_preset"):
+        write_postv_thumbnail_preset(
+            state.storage.project_dir(slug), str(body.options["thumbnail_preset"])
+        )
 
     job = state.jobs.submit_postv_quick(slug, raw_input, body.options)
     return {
@@ -849,3 +872,236 @@ def open_postv_folder(slug: str, state: State) -> dict[str, Any]:
         except OSError:
             pass
     return {"ok": True, "path": str(target)}
+
+
+# ============================================================ Publish Kit & Thumbnail Pro (Wave 2)
+class PostvPublishKitBody(BaseModel):
+    use_llm: bool = True
+
+
+class PostvThumbnailProBody(BaseModel):
+    preset: ThumbnailPreset | None = None
+    hook_text: str | None = None
+
+
+def _latest_postv_render_dir(slug: str, state: State) -> Path | None:
+    """Tìm thư mục render mới nhất của dự án PostV."""
+    candidates: list[tuple[float, Path]] = []
+    assets_dir = getattr(state.settings, "assets_dir", None)
+    if assets_dir is not None:
+        postv_renders = Path(assets_dir) / "renders" / "postv"
+        if postv_renders.is_dir():
+            for d in postv_renders.iterdir():
+                if not d.is_dir():
+                    continue
+                meta_p = d / "meta.json"
+                if not meta_p.is_file():
+                    continue
+                try:
+                    m = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if m.get("slug") == slug:
+                        candidates.append((d.stat().st_mtime, d))
+                except Exception:
+                    continue
+    proj_renders = state.storage.project_dir(slug) / "renders"
+    if proj_renders.is_dir():
+        for d in proj_renders.iterdir():
+            if d.is_dir() and (
+                (d / "video.mp4").is_file()
+                or (d / "publish_kit.json").is_file()
+                or (d / "cover_9x16.jpg").is_file()
+            ):
+                candidates.append((d.stat().st_mtime, d))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _expose_postv_cover_url(path: Path | None, slug: str, state: State) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    ws_resolved = state.settings.workspace_dir.resolve()
+    resolved = path.resolve()
+    if resolved.is_relative_to(ws_resolved):
+        return file_url(resolved.relative_to(ws_resolved).as_posix())
+    mirror_dir = state.storage.project_dir(slug) / "renders" / "thumbnail_pro"
+    mirror_dir.mkdir(parents=True, exist_ok=True)
+    mirror = mirror_dir / path.name
+    shutil.copy2(resolved, mirror)
+    return file_url(f"projects/{slug}/renders/thumbnail_pro/{path.name}")
+
+
+@router.get("/projects/{slug}/postv/publish-kit")
+@router.get("/postv/{slug}/publish-kit")
+def get_postv_publish_kit(slug: str, state: State) -> dict[str, Any]:
+    """Trả về gói Publish Kit Pro của dự án PostV (ưu tiên file render mới nhất)."""
+    project = state.storage.load_any(slug)
+    if not isinstance(project, PostvProject):
+        raise BadRequest(f"'{slug}' không phải dự án PostV")
+
+    latest_dir = _latest_postv_render_dir(slug, state)
+    if latest_dir is not None:
+        kit_json = latest_dir / "publish_kit.json"
+        if kit_json.is_file():
+            try:
+                kit = PublishKit.from_dict(json.loads(kit_json.read_text(encoding="utf-8")))
+                pub_txt_path = latest_dir / "publish.txt"
+                pub_text = (
+                    pub_txt_path.read_text(encoding="utf-8")
+                    if pub_txt_path.is_file()
+                    else format_postv_publish_text(project, kit)
+                )
+                return {
+                    "ok": True,
+                    "slug": slug,
+                    "publish_kit": kit.to_dict(),
+                    "publish_text": pub_text,
+                }
+            except Exception:
+                pass
+
+    kit = build_postv_publish_kit(project, use_llm=False)
+    pub_text = format_postv_publish_text(project, kit)
+    return {
+        "ok": True,
+        "slug": slug,
+        "publish_kit": kit.to_dict(),
+        "publish_text": pub_text,
+    }
+
+
+@router.post("/projects/{slug}/postv/publish-kit")
+@router.post("/postv/{slug}/publish-kit")
+def generate_postv_publish_kit_api(
+    slug: str,
+    state: State,
+    body: PostvPublishKitBody | None = None,
+) -> dict[str, Any]:
+    """Tạo/làm mới gói Publish Kit Pro cho PostV (`gemini-3.1-flash-lite` + fallback offline)."""
+    body = body or PostvPublishKitBody()
+    project = state.storage.load_any(slug)
+    if not isinstance(project, PostvProject):
+        raise BadRequest(f"'{slug}' không phải dự án PostV")
+
+    kit = build_postv_publish_kit(project, use_llm=body.use_llm, timeout=15.0)
+    thumb_lines = project.thumbnail.lines if project.thumbnail else None
+    pub_text = format_postv_publish_text(project, kit, thumbnail_lines=thumb_lines)
+    latest_dir = _latest_postv_render_dir(slug, state)
+    if latest_dir is not None:
+        write_postv_publish_kit(latest_dir, project, kit, thumbnail_lines=thumb_lines)
+    return {
+        "ok": True,
+        "slug": slug,
+        "publish_kit": kit.to_dict(),
+        "publish_text": pub_text,
+    }
+
+
+@router.get("/projects/{slug}/postv/thumbnail-pro")
+@router.get("/postv/{slug}/thumbnail-pro")
+def get_postv_thumbnail_pro(slug: str, state: State) -> dict[str, Any]:
+    """Trả về danh sách preset Thumbnail Pro, preset đang chọn và ảnh bìa mới nhất của PostV."""
+    project = state.storage.load_any(slug)
+    if not isinstance(project, PostvProject):
+        raise BadRequest(f"'{slug}' không phải dự án PostV")
+
+    project_dir = state.storage.project_dir(slug)
+    active_preset = read_postv_thumbnail_preset(project_dir)
+    latest_dir = _latest_postv_render_dir(slug, state)
+
+    cover_url: str | None = None
+    youtube_url: str | None = None
+    for cand_dir in (latest_dir, project_dir / "renders" / "thumbnail_pro"):
+        if cand_dir is None:
+            continue
+        c9 = cand_dir / "cover_9x16.jpg"
+        y3 = cand_dir / "youtube_3x2.jpg"
+        if cover_url is None and c9.is_file():
+            cover_url = _expose_postv_cover_url(c9, slug, state)
+        if youtube_url is None and y3.is_file():
+            youtube_url = _expose_postv_cover_url(y3, slug, state)
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "title": project.title,
+        "presets": list(THUMBNAIL_PRESETS),
+        "preset": active_preset,
+        "cover_9x16_url": cover_url,
+        "youtube_3x2_url": youtube_url,
+    }
+
+
+@router.post("/projects/{slug}/postv/thumbnail-pro")
+@router.post("/postv/{slug}/thumbnail-pro")
+def generate_postv_thumbnail_pro_api(
+    slug: str,
+    state: State,
+    body: PostvThumbnailProBody | None = None,
+) -> dict[str, Any]:
+    """Tạo/tái sinh ảnh bìa High-CTR (`cover_9x16.jpg` + `youtube_3x2.jpg`) cho PostV."""
+    body = body or PostvThumbnailProBody()
+    project = state.storage.load_any(slug)
+    if not isinstance(project, PostvProject):
+        raise BadRequest(f"'{slug}' không phải dự án PostV")
+
+    project_dir = state.storage.project_dir(slug)
+    chosen_preset = (
+        write_postv_thumbnail_preset(project_dir, body.preset)
+        if body.preset is not None
+        else read_postv_thumbnail_preset(project_dir)
+    )
+
+    latest_dir = _latest_postv_render_dir(slug, state)
+    hook = (body.hook_text or "").strip()
+    if not hook and project.thumbnail and project.thumbnail.lines:
+        hook = " ".join(project.thumbnail.lines).strip()
+    if not hook and latest_dir is not None:
+        kit_json = latest_dir / "publish_kit.json"
+        if kit_json.is_file():
+            try:
+                hook = PublishKit.from_dict(
+                    json.loads(kit_json.read_text(encoding="utf-8"))
+                ).thumbnail_hook
+            except Exception:
+                hook = ""
+    if not hook:
+        hook = build_postv_publish_kit(project, use_llm=False).thumbnail_hook
+
+    build_dir = project_dir / "build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    primary_img, secondary_img = resolve_postv_thumbnail_sources(
+        project, project_dir, build_dir, None, 10.0
+    )
+    out_dir = project_dir / "renders" / "thumbnail_pro"
+    series_label = (
+        (project.thumbnail.series if project.thumbnail else "") or project.series or "Hay Biết Tuốt"
+    )
+    res = generate_thumbnail_pro(
+        primary_img,
+        out_dir,
+        hook_text=hook,
+        preset=normalize_thumbnail_preset(chosen_preset),
+        series=series_label,
+        secondary_image=secondary_img,
+        brand_dir=getattr(state.jobs, "brand_dir", None) or BRAND_DIR,
+    )
+    if latest_dir is not None and latest_dir.resolve() != out_dir.resolve():
+        shutil.copy2(res.cover_9x16, latest_dir / "cover_9x16.jpg")
+        shutil.copy2(res.youtube_3x2, latest_dir / "youtube_3x2.jpg")
+
+    c9_rel = f"projects/{slug}/renders/thumbnail_pro/{res.cover_9x16.name}"
+    y3_rel = f"projects/{slug}/renders/thumbnail_pro/{res.youtube_3x2.name}"
+    return {
+        "ok": True,
+        "slug": slug,
+        "preset": res.preset,
+        "hook_text": res.hook_text,
+        "cover_9x16": f"renders/thumbnail_pro/{res.cover_9x16.name}",
+        "youtube_3x2": f"renders/thumbnail_pro/{res.youtube_3x2.name}",
+        "cover_9x16_url": file_url(c9_rel),
+        "youtube_3x2_url": file_url(y3_rel),
+        "text_bbox_9x16": list(res.text_bbox_9x16),
+        "brand_bbox_9x16": list(res.brand_bbox_9x16),
+    }
