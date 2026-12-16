@@ -4,7 +4,6 @@ import { Link } from 'react-router-dom';
 import { ApiError } from '../../api/client';
 import { api, projectFileUrl } from '../../api/endpoints';
 import { useSafeZone } from '../SafeZoneOverlay';
-import { CinemaInspectorPanel } from '../cinema/CinemaInspectorPanel';
 import { ExportPopover } from '../studio/ExportPopover';
 import { PhonePreviewStage } from '../studio/PhonePreviewStage';
 import { SceneTimelineStrip } from '../studio/SceneTimelineStrip';
@@ -1201,17 +1200,6 @@ export function HbtCoreWorkspace({
             </div>
           </PhonePreviewStage>
         </div>
-
-        <CinemaInspectorPanel
-          coreScript={{
-            title,
-            topic,
-            total_segments: segments.length,
-            segments,
-          }}
-          beatIndex={safeIndex}
-          disabled={rendering || isPreparing}
-        />
 
         {/* Khối hiển thị tiến trình Waterfall Dropdown */}
         {(rendering || resultVideoUrl || renderError) && (

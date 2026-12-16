@@ -6,9 +6,42 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
-from hbt.postv.voice import SynthItem, VoiceProvider
+from hbt.postv.voice import DEFAULT_NARRATOR, SynthItem, VieNeuProvider, VoiceProvider
 
 logger = logging.getLogger(__name__)
+
+
+def create_vieneu_provider(models_dir: Path, *, cache_file: Path | None = None) -> VoiceProvider:
+    """Khởi tạo `VieNeuProvider` dùng chung qua `shared/` (cô lập import khỏi `postv/`)."""
+    mdir = Path(models_dir)
+    cfile = cache_file if cache_file is not None else (mdir / "vieneu_voices_cache.json")
+    return VieNeuProvider(mdir, cache_file=cfile)
+
+
+def synthesize_vieneu_batch(
+    items: Sequence[tuple[str, str, Path]],
+    *,
+    models_dir: Path,
+    voice_provider: VoiceProvider | None = None,
+) -> tuple[VoiceProvider, bool, list[str]]:
+    """Tổng hợp danh sách `(spoken_text, voice_id, out_wav)` bằng VieNeuProvider dùng chung."""
+    provider = voice_provider or create_vieneu_provider(models_dir)
+    tts_ok = False
+    voices: list[str] = []
+    try:
+        st = provider.status()
+        tts_ok = bool(st.ok)
+        voices = list(getattr(st, "voices", ()) or ())
+    except Exception:
+        tts_ok = False
+    if items and tts_ok:
+        batch = [
+            SynthItem(text=text, voice_id=vid or DEFAULT_NARRATOR, out=out)
+            for text, vid, out in items
+        ]
+        provider.synthesize_many(batch)
+    return provider, tts_ok, voices
+
 
 DEFAULT_VOICE_ALIAS = "vienneu_default"
 DEFAULT_VIENEU_VOICE = "Thanh Bình"

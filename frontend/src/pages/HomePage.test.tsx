@@ -53,6 +53,7 @@ describe('HomePage v5.0', () => {
     expect(screen.getByRole('link', { name: 'Mở PostV' })).toHaveAttribute('href', '/postv');
     expect(screen.getByRole('link', { name: 'Mở Chatting' })).toHaveAttribute('href', '/chatting');
     expect(screen.getByRole('link', { name: 'Mở StickV' })).toHaveAttribute('href', '/stickv');
+    expect(screen.getByRole('link', { name: 'Mở Viralls' })).toHaveAttribute('href', '/viralls');
 
     await waitFor(() => expect(screen.getByText('Vì sao muỗi đốt bạn')).toBeInTheDocument());
   });

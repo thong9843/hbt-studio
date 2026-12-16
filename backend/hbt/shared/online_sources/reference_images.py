@@ -325,6 +325,7 @@ def _is_text_heavy_document_image(img: Image.Image) -> bool:
 
 
 _is_dense_bw_text_scan = _is_text_heavy_document_image
+is_text_heavy_document_image = _is_text_heavy_document_image
 
 
 def score_candidate_relevance(
@@ -407,6 +408,24 @@ def _extract_wikimedia_extmetadata(info: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _extract_wikimedia_credit_fields(info: dict[str, Any]) -> tuple[str, str, str]:
+    """Trích `(artist, license, description_url)` từ metadata Wikimedia có sẵn (read-only)."""
+    ext = info.get("extmetadata")
+    artist = ""
+    license_name = ""
+    if isinstance(ext, dict):
+        a_node = ext.get("Artist")
+        if isinstance(a_node, dict):
+            artist = " ".join(_HTML_TAG_RE.sub(" ", str(a_node.get("value") or "")).split())[:120]
+        l_node = ext.get("LicenseShortName")
+        if isinstance(l_node, dict):
+            license_name = " ".join(_HTML_TAG_RE.sub(" ", str(l_node.get("value") or "")).split())[
+                :80
+            ]
+    desc_url = str(info.get("descriptionurl") or "").strip()
+    return artist, license_name, desc_url
+
+
 def search_wikimedia_images(
     query: str,
     *,
@@ -461,6 +480,7 @@ def search_wikimedia_images(
             meta_text = _extract_wikimedia_extmetadata(info)
             if is_junk_reference_candidate(title, meta_text, query=q):
                 continue
+            artist, license_name, desc_url = _extract_wikimedia_credit_fields(info)
             out.append(
                 {
                     "id": f"wiki:{page.get('pageid') or len(out)}",
@@ -471,6 +491,9 @@ def search_wikimedia_images(
                     "width": w,
                     "height": h,
                     "source": "wikimedia",
+                    "artist": artist,
+                    "license": license_name,
+                    "description_url": desc_url,
                 }
             )
             if len(out) >= lim:

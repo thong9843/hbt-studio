@@ -236,3 +236,58 @@ def build_acrossfade_filter_graph(
         f"afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_st:.3f}:d=1.5[bgm]"
     )
     return ";".join(parts), "[bgm]"
+
+
+def open_rawvideo_encoder_pipe(
+    out_path: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int = 60,
+    crf: int = 22,
+    preset: str = "veryfast",
+) -> subprocess.Popen[bytes]:
+    """Mở pipe FFmpeg nhận rawvideo `rgb24` qua stdin, kẹp CPU/RAM & `BELOW_NORMAL`."""
+    encode_args = list(FFMPEG_ENCODE_CLAMP)
+    if preset != "veryfast":
+        idx_p = encode_args.index("-preset")
+        encode_args[idx_p + 1] = preset
+    if crf != 22:
+        idx_c = encode_args.index("-crf")
+        encode_args[idx_c + 1] = str(crf)
+    cmd = [
+        ffmpeg_exe(),
+        "-hide_banner",
+        "-v",
+        "error",
+        "-y",
+        *FFMPEG_RESOURCE_CLAMP,
+        "-filter_complex_threads",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "pipe:0",
+        *encode_args,
+        "-pix_fmt",
+        "yuv420p",
+        "-r",
+        str(fps),
+        "-video_track_timescale",
+        "60000",
+        "-an",
+        str(out_path),
+    ]
+    return subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=WINDOWS_LOW_PRIO_FLAGS,
+    )
