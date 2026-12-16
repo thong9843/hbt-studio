@@ -82,7 +82,6 @@ def _measure_wrist_kinematics(
 ) -> dict[str, float]:
     """Đo trực tiếp độ mượt cổ tay 60fps xuyên suốt mọi beat nối tiếp (kể cả ranh giới beat)."""
     import numpy as np
-
     from hbt.stickv.models import StickvBeat
     from hbt.stickv.puppet import PuppetPoseState, PuppetRig, is_puppet_ready
 
@@ -185,7 +184,6 @@ def _measure_wrist_kinematics(
 def _verify_puppet_diversity_and_crown_halo() -> list[str]:
     """Đo pixel 6 dáng Presenter + `shock_hands_up`: 0 tay cắt cà vạt, `!` nằm trên đỉnh đầu."""
     import numpy as np
-
     from hbt.stickv.puppet import PuppetAssetCache, PuppetRig
 
     poses = (
@@ -614,6 +612,435 @@ def run_synthetic_smoke(*, check_render: bool = True) -> int:
         return inspect_project(pdir, require_whisper=False, check_render=check_render)
 
 
+def _build_wave4_contact_sheet(
+    mp4_path: Path,
+    beat_timeline_s: list[tuple[str, float, float]],
+    total_dur_s: float,
+    out_png: Path,
+) -> Path:
+    """Dựng lưới 16 khung (4x4) rà 10 beat + chuyển cảnh + điểm nối CUT -> OUTRO."""
+    from hbt.shared.ffmpeg_utils import extract_frame_rgb
+    from PIL import Image, ImageDraw, ImageFont
+
+    slots: list[tuple[str, float]] = []
+    for bid, st_s, en_s in beat_timeline_s[:10]:
+        slots.append(
+            (
+                f"{bid} ({st_s:.1f}s)",
+                min(total_dur_s - 0.1, st_s + (en_s - st_s) * 0.45),
+            )
+        )
+    body_end = (
+        beat_timeline_s[-1][2] if beat_timeline_s else max(1.0, total_dur_s - 4.0)
+    )
+    extra_marks = [
+        (
+            "cut b003->b004",
+            (beat_timeline_s[3][1] if len(beat_timeline_s) > 3 else 12.0),
+        ),
+        ("tail body", max(0.2, body_end - 0.15)),
+        ("OUTRO +0.03s", min(total_dur_s - 0.1, body_end + 0.03)),
+        ("OUTRO +0.20s", min(total_dur_s - 0.1, body_end + 0.20)),
+        ("OUTRO +1.50s", min(total_dur_s - 0.1, body_end + 1.50)),
+        ("OUTRO tail", max(0.2, total_dur_s - 0.25)),
+    ]
+    for lbl, ts in extra_marks:
+        if len(slots) < 16:
+            slots.append((lbl, ts))
+
+    cols, rows = 4, 4
+    cw, ch = 270, 480
+    pad = 12
+    header_h = 54
+    canvas = Image.new(
+        "RGB",
+        (cols * cw + (cols + 1) * pad, rows * ch + (rows + 1) * pad + header_h),
+        (16, 20, 28),
+    )
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default()
+    draw.text(
+        (pad, 16),
+        "HBT STICKV WAVE 4 - 16-FRAME AUDIT (UNIQUE IMAGES + CLEAN FLUX + ZERO-BLACK OUTRO)",
+        fill=(250, 204, 21),
+        font=font,
+    )
+    for idx, (label, ts) in enumerate(slots[:16]):
+        r, c = divmod(idx, cols)
+        x0 = pad + c * (cw + pad)
+        y0 = header_h + pad + r * (ch + pad)
+        arr = extract_frame_rgb(
+            mp4_path, max(0.0, ts), width=cw, height=ch, scale_mode="crop"
+        )
+        if arr is not None:
+            tile = Image.fromarray(arr, mode="RGB")
+            canvas.paste(tile, (x0, y0))
+            tile.close()
+        else:
+            draw.rectangle((x0, y0, x0 + cw, y0 + ch), fill=(40, 10, 10))
+        draw.rectangle((x0, y0, x0 + cw, y0 + 24), fill=(11, 13, 18))
+        draw.text(
+            (x0 + 8, y0 + 6), f"{label} @ {ts:.2f}s", fill=(255, 255, 255), font=font
+        )
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_png, format="PNG")
+    canvas.close()
+    return out_png
+
+
+def run_wave4_gate(slug: str = "bi-an-can-cu-khong-quan") -> int:
+    """Chạy Artifact Gate đo thật Wave 4 (không mock FFmpeg) trên bản sao sạch của dự án thật."""
+    import os
+    import threading
+    import time
+
+    from hbt.app_settings import AppSettingsStore
+    from hbt.config import load_settings
+    from hbt.pipeline import whisper as _whisper
+    from hbt.pipeline.whisper import WhisperConfig
+    from hbt.shared.audio_mix import measure_loudness_lufs
+    from hbt.shared.ffmpeg_utils import ProcessTreeProfiler, extract_frame_rgb
+    from hbt.shared.online_sources.reference_images import (
+        DHASH_DEDUPE_THRESHOLD,
+        compute_file_sha1,
+        compute_image_dhash64,
+        dhash_hamming,
+    )
+    from hbt.shared.thumbnail_pro import build_presets_comparison_grid
+    from hbt.stickv.models import StickvProject
+    from hbt.stickv.packaging import pick_stickv_thumbnail_sources
+    from hbt.stickv.render import render_stickv
+    from PIL import Image
+
+    checks_dir = REPO_ROOT / "workspace" / "stickv" / "_checks"
+    checks_dir.mkdir(parents=True, exist_ok=True)
+    src_proj = REPO_ROOT / "workspace" / "stickv" / slug
+    if not (src_proj / "project.json").is_file():
+        print(f"ERROR: Không tìm thấy dự án thật {src_proj}")
+        return 1
+
+    ws_tmp = checks_dir / "wave4_smoke_ws"
+    if ws_tmp.exists():
+        shutil.rmtree(ws_tmp, ignore_errors=True)
+    dst_proj = ws_tmp / "stickv" / slug
+    (dst_proj / "audio").mkdir(parents=True, exist_ok=True)
+    (dst_proj / "build").mkdir(parents=True, exist_ok=True)
+
+    app_cfg = AppSettingsStore(REPO_ROOT / "workspace").load()
+    s = load_settings()
+    eff_whisper_cfg = WhisperConfig(
+        model=_whisper.effective_model(app_cfg.whisper_model, s.whisper_model),
+        device=s.whisper_device,
+        timeout=app_cfg.whisper_timeout_seconds or _whisper.DEFAULT_TIMEOUT,
+        models_dir=s.models_dir,
+    )
+
+    raw_proj = json.loads((src_proj / "project.json").read_text(encoding="utf-8"))
+    raw_proj["outro"] = True
+    raw_proj["fps"] = 60
+    raw_proj["aspect"] = "9:16"
+    proj = StickvProject.model_validate(raw_proj)
+    (dst_proj / "project.json").write_text(
+        json.dumps(proj.model_dump(mode="json"), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    for src_file in (src_proj / "audio").iterdir():
+        if src_file.is_file():
+            shutil.copy2(src_file, dst_proj / "audio" / src_file.name)
+    for bname in ("stickv_voice_full.wav", "stickv_timing.json"):
+        bf = src_proj / "build" / bname
+        if bf.is_file():
+            shutil.copy2(bf, dst_proj / "build" / bname)
+
+    class _CachedOnlyVoice:
+        def __init__(self, voice_id: str) -> None:
+            self._vid = voice_id
+
+        def status(self):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(ok=True, note="cached_vieneu")
+
+        def list_voices(self):
+            from types import SimpleNamespace
+
+            return [SimpleNamespace(id=self._vid)]
+
+        def synthesize_many(self, items) -> None:
+            raise RuntimeError(
+                f"Thiếu cache TTS cho {len(items)} đoạn thoại khi chạy Wave 4 gate"
+            )
+
+    profiler = ProcessTreeProfiler(os.getpid())
+    stop_ev = threading.Event()
+
+    def _poll() -> None:
+        while not stop_ev.is_set():
+            profiler.sample()
+            stop_ev.wait(0.20)
+
+    poll_thread = threading.Thread(target=_poll, daemon=True)
+    poll_thread.start()
+    t0 = time.perf_counter()
+    try:
+        render_res = render_stickv(
+            proj,
+            dst_proj,
+            library_dir=REPO_ROOT / "library",
+            assets_dir=REPO_ROOT / "assets",
+            brand_dir=REPO_ROOT / "brand",
+            voice_provider=_CachedOnlyVoice(proj.voice_id),  # type: ignore[arg-type]
+            preview=False,
+            whisper_cfg=eff_whisper_cfg,
+        )
+    finally:
+        stop_ev.set()
+        poll_thread.join(timeout=2.0)
+        profiler.sample()
+    wall_s = round(time.perf_counter() - t0, 2)
+
+    (dst_proj / "project.json").write_text(
+        json.dumps(proj.model_dump(mode="json"), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    renders_dir = dst_proj / "renders"
+    out_mp4 = Path(render_res["file_path"])
+    stable_mp4 = checks_dir / "wave4_stickv_final.mp4"
+    shutil.copy2(out_mp4, stable_mp4)
+
+    probe_raw = _ffprobe_streams(stable_mp4)
+    streams = probe_raw.get("streams") or []
+    vs = next((s for s in streams if s.get("codec_type") == "video"), {})
+    aus = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    fmt_dur = float((probe_raw.get("format") or {}).get("duration") or 0.0)
+    v_dur = float(vs.get("duration") or fmt_dur)
+    a_dur = float(aus.get("duration") or fmt_dur)
+    drift_ms = round(abs(v_dur - a_dur) * 1000.0, 2) if (v_dur and a_dur) else -1.0
+    fps_val = _parse_rate(
+        str(vs.get("avg_frame_rate") or vs.get("r_frame_rate") or "0/1")
+    )
+    pix_fmt = str(vs.get("pix_fmt") or "")
+    audio_sr = int(aus.get("sample_rate") or 0)
+    audio_codec = str(aus.get("codec_name") or "")
+
+    loud = measure_loudness_lufs(stable_mp4)
+    measured_lufs = round(float(loud["input_i"]), 2) if loud else None
+
+    timing_file = dst_proj / "build" / "stickv_timing.json"
+    tdata = (
+        json.loads(timing_file.read_text(encoding="utf-8"))
+        if timing_file.is_file()
+        else {}
+    )
+    t_meta = tdata.get("meta") or {}
+    align_source = str(t_meta.get("method") or "unknown")
+    whisper_cache_hit = bool(t_meta.get("cache_hit", False))
+
+    # Kiểm tra dedupe ảnh toàn video từ build/visual_sources.json
+    vs_file = dst_proj / "build" / "visual_sources.json"
+    vs_rows = (
+        json.loads(vs_file.read_text(encoding="utf-8")) if vs_file.is_file() else []
+    )
+    beat_sha1s: list[str] = []
+    beat_paths: list[str] = []
+    beat_dhashes: list[tuple[str, int | None]] = []
+    for r in vs_rows:
+        p_str = str(r.get("path") or "")
+        p_obj = Path(p_str) if p_str else None
+        if p_obj and p_obj.is_file():
+            beat_paths.append(str(p_obj.resolve()).lower())
+            beat_sha1s.append(compute_file_sha1(p_obj))
+            beat_dhashes.append(
+                (str(r.get("beat_id") or ""), compute_image_dhash64(p_obj))
+            )
+    dhash_collisions: list[str] = []
+    for i in range(len(beat_dhashes)):
+        for j in range(i + 1, len(beat_dhashes)):
+            b_i, dh_i = beat_dhashes[i]
+            b_j, dh_j = beat_dhashes[j]
+            if dh_i is not None and dh_j is not None:
+                dist = dhash_hamming(dh_i, dh_j)
+                if dist <= DHASH_DEDUPE_THRESHOLD:
+                    dhash_collisions.append(f"{b_i}<->{b_j}:dist={dist}")
+    unique_ratio = (
+        round(len(set(beat_sha1s)) / float(len(proj.beats)), 4) if proj.beats else 0.0
+    )
+
+    body_dur = round(sum(float(b.duration_sec or 0.0) for b in proj.beats), 4)
+    outro_t = min(fmt_dur - 0.1, body_dur + 0.05)
+    outro_arr = extract_frame_rgb(
+        stable_mp4, outro_t, width=270, height=480, scale_mode="crop"
+    )
+    outro_rgb = (
+        [round(float(outro_arr[:, :, c].mean()), 2) for c in range(3)]
+        if outro_arr is not None
+        else [0.0, 0.0, 0.0]
+    )
+    outro_non_black = bool(
+        outro_rgb[0] > 120.0
+        and outro_rgb[0] > outro_rgb[1] * 2.0
+        and outro_rgb[0] > outro_rgb[2] * 2.0
+    )
+
+    proj_dict = proj.model_dump(mode="json")
+    max_jump_px, seg_ver, torso_leg_span = _measure_render_motion(proj_dict)
+    kin = _measure_wrist_kinematics(proj_dict)
+    div_errs = _verify_puppet_diversity_and_crown_halo()
+
+    cover_9 = renders_dir / "cover_9x16.jpg"
+    yt_3x2 = renders_dir / "youtube_3x2.jpg"
+    pub_json = renders_dir / "publish_kit.json"
+    pub_txt = renders_dir / "publish.txt"
+    cover_9_size = None
+    if cover_9.is_file():
+        with Image.open(cover_9) as im9:
+            cover_9_size = list(im9.size)
+        shutil.copy2(cover_9, checks_dir / "wave4_cover_9x16.jpg")
+    yt_3_size = None
+    if yt_3x2.is_file():
+        with Image.open(yt_3x2) as im3:
+            yt_3_size = list(im3.size)
+        shutil.copy2(yt_3x2, checks_dir / "wave4_youtube_3x2.jpg")
+    if pub_json.is_file():
+        shutil.copy2(pub_json, checks_dir / "wave4_publish_kit.json")
+    if pub_txt.is_file():
+        shutil.copy2(pub_txt, checks_dir / "wave4_publish.txt")
+
+    beat_spans: list[tuple[str, float, float]] = []
+    acc_t = 0.0
+    for b in proj.beats:
+        d = float(b.duration_sec or 0.0)
+        beat_spans.append((b.id, acc_t, acc_t + d))
+        acc_t += d
+    contact_sheet = _build_wave4_contact_sheet(
+        stable_mp4, beat_spans, fmt_dur, checks_dir / "stickv_wave4_contact_sheet.png"
+    )
+    pri_thumb, sec_thumb = pick_stickv_thumbnail_sources(
+        ws_tmp,
+        slug,
+        proj,
+        dst_proj / "build",
+        rendered_mp4=stable_mp4,
+        visual_sources=vs_rows,
+    )
+    kit_data = (
+        json.loads(pub_json.read_text(encoding="utf-8")) if pub_json.is_file() else {}
+    )
+    hook_txt = str(kit_data.get("thumbnail_hook") or proj.title)
+    thumb_grid = checks_dir / "stickv_wave4_thumb_check.png"
+    build_presets_comparison_grid(
+        pri_thumb,
+        thumb_grid,
+        hook_text=hook_txt,
+        series="HAY BIẾT TUỐT",
+        secondary_image=sec_thumb,
+        brand_dir=REPO_ROOT / "brand",
+        banner_title="HBT STICKV WAVE 4 — AUTO-THUMBNAIL HIGH-CTR PRESETS (9:16 + 3:2)",
+    )
+
+    failures: list[str] = []
+    if (
+        unique_ratio < 1.0
+        or len(set(beat_paths)) != len(proj.beats)
+        or dhash_collisions
+    ):
+        failures.append(
+            f"DEDUPE FAIL: unique_ratio={unique_ratio}, collisions={dhash_collisions}"
+        )
+    if profiler.peak_rss_mb > 650.0:
+        failures.append(f"INV-11 FAIL: peak_rss={profiler.peak_rss_mb}MB > 650MB")
+    if profiler.peak_cpu_pct > 40.0:
+        failures.append(f"INV-11 FAIL: peak_cpu={profiler.peak_cpu_pct}% > 40%")
+    if abs(fps_val - 60.0) > 0.05 or pix_fmt != "yuv420p":
+        failures.append(f"VIDEO SPEC FAIL: fps={fps_val}, pix_fmt={pix_fmt}")
+    if audio_codec != "aac" or audio_sr != 48000:
+        failures.append(f"AUDIO SPEC FAIL: {audio_codec}@{audio_sr}")
+    if measured_lufs is None or not (-14.5 <= measured_lufs <= -13.5):
+        failures.append(f"LUFS FAIL: {measured_lufs} outside [-14.5, -13.5]")
+    if drift_ms < 0 or drift_ms > 30.0:
+        failures.append(f"DRIFT FAIL: av_drift_ms={drift_ms} > 30ms")
+    if align_source != "whisper":
+        failures.append(f"WHISPER FAIL: alignment_source={align_source}")
+    if seg_ver != "v5_a_stance_legs" or torso_leg_span < 0.55 or max_jump_px > 25.0:
+        failures.append(
+            f"PUPPET FAIL: {seg_ver}, span={torso_leg_span}, jump={max_jump_px}"
+        )
+    if (
+        kin["max_wrist_step_px"] > 10.0
+        or kin["p95_wrist_step_px"] > 3.5
+        or kin["wrist_direction_reversals_per_sec"] > 1.8
+    ):
+        failures.append(f"INV-09 FAIL: {kin}")
+    failures.extend(div_errs)
+    if not outro_non_black:
+        failures.append(f"OUTRO BLACK FAIL: rgb={outro_rgb}")
+    if cover_9_size != [1080, 1920] or yt_3_size != [1080, 720]:
+        failures.append(f"THUMB SIZE FAIL: 9x16={cover_9_size}, 3x2={yt_3_size}")
+    if not (pub_json.is_file() and pub_txt.is_file()):
+        failures.append("PUBLISH KIT FAIL: missing publish_kit.json or publish.txt")
+
+    report = {
+        "slug": slug,
+        "video": str(stable_mp4),
+        "contact_sheet": str(contact_sheet),
+        "thumb_check": str(thumb_grid),
+        "wall_clock_sec": wall_s,
+        "performance": {
+            "peak_rss_mb": profiler.peak_rss_mb,
+            "peak_cpu_pct": profiler.peak_cpu_pct,
+            "peak_children_count": profiler.peak_children_count,
+            "rss_limit_mb": 650.0,
+            "cpu_limit_pct": 40.0,
+        },
+        "media_metrics": {
+            "fps": fps_val,
+            "pix_fmt": pix_fmt,
+            "audio_codec": audio_codec,
+            "audio_sample_rate": audio_sr,
+            "video_duration_s": round(v_dur, 4),
+            "audio_duration_s": round(a_dur, 4),
+            "body_duration_s": body_dur,
+            "av_drift_ms": drift_ms,
+            "lufs": measured_lufs,
+            "alignment_source": align_source,
+            "whisper_cache_hit": whisper_cache_hit,
+            "outro_first_frame_rgb": outro_rgb,
+            "outro_non_black": outro_non_black,
+        },
+        "visual_dedupe": {
+            "beats_count": len(proj.beats),
+            "unique_sha1_count": len(set(beat_sha1s)),
+            "unique_path_count": len(set(beat_paths)),
+            "unique_image_ratio": unique_ratio,
+            "dhash_collisions": dhash_collisions,
+        },
+        "kinematics": {
+            "seg_cache_version": seg_ver,
+            "torso_leg_span": torso_leg_span,
+            "max_char_jump_px": max_jump_px,
+            **kin,
+            "puppet_diversity_errors": div_errs,
+        },
+        "packaging": {
+            "cover_9x16_size": cover_9_size,
+            "youtube_3x2_size": yt_3_size,
+            "publish_kit_json": pub_json.is_file(),
+            "publish_txt": pub_txt.is_file(),
+        },
+        "failures": failures,
+        "result": "PASS" if not failures else "FAIL",
+    }
+    perf_json = checks_dir / "perf_stickv_wave4.json"
+    perf_json.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if not failures else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="StickV Real Smoke Verifier (chống xanh giả)"
@@ -625,6 +1052,11 @@ def main() -> int:
         "--synthetic", action="store_true", help="Dựng thật clip 3 beat ngắn (~5s)"
     )
     parser.add_argument(
+        "--wave4-gate",
+        action="store_true",
+        help="Chạy Artifact Gate đo thật Wave 4 trên bi-an-can-cu-khong-quan",
+    )
+    parser.add_argument(
         "--check-render", action="store_true", help="Đo thêm jump nhân vật & góc gối IK"
     )
     parser.add_argument(
@@ -634,6 +1066,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.wave4_gate:
+        return run_wave4_gate(args.project or "bi-an-can-cu-khong-quan")
     if args.synthetic:
         return run_synthetic_smoke(check_render=True if args.check_render else True)
     if args.project:

@@ -68,6 +68,18 @@ def run_stickv_render(manager: JobManager, job: Job) -> None:
         ws = manager.storage.workspace_dir
         assets_dir = ws.parent / "assets"
         proj = load_stickv_project(ws, job.slug)
+        proj_updates: dict[str, object] = {}
+        outro_override = getattr(job, "stickv_outro", None)
+        if outro_override is not None:
+            proj_updates["outro"] = bool(outro_override)
+        preset_override = getattr(job, "stickv_thumbnail_preset", None)
+        if preset_override:
+            from hbt.shared.thumbnail_pro import normalize_thumbnail_preset
+
+            proj_updates["thumbnail_preset"] = normalize_thumbnail_preset(str(preset_override))
+        if proj_updates:
+            proj = proj.model_copy(update=proj_updates)
+
         job.total_beats = len(proj.beats[:3] if job.preview else proj.beats)
         pdir = stickv_project_dir(ws, job.slug)
         wm = manager.app_settings.load().watermark if manager.app_settings is not None else None
@@ -100,18 +112,40 @@ def run_stickv_render(manager: JobManager, job: Job) -> None:
         )
 
         out_path = Path(res["file_path"])
+        renders_dir = out_path.parent
+        cover_file = renders_dir / "cover_9x16.jpg"
+        yt_cover_file = renders_dir / "youtube_3x2.jpg"
+        pub_file = renders_dir / "publish.txt"
         video_url = f"/api/stickv/{job.slug}/renders/{out_path.name}"
-        proj = proj.model_copy(
-            update={
-                "last_render": {
-                    "video_url": video_url,
-                    "duration_sec": res["duration_sec"],
-                    "size_mb": res["size_mb"],
-                    "aspect": res["aspect"],
-                    "preview": job.preview,
-                }
-            }
+        cover_url = (
+            f"/api/stickv/{job.slug}/renders/{cover_file.name}" if cover_file.is_file() else None
         )
+        yt_cover_url = (
+            f"/api/stickv/{job.slug}/renders/{yt_cover_file.name}"
+            if yt_cover_file.is_file()
+            else None
+        )
+        pub_url = f"/api/stickv/{job.slug}/renders/{pub_file.name}" if pub_file.is_file() else None
+
+        last_render: dict[str, object] = {
+            "video_url": video_url,
+            "duration_sec": res["duration_sec"],
+            "size_mb": res["size_mb"],
+            "aspect": res["aspect"],
+            "preview": job.preview,
+        }
+        if cover_url:
+            last_render["cover_url"] = cover_url
+        if yt_cover_url:
+            last_render["youtube_cover_url"] = yt_cover_url
+        if pub_url:
+            last_render["publish_url"] = pub_url
+        if res.get("lufs") is not None:
+            last_render["lufs"] = res["lufs"]
+        if res.get("aligner"):
+            last_render["aligner"] = res["aligner"]
+
+        proj = proj.model_copy(update={"last_render": last_render})
         save_stickv_project(ws, proj)
 
         manager._upsert_render_index(
@@ -119,6 +153,8 @@ def run_stickv_render(manager: JobManager, job: Job) -> None:
             slug=job.slug,
             title=proj.title,
             video_path=out_path,
+            cover_path=cover_file if cover_file.is_file() else "",
+            publish_path=pub_file if pub_file.is_file() else None,
             duration_sec=float(res["duration_sec"] or 0.0),
         )
 
@@ -132,6 +168,11 @@ def run_stickv_render(manager: JobManager, job: Job) -> None:
                 "duration": res["duration_sec"],
                 "aspect": res["aspect"],
                 "preview": job.preview,
+                "cover": cover_url,
+                "youtube_cover": yt_cover_url,
+                "publish": pub_url,
+                "lufs": res.get("lufs"),
+                "aligner": res.get("aligner"),
             },
         )
     except RenderCancelled:

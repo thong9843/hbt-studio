@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import hashlib
 import json
 import logging
 import math
@@ -19,16 +18,25 @@ from PIL import Image
 from hbt.app_settings import AppSettingsStore
 from hbt.config import load_settings
 from hbt.pipeline import whisper as _whisper
-from hbt.pipeline.audio import build_outro_audio
 from hbt.pipeline.whisper import WhisperConfig
+from hbt.shared.audio_mix import (
+    MASTER_SR,
+    build_outro_audio_48k,
+    join_audio_48k,
+    measure_loudness_lufs,
+)
 from hbt.shared.cancel import CancelToken
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_ENCODE_CLAMP,
     FFMPEG_RESOURCE_CLAMP,
     WINDOWS_LOW_PRIO_FLAGS,
     FFmpegError,
+    concat_video_clips_copy,
     ffmpeg_exe,
     measure_audio_duration,
+    media_duration,
+    normalize_outro_clip,
+    resolve_outro_clip,
 )
 from hbt.shared.ffmpeg_utils import (
     AsyncPipeWriter as _AsyncPipeWriter,
@@ -38,8 +46,18 @@ from hbt.shared.ffmpeg_utils import (
 )
 from hbt.shared.online_sources.reference_images import (
     DEFAULT_AI_IMAGE_BUDGET,
+    DHASH_DEDUPE_THRESHOLD,
+    NO_TEXT_ILLUSTRATION_DIRECTIVE,
     REF_CACHE_VERSION,
+    compute_file_sha1,
+    compute_image_dhash64,
+    dhash_hamming,
     resolve_reference_image,
+    resolve_reference_image_detailed,
+    sanitize_editorial_flux_prompt,
+)
+from hbt.shared.online_sources.reference_images import (
+    resolve_reference_image as _DEFAULT_RESOLVE_REFERENCE_IMAGE,
 )
 from hbt.shared.pipeline.watermark import (
     WatermarkSettings,
@@ -198,7 +216,7 @@ def _stream_beat_frames_to_ffmpeg(
         "-level",
         "4.1",
         "-video_track_timescale",
-        "90000",
+        "15360",
         str(tmp_mp4),
     ]
 
@@ -459,6 +477,8 @@ def _render_single_beat_clip(
                 "high",
                 "-level",
                 "4.1",
+                "-video_track_timescale",
+                "15360",
                 str(out_mp4),
             ]
         else:
@@ -473,6 +493,14 @@ def _render_single_beat_clip(
                 "-vf",
                 vf,
                 *FFMPEG_ENCODE_CLAMP,
+                "-pix_fmt",
+                "yuv420p",
+                "-profile:v",
+                "high",
+                "-level",
+                "4.1",
+                "-video_track_timescale",
+                "15360",
                 str(out_mp4),
             ]
         run_ffmpeg(cmd)
@@ -506,16 +534,7 @@ def _render_single_beat_clip(
 
 
 def _resolve_outro_clip(brand_dir: Path, fps: int) -> Path | None:
-    outro_dir = Path(brand_dir) / "outro"
-    candidates = (
-        [outro_dir / "outro_4s_60fps.mp4", outro_dir / "outro_4s_50fps.mp4"]
-        if fps >= 50
-        else [outro_dir / "outro_4s_50fps.mp4", outro_dir / "outro_4s_60fps.mp4"]
-    )
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
+    return resolve_outro_clip(brand_dir, fps=fps)
 
 
 def group_beats_into_chunks(
@@ -634,6 +653,69 @@ def _infer_visual_scene_hint(narration: str, entity_anchor: str) -> tuple[str, s
     return query[:80].strip(), scene_prompt[:320]
 
 
+def _new_used_visuals_tracker() -> dict[str, Any]:
+    return {
+        "paths": set(),
+        "urls": set(),
+        "hashes": set(),
+        "series_keys": set(),
+        "dhashes": [],
+    }
+
+
+def _record_used_visual(
+    tracker: dict[str, Any] | None,
+    path: Path | None,
+    *,
+    url: str = "",
+    series_key: str = "",
+    sha1: str = "",
+    dhash: int | None = None,
+) -> tuple[str, int | None]:
+    eff_sha = sha1 or (compute_file_sha1(path) if path is not None and path.is_file() else "")
+    eff_dh = (
+        dhash
+        if dhash is not None
+        else (compute_image_dhash64(path) if path is not None and path.is_file() else None)
+    )
+    if tracker is not None:
+        if path is not None and path.is_file():
+            try:
+                tracker["paths"].add(str(path.resolve()).lower())
+            except OSError:
+                tracker["paths"].add(str(path).lower())
+        if url:
+            tracker["urls"].add(str(url).strip())
+        if series_key:
+            tracker["series_keys"].add(str(series_key).strip())
+        if eff_sha:
+            tracker["hashes"].add(eff_sha)
+        if eff_dh is not None:
+            tracker["dhashes"].append(int(eff_dh))
+    return eff_sha, eff_dh
+
+
+def _is_path_dup_in_tracker(path: Path | None, tracker: dict[str, Any]) -> bool:
+    if path is None or not path.is_file():
+        return False
+    try:
+        p_norm = str(path.resolve()).lower()
+    except OSError:
+        p_norm = str(path).lower()
+    if p_norm in tracker["paths"]:
+        return True
+    sha1 = compute_file_sha1(path)
+    if sha1 and sha1 in tracker["hashes"]:
+        return True
+    if tracker["dhashes"]:
+        dh = compute_image_dhash64(path)
+        if dh is not None and any(
+            dhash_hamming(dh, prev) <= DHASH_DEDUPE_THRESHOLD for prev in tracker["dhashes"]
+        ):
+            return True
+    return False
+
+
 def _resolve_beat_visual_image(
     beat: StickvBeat,
     *,
@@ -644,34 +726,23 @@ def _resolve_beat_visual_image(
     ai_photo_budget: list[int] | None = None,
     visual_sources_log: list[dict[str, Any]] | None = None,
     prev_image_path: str = "",
+    used_visuals: dict[str, Any] | None = None,
     out_meta: dict[str, str] | None = None,
 ) -> tuple[Image.Image | None, str]:
-    """Giải quyết ảnh minh họa cho 100% beat (Wikimedia -> Pixabay -> Cloudflare Flux 2D)."""
+    """Giải quyết ảnh minh họa cho 100% beat, chống lặp ảnh toàn video."""
     photo_path: Path | None = None
     photo_src = "none"
     ref_q = ""
+    cand_url = ""
+    cand_series_key = ""
+    cand_sha1 = ""
+    cand_dhash: int | None = None
 
-    prev_p = Path(prev_image_path) if prev_image_path else None
-    prev_norm = str(prev_p.resolve()).lower() if prev_p and prev_p.is_file() else ""
-    prev_sha = (
-        hashlib.sha1(prev_p.read_bytes(), usedforsecurity=False).hexdigest()
-        if prev_p and prev_p.is_file()
-        else ""
-    )
-
-    def _is_dup(cand: Path | None) -> bool:
-        if cand is None or not cand.is_file() or not prev_norm:
-            return False
-        if str(cand.resolve()).lower() == prev_norm:
-            return True
-        if prev_sha:
-            try:
-                return (
-                    hashlib.sha1(cand.read_bytes(), usedforsecurity=False).hexdigest() == prev_sha
-                )
-            except OSError:
-                return False
-        return False
+    tracker = used_visuals if used_visuals is not None else _new_used_visuals_tracker()
+    if prev_image_path:
+        prev_p = Path(prev_image_path)
+        if prev_p.is_file():
+            _record_used_visual(tracker, prev_p)
 
     if beat.media_path:
         cand_m = project_dir / beat.media_path
@@ -679,6 +750,52 @@ def _resolve_beat_visual_image(
             photo_path = cand_m
             photo_src = "media_path"
             ref_q = beat.media_path
+
+    def _call_resolve(
+        q_str: str,
+        *,
+        ill_p: str,
+        prim_e: str,
+        v_mode: str,
+    ) -> dict[str, Any]:
+        if resolve_reference_image is not _DEFAULT_RESOLVE_REFERENCE_IMAGE:
+            cand_p, cand_src = resolve_reference_image(
+                q_str,
+                library_dir,
+                workspace_dir=project_dir.parent.parent,
+                accent_color=accent,
+                illustration_prompt=ill_p,
+                primary_entity_en=prim_e,
+                visual_mode=v_mode,
+                allow_ai_fallback=True,
+                ai_budget=ai_photo_budget,
+            )
+            p_obj = Path(cand_p)
+            return {
+                "path": p_obj,
+                "source": cand_src,
+                "url": "",
+                "series_key": "",
+                "sha1": compute_file_sha1(p_obj) if p_obj.is_file() else "",
+                "dhash": compute_image_dhash64(p_obj) if p_obj.is_file() else None,
+            }
+        return resolve_reference_image_detailed(
+            q_str,
+            library_dir,
+            workspace_dir=project_dir.parent.parent,
+            accent_color=accent,
+            illustration_prompt=ill_p,
+            primary_entity_en=prim_e,
+            visual_mode=v_mode,
+            allow_ai_fallback=True,
+            ai_budget=ai_photo_budget,
+            exclude_urls=tracker["urls"],
+            exclude_hashes=tracker["hashes"],
+            exclude_series_keys=tracker["series_keys"],
+            exclude_dhashes=tracker["dhashes"],
+            exclude_paths=tracker["paths"],
+            beat_salt=beat.id,
+        )
 
     eff_visual_mode = classify_beat_visual_mode(beat, primary_entity_en=primary_entity_en)
     if photo_path is None:
@@ -688,66 +805,83 @@ def _resolve_beat_visual_image(
         inferred_q, inferred_prompt = _infer_visual_scene_hint(beat.narration, entity_anchor)
         ref_q = raw_prop_q or inferred_q
         ill_prompt = raw_prompt or inferred_prompt
+        if eff_visual_mode == "editorial_illustration":
+            ill_prompt = sanitize_editorial_flux_prompt(ill_prompt, entity_anchor)
         try:
-            cand_p, cand_src = resolve_reference_image(
+            det = _call_resolve(
                 ref_q,
-                library_dir,
-                workspace_dir=project_dir.parent.parent,
-                accent_color=accent,
-                illustration_prompt=ill_prompt,
-                primary_entity_en=entity_anchor,
-                visual_mode=eff_visual_mode,
-                allow_ai_fallback=True,
-                ai_budget=ai_photo_budget,
+                ill_p=ill_prompt,
+                prim_e=entity_anchor,
+                v_mode=eff_visual_mode,
             )
+            cand_p = Path(det["path"])
+            cand_src = str(det["source"])
             photo_src = cand_src
             if cand_src != "iconify" and cand_p.is_file():
                 photo_path = cand_p
+                cand_url = str(det.get("url") or "")
+                cand_series_key = str(det.get("series_key") or "")
+                cand_sha1 = str(det.get("sha1") or "")
+                cand_dhash = det.get("dhash")
         except Exception:
             photo_path = None
             photo_src = "fallback_icon"
 
-        if _is_dup(photo_path):
+        if photo_path is None or _is_path_dup_in_tracker(photo_path, tracker):
             base_ent = entity_anchor or ref_q
             scene_ctx = beat.board_title or beat.narration[:60]
-            no_text = "no text, no labels, no arrows, no watermark"
             alt_specs = (
                 (
-                    f"{base_ent} detail closeup",
+                    f"{base_ent} detail closeup {beat.id}",
                     f"Clean 2D flat editorial illustration showing a fresh angle of "
-                    f"{base_ent} ({scene_ctx}), {no_text}",
+                    f"{base_ent} ({scene_ctx}), {NO_TEXT_ILLUSTRATION_DIRECTIVE}",
                     "real_photo",
                 ),
                 (
                     f"alternate editorial scene {beat.id} {base_ent}",
                     f"Clean 2D flat editorial illustration illustrating: "
-                    f"{beat.narration[:140]} ({base_ent}, {beat.id}), {no_text}",
+                    f"{beat.narration[:140]} ({base_ent}, {beat.id}), "
+                    f"{NO_TEXT_ILLUSTRATION_DIRECTIVE}",
                     "editorial_illustration",
                 ),
             )
             for alt_q, alt_prompt, alt_vmode in alt_specs:
                 try:
                     # Tắt pass 1b (`primary_entity_en=""`) để không tải lại đúng ảnh #1 của thực thể
-                    alt_p, alt_src = resolve_reference_image(
+                    det_alt = _call_resolve(
                         alt_q,
-                        library_dir,
-                        workspace_dir=project_dir.parent.parent,
-                        accent_color=accent,
-                        illustration_prompt=alt_prompt,
-                        primary_entity_en="",
-                        visual_mode=alt_vmode,
-                        allow_ai_fallback=True,
-                        ai_budget=ai_photo_budget,
+                        ill_p=alt_prompt,
+                        prim_e="",
+                        v_mode=alt_vmode,
                     )
-                    if alt_src != "iconify" and alt_p.is_file() and not _is_dup(alt_p):
+                    alt_p = Path(det_alt["path"])
+                    alt_src = str(det_alt["source"])
+                    if (
+                        alt_src != "iconify"
+                        and alt_p.is_file()
+                        and not _is_path_dup_in_tracker(alt_p, tracker)
+                    ):
                         photo_path = alt_p
                         photo_src = alt_src
                         ref_q = alt_q
+                        cand_url = str(det_alt.get("url") or "")
+                        cand_series_key = str(det_alt.get("series_key") or "")
+                        cand_sha1 = str(det_alt.get("sha1") or "")
+                        cand_dhash = det_alt.get("dhash")
                         if alt_vmode == "editorial_illustration":
                             eff_visual_mode = "editorial_illustration"
                         break
                 except Exception:
                     continue
+
+    recorded_sha, recorded_dh = _record_used_visual(
+        tracker,
+        photo_path,
+        url=cand_url,
+        series_key=cand_series_key,
+        sha1=cand_sha1,
+        dhash=cand_dhash,
+    )
 
     prop_img: Image.Image | None = None
     if photo_path is not None and photo_path.is_file():
@@ -759,6 +893,7 @@ def _resolve_beat_visual_image(
         out_meta["path"] = resolved_path_str
         out_meta["visual_mode"] = eff_visual_mode
         out_meta["query"] = ref_q
+        out_meta["sha1"] = recorded_sha
 
     logger.info(
         "[StickV Visual-First] beat=%s mode=%s source=%s query=%r",
@@ -776,6 +911,10 @@ def _resolve_beat_visual_image(
                 "query": ref_q,
                 "board_title": beat.board_title,
                 "path": resolved_path_str,
+                "url": cand_url,
+                "series_key": cand_series_key,
+                "sha1": recorded_sha,
+                "dhash": f"{recorded_dh:016x}" if recorded_dh is not None else None,
             }
         )
     return prop_img, photo_src
@@ -814,6 +953,7 @@ def _stream_chunk_frames_to_ffmpeg(
     watermark_patch: tuple[Image.Image, int, int] | None = None,
     visual_sources_log: list[dict[str, Any]] | None = None,
     pre_resolved_visual: tuple[Image.Image | None, str, dict[str, str]] | None = None,
+    used_visuals: dict[str, Any] | None = None,
 ) -> tuple[int, float, BeatStageState | None]:
     """Stream liên tục nhiều beat trong 1 cụm chương qua cùng ống FFmpeg, giữ liền mạch 100%."""
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -847,7 +987,7 @@ def _stream_chunk_frames_to_ffmpeg(
         "-level",
         "4.1",
         "-video_track_timescale",
-        "90000",
+        "15360",
         str(tmp_mp4),
     ]
 
@@ -1002,6 +1142,7 @@ def _stream_chunk_frames_to_ffmpeg(
                     ai_photo_budget=ai_photo_budget,
                     visual_sources_log=visual_sources_log,
                     prev_image_path=prev_img_path,
+                    used_visuals=used_visuals,
                     out_meta=resolved_meta,
                 )
             if board_carry is not None and resolved_meta.get("path"):
@@ -1241,6 +1382,134 @@ def _stream_chunk_frames_to_ffmpeg(
     return cur_frame_offset, cur_audio_t, cur_state
 
 
+def _normalize_stickv_outro_clip(
+    outro_src: Path,
+    out_mp4: Path,
+    *,
+    w: int,
+    h: int,
+    fps: int,
+    aspect: str,
+    duration_s: float = 4.0,
+    trim_start_s: float = 0.12,
+) -> Path:
+    """Chuẩn hóa clip Outro 4s (H.264 High/L4.1, timescale 15360, cắt frame đen đầu 0.12s)."""
+    if aspect != "16:9":
+        return normalize_outro_clip(
+            outro_src,
+            out_mp4,
+            width=w,
+            height=h,
+            fps=fps,
+            duration_s=duration_s,
+            trim_start_s=trim_start_s,
+        )
+
+    out_p = Path(out_mp4)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(f"{out_p.stem}.tmp.mp4")
+    lead_cut = max(0.0, float(trim_start_s))
+    trim_head = f"trim=start={lead_cut:.3f},setpts=PTS-STARTPTS," if lead_cut > 0.0 else ""
+    tpad_tail = (
+        f"tpad=stop_mode=clone:stop_duration={lead_cut + 0.15:.3f}," if lead_cut > 0.0 else ""
+    )
+    vf = (
+        f"fps={int(fps)},{trim_head}"
+        f"scale={int(w)}:{int(h)}:force_original_aspect_ratio=decrease:flags=lanczos,"
+        f"pad={int(w)}:{int(h)}:(ow-iw)/2:(oh-ih)/2:color=#B22228,"
+        f"{tpad_tail}trim=duration={duration_s:.3f},setpts=PTS-STARTPTS,"
+        f"format=yuv420p,setsar=1,settb=1/15360"
+    )
+    try:
+        run_ffmpeg(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-threads",
+                "1",
+                "-i",
+                str(outro_src),
+                "-vf",
+                vf,
+                "-t",
+                f"{duration_s:.3f}",
+                "-r",
+                str(int(fps)),
+                *FFMPEG_ENCODE_CLAMP,
+                "-profile:v",
+                "high",
+                "-level",
+                "4.1",
+                "-pix_fmt",
+                "yuv420p",
+                "-video_track_timescale",
+                "15360",
+                "-x264-params",
+                "threads=2:lookahead_threads=1:sync-lookahead=0:rc-lookahead=10",
+                "-an",
+                str(tmp_p),
+            ]
+        )
+        os.replace(tmp_p, out_p)
+        return out_p
+    finally:
+        tmp_p.unlink(missing_ok=True)
+
+
+def _safe_media_duration(path: Path) -> float:
+    try:
+        return float(media_duration(path) or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _mux_stickv_av_copy(
+    video_mp4: Path,
+    audio_wav: Path,
+    out_mp4: Path,
+    *,
+    target_dur_s: float | None = None,
+) -> Path:
+    dur = float(
+        target_dur_s or _safe_media_duration(video_mp4) or measure_audio_duration(audio_wav) or 0.1
+    )
+    dur = max(0.1, dur)
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_mp4.with_name(f"{out_mp4.stem}.mux.tmp.mp4")
+    try:
+        run_ffmpeg(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-i",
+                str(video_mp4),
+                "-i",
+                str(audio_wav),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                str(MASTER_SR),
+                "-ac",
+                "2",
+                "-af",
+                f"aresample={MASTER_SR},apad,atrim=0:{dur:.6f}",
+                "-movflags",
+                "+faststart",
+                str(tmp_out),
+            ]
+        )
+        os.replace(tmp_out, out_mp4)
+        return out_mp4
+    finally:
+        tmp_out.unlink(missing_ok=True)
+
+
 def _append_outro(
     *,
     main_mp4: Path,
@@ -1254,58 +1523,53 @@ def _append_outro(
     library_dir: Path,
     chunks_dir: Path,
 ) -> Path:
-    """Ghép Outro 4s thương hiệu HBT Studio bằng xfade 0.5s + acrossfade 0.5s (-14 LUFS)."""
+    """Ghép Outro 4s sạch frame đen (`trim_start_s=0.12`, concat copy, audio 48kHz -14 LUFS)."""
     outro_clip = _resolve_outro_clip(brand_dir, fps)
     if outro_clip is None:
         return main_mp4
 
-    outro_voice = Path(library_dir) / "outro" / "voice.wav"
-    outro_wav = chunks_dir / "outro_audio.wav"
-    build_outro_audio(outro_voice if outro_voice.is_file() else None, outro_wav, chunks_dir)
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    outro_norm = chunks_dir / f"outro_norm_{w}x{h}_{fps}fps.mp4"
+    joined_video = chunks_dir / "video_plus_outro.mp4"
+    outro_wav = chunks_dir / "outro_audio_48k.wav"
+    joined_wav = chunks_dir / "joined_audio_48k.wav"
 
-    main_dur = measure_audio_duration(main_mp4) or measure_audio_duration(main_wav) or 4.0
-    offset = max(0.0, main_dur - 0.5)
-
-    if aspect == "16:9":
-        # Mở rộng nền đỏ HBT #B22228 ra 1920x1080 và căn giữa clip outro sắc nét
-        outro_vf = (
-            f"color=c=#B22228:s={w}x{h}:r={fps}:d=4.0[obg];"
-            f"[1:v]scale=-2:{h}:flags=lanczos,fps={fps},format=yuv420p[ofg];"
-            f"[obg][ofg]overlay=(W-w)/2:0:shortest=1,settb=AVTB[v1];"
+    try:
+        _normalize_stickv_outro_clip(
+            outro_clip,
+            outro_norm,
+            w=w,
+            h=h,
+            fps=fps,
+            aspect=aspect,
+            duration_s=4.0,
+            trim_start_s=0.12,
         )
-    else:
-        outro_vf = f"[1:v]scale={w}:{h}:flags=lanczos,fps={fps},format=yuv420p,settb=AVTB[v1];"
-
-    fc = (
-        f"[0:v]fps={fps},format=yuv420p,settb=AVTB[v0];"
-        f"{outro_vf}"
-        f"[v0][v1]xfade=transition=fade:duration=0.5:offset={offset:.3f},fps={fps}[vout];"
-        "[2:a][3:a]acrossfade=d=0.5:c1=tri:c2=tri[aout]"
-    )
-
-    run_ffmpeg(
-        [
-            *FFMPEG_RESOURCE_CLAMP,
-            "-i",
-            str(main_mp4),
-            "-i",
-            str(outro_clip),
-            "-i",
-            str(main_wav),
-            "-i",
-            str(outro_wav),
-            "-filter_complex",
-            fc,
-            "-map",
-            "[vout]",
-            "-map",
-            "[aout]",
-            *FFMPEG_ENCODE_CLAMP,
-            *STICKV_MP4_COMPAT_FLAGS,
-            str(out_mp4),
-        ]
-    )
-    return out_mp4
+        concat_video_clips_copy([main_mp4, outro_norm], joined_video, workdir=chunks_dir)
+        outro_voice = Path(library_dir) / "outro" / "voice.wav"
+        build_outro_audio_48k(
+            outro_voice if outro_voice.is_file() else None,
+            outro_wav,
+            chunks_dir,
+            duration_s=4.0,
+            sample_rate=MASTER_SR,
+        )
+        join_audio_48k(
+            main_wav,
+            outro_wav,
+            joined_wav,
+            crossfade_s=0.0,
+            normalize_lufs=True,
+            sample_rate=MASTER_SR,
+        )
+        v_dur = _safe_media_duration(joined_video) or (
+            (_safe_media_duration(main_mp4) or measure_audio_duration(main_wav) or 4.0) + 4.0
+        )
+        _mux_stickv_av_copy(joined_video, joined_wav, out_mp4, target_dur_s=v_dur)
+        return out_mp4
+    finally:
+        for p_tmp in (outro_norm, joined_video, outro_wav, joined_wav):
+            p_tmp.unlink(missing_ok=True)
 
 
 def render_stickv(
@@ -1402,7 +1666,7 @@ def render_stickv(
                     logger.warning("StickV WhisperConfig fallback failed: %s", exc2)
                     eff_whisper_cfg = None
 
-        master_word_timings, _align_meta = align_stickv_master_karaoke(
+        master_word_timings, align_meta = align_stickv_master_karaoke(
             beats,
             beat_timeline,
             voice_full_wav,
@@ -1423,6 +1687,7 @@ def render_stickv(
         emit(28.0, "Đang trộn SFX & nhạc nền (-14 LUFS)...")
         check_cancel()
         mixed_wav = chunks_dir / "mixed.wav"
+        mix_lufs_box: dict[str, float | None] = {"lufs": None}
         mix_stickv_audio(
             beats=beats,
             beat_wavs=beat_wavs,
@@ -1434,6 +1699,8 @@ def render_stickv(
             workspace_dir=project_dir.parent.parent,
             voice_full_wav=voice_full_wav,
             beat_timeline=beat_timeline,
+            record_freshness=not preview,
+            lufs_out=mix_lufs_box,
         )
 
         chunks = group_beats_into_chunks(
@@ -1482,6 +1749,7 @@ def render_stickv(
         ai_photo_budget = [DEFAULT_AI_IMAGE_BUDGET]
         board_carry: dict[str, Any] = {"img": None}
         visual_sources_log: list[dict[str, Any]] = []
+        used_visuals = _new_used_visuals_tracker()
         try:
             for c_idx, (c_kind, c_items) in enumerate(chunks, start=1):
                 check_cancel()
@@ -1619,6 +1887,7 @@ def render_stickv(
                             ai_photo_budget=ai_photo_budget,
                             visual_sources_log=visual_sources_log,
                             prev_image_path=str(board_carry.get("last_image_path") or ""),
+                            used_visuals=used_visuals,
                             out_meta=pre_meta,
                         )
                         res_p_str = pre_meta.get("path", "")
@@ -1712,6 +1981,7 @@ def render_stickv(
                                     watermark_patch=wm_patch,
                                     visual_sources_log=visual_sources_log,
                                     pre_resolved_visual=(pre_prop_img, pre_photo_src, pre_meta),
+                                    used_visuals=used_visuals,
                                 )
                             )
                             if beat_mp4.is_file() and beat_mp4.stat().st_size > 128:
@@ -1756,6 +2026,7 @@ def render_stickv(
                             watermark_img=wm_img,
                             watermark_patch=wm_patch,
                             visual_sources_log=visual_sources_log,
+                            used_visuals=used_visuals,
                         )
                     )
                     chunk_clips.append(chunk_mp4)
@@ -1804,39 +2075,13 @@ def render_stickv(
         )
 
         with_outro = bool(getattr(project, "outro", True)) and not preview
-        body_mp4 = (chunks_dir / "body_muxed.mp4") if with_outro else out_mp4
-
-        # Watermark đã được ghép trực tiếp ở Pass 1 -> Pass 3 chỉ copy luồng video (0% re-encode)
-        run_ffmpeg(
-            [
-                *FFMPEG_RESOURCE_CLAMP,
-                "-i",
-                str(video_only),
-                "-i",
-                str(mixed_wav),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-movflags",
-                "+faststart",
-                str(body_mp4),
-            ]
-        )
-
-        if with_outro:
+        has_outro_clip = _resolve_outro_clip(brand_dir, fps) is not None
+        outro_applied = False
+        if with_outro and has_outro_clip:
             emit(92.0, "Đang ghép Outro 4 giây HBT Studio...")
             check_cancel()
             joined = _append_outro(
-                main_mp4=body_mp4,
+                main_mp4=video_only,
                 main_wav=mixed_wav,
                 out_mp4=out_mp4,
                 w=w,
@@ -1847,12 +2092,109 @@ def render_stickv(
                 library_dir=library_dir,
                 chunks_dir=chunks_dir,
             )
-            if joined != out_mp4 and body_mp4.is_file():
-                body_mp4.replace(out_mp4)
+            outro_applied = joined == out_mp4 and out_mp4.is_file()
+        if not outro_applied:
+            body_dur = (
+                _safe_media_duration(video_only)
+                or voice_full_dur
+                or measure_audio_duration(mixed_wav)
+            )
+            _mux_stickv_av_copy(video_only, mixed_wav, out_mp4, target_dur_s=body_dur)
+
+        unique_paths = {
+            str(Path(row["path"]).resolve()).lower()
+            for row in visual_sources_log
+            if row.get("path")
+        }
+        unique_hashes = {
+            str(row.get("sha1") or "") for row in visual_sources_log if row.get("sha1")
+        }
+        n_logged = len(visual_sources_log)
+        unique_image_ratio = (
+            round(len(unique_hashes or unique_paths) / n_logged, 4) if n_logged else 1.0
+        )
+
+        final_lufs = mix_lufs_box.get("lufs")
+        aligner_name = str((align_meta or {}).get("method") or "rms20_vn")
+        cover_9x16_name: str | None = None
+        youtube_3x2_name: str | None = None
+        pub_txt_name: str | None = None
+        pub_kit_dict: dict[str, Any] | None = None
+        chosen_preset = str(
+            getattr(project, "thumbnail_preset", "editorial_hook") or "editorial_hook"
+        )
+
+        if not preview:
+            emit(95.0, "Đang đóng gói Publish Kit Pro & Ảnh bìa High-CTR...")
+            measured_final = measure_loudness_lufs(out_mp4)
+            if measured_final is not None:
+                final_lufs = round(float(measured_final["input_i"]), 2)
+            try:
+                from hbt.stickv.packaging import (
+                    build_stickv_publish_kit,
+                    generate_stickv_thumbnails,
+                    write_stickv_publish_kit,
+                )
+
+                kit = build_stickv_publish_kit(project, use_llm=True, timeout=15.0)
+                write_stickv_publish_kit(renders_dir, project, kit)
+                pub_txt_name = "publish.txt"
+                pub_kit_dict = kit.to_dict()
+                thumb_res = generate_stickv_thumbnails(
+                    project_dir.parent.parent,
+                    project.slug,
+                    project,
+                    brand_dir,
+                    renders_dir,
+                    rendered_mp4=out_mp4,
+                    visual_sources=visual_sources_log,
+                    preset=chosen_preset,
+                    publish_kit=kit,
+                )
+                cover_9x16_name = thumb_res.cover_9x16.name
+                youtube_3x2_name = thumb_res.youtube_3x2.name
+                chosen_preset = thumb_res.preset
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Đóng gói Publish Kit / Thumbnail StickV gặp lỗi: %s", exc)
 
         emit(98.0, "Đang dọn tệp tạm & hoàn tất...")
         dur_s = measure_audio_duration(out_mp4) or round(sum(b.duration_sec for b in beats), 2)
         size_mb = round(out_mp4.stat().st_size / (1024 * 1024), 2) if out_mp4.is_file() else 0.0
+
+        if not preview:
+            meta_p = renders_dir / "meta.json"
+            existing_meta: dict[str, Any] = {}
+            if meta_p.is_file():
+                try:
+                    existing_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                except Exception:
+                    existing_meta = {}
+            meta_payload: dict[str, Any] = {
+                **existing_meta,
+                "video": out_mp4.name,
+                "aspect": project.aspect,
+                "fps": fps,
+                "duration": round(float(dur_s), 2),
+                "beats": len(beats),
+                "preview": preview,
+                "outro": outro_applied,
+                "lufs": final_lufs,
+                "aligner": aligner_name,
+                "unique_image_ratio": unique_image_ratio,
+                "thumbnail_preset": chosen_preset,
+            }
+            if cover_9x16_name:
+                meta_payload["cover_9x16"] = cover_9x16_name
+            if youtube_3x2_name:
+                meta_payload["youtube_3x2"] = youtube_3x2_name
+            if pub_txt_name:
+                meta_payload["publish_txt"] = pub_txt_name
+            if pub_kit_dict is not None:
+                meta_payload["publish_kit"] = pub_kit_dict
+            meta_p.write_text(
+                json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
         return {
             "file_path": str(out_mp4),
             "duration_sec": dur_s,
@@ -1860,6 +2202,13 @@ def render_stickv(
             "aspect": project.aspect,
             "fps": fps,
             "preview": preview,
+            "outro": outro_applied,
+            "lufs": final_lufs,
+            "aligner": aligner_name,
+            "unique_image_ratio": unique_image_ratio,
+            "cover_9x16": cover_9x16_name,
+            "youtube_3x2": youtube_3x2_name,
+            "publish_txt": pub_txt_name,
         }
     finally:
         shutil.rmtree(chunks_dir, ignore_errors=True)
