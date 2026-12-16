@@ -598,25 +598,30 @@ class JobManager:
         return self._enqueue(job)
 
     def submit_chatting_render(
-        self, slug: str, preview: bool = False, aspect_mode: str | None = None
+        self,
+        slug: str,
+        preview: bool = False,
+        aspect_mode: str | None = None,
+        outro: bool | None = None,
+        thumbnail_preset: str | None = None,
     ) -> Job:
         if self.is_busy(slug):
             raise Conflict("Dự án đang bận (đang dựng), hãy đợi xong hoặc huỷ")
-        return self._enqueue(
-            Job(
-                uuid.uuid4().hex[:12],
-                slug,
-                preview,
-                None,
-                None,
-                False,
-                aspect_mode=aspect_mode,
-                kind="chatting_render",
-                engine="chatting",
-                title=slug,
-                route=f"/chatting/{slug}",
-            )
+        job = Job(
+            uuid.uuid4().hex[:12],
+            slug,
+            preview,
+            None,
+            outro,
+            False,
+            aspect_mode=aspect_mode,
+            kind="chatting_render",
+            engine="chatting",
+            title=slug,
+            route=f"/chatting/{slug}",
         )
+        job.thumbnail_preset = thumbnail_preset  # type: ignore[attr-defined]
+        return self._enqueue(job)
 
     def submit_hbt_core_auto(
         self,

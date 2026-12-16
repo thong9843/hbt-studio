@@ -140,6 +140,11 @@ class ChatDoc(BaseModel):
     music_mood: str | None = None
     auto_fetch_online: bool = True
     target_duration_s: float | None = Field(default=None, ge=30.0, le=300.0)
+    outro: bool = True
+    thumbnail_preset: Literal["editorial_hook", "red_spotlight", "split_contrast"] = (
+        "editorial_hook"
+    )
+    custom_cover: str | None = None
     characters: list[Character]
     messages: list[Message]
     warnings: list[str] = Field(default_factory=list)

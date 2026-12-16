@@ -41,6 +41,7 @@ import type {
   SensitiveWords,
   Theme,
   ChatDoc,
+  ChatDiscoverResponse,
   ChatMediaSearchItem,
   ChatMessage,
   ChatProjectDetail,
@@ -155,6 +156,11 @@ export const api = {
         json: { preview, ...(aspect_mode ? { aspect_mode } : {}) },
       },
     ),
+  discoverChattingIdeas: (body: {
+    source: 'reddit' | 'topic';
+    topic_hint?: string;
+    limit?: number;
+  }) => apiRequest<ChatDiscoverResponse>('POST', '/chatting/discover', { json: body }),
   deleteChattingProject: (slug: string) =>
     apiRequest<{ ok: boolean }>('DELETE', `/chatting/${enc(slug)}`),
   createProject: (input: ProjectCreate) =>
