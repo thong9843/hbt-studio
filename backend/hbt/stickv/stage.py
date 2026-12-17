@@ -342,46 +342,6 @@ def strip_rich_markup(text: str) -> str:
     return "".join(seg for seg, _ in parse_rich_spans(text)).replace("**", "")
 
 
-def draw_rich_text_line(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    xy: tuple[int, int],
-    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
-    fill: tuple[int, int, int, int],
-    highlight_fill: tuple[int, int, int, int],
-    *,
-    bold_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
-    max_width_px: int | None = None,
-) -> int:
-    """Vẽ một dòng văn bản hỗ trợ `**từ khóa**` (0% lộ `**`), trả về tọa độ x cuối dòng."""
-    spans = parse_rich_spans(text)
-    if not spans:
-        return xy[0]
-    x, y = xy
-    hl_font = bold_font or font
-    for seg, is_hl in spans:
-        fnt = hl_font if is_hl else font
-        col = highlight_fill if is_hl else fill
-        if max_width_px is not None:
-            rem = max_width_px - (x - xy[0])
-            if rem <= 12:
-                break
-            cur_seg = seg
-            bb = draw.textbbox((0, 0), cur_seg, font=fnt)
-            if (bb[2] - bb[0]) > rem:
-                while len(cur_seg) > 1:
-                    cur_seg = cur_seg[:-1]
-                    tbb = draw.textbbox((0, 0), cur_seg.rstrip() + "…", font=fnt)
-                    if (tbb[2] - tbb[0]) <= rem:
-                        cur_seg = cur_seg.rstrip() + "…"
-                        break
-                seg = cur_seg
-        draw.text((x, y), seg, font=fnt, fill=col)
-        bb = draw.textbbox((0, 0), seg, font=fnt)
-        x += max(1, bb[2] - bb[0])
-    return x
-
-
 def _draw_rich_wrapped_text(
     draw: ImageDraw.ImageDraw,
     text: str,
