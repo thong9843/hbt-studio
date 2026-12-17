@@ -586,7 +586,11 @@ def master_loudnorm_48k(
         tmp_master.unlink(missing_ok=True)
 
     final_stats = measure_loudness_lufs(out_master_wav)
-    return round(float(final_stats["input_i"]), 2) if final_stats else None
+    if final_stats is not None:
+        raw_i = float(final_stats["input_i"])
+        if math.isfinite(raw_i):
+            return round(raw_i, 2)
+    return None
 
 
 def list_music_files(library_dir: Path) -> list[Path]:

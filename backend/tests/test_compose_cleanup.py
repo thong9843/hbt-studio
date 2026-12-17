@@ -95,6 +95,9 @@ def test_remove_partial_retries_then_only_warns(tmp_path, monkeypatch):
     real_unlink = type(partial).unlink
 
     def locked(self, missing_ok=False):
+        if self != partial:
+            real_unlink(self, missing_ok=missing_ok)
+            return
         attempts["n"] += 1
         raise PermissionError("đang bị giữ")
 
@@ -106,6 +109,9 @@ def test_remove_partial_retries_then_only_warns(tmp_path, monkeypatch):
     attempts["n"] = 0
 
     def flaky(self, missing_ok=False):
+        if self != partial:
+            real_unlink(self, missing_ok=missing_ok)
+            return
         attempts["n"] += 1
         if attempts["n"] < 3:
             raise PermissionError("đang bị giữ")
