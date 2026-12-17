@@ -27,12 +27,19 @@ from hbt.shared.ffmpeg_utils import (
     ffmpeg_exe,
 )
 from hbt.shared.pillow_utils import load_cached_font
+from hbt.shared.thumbnail_pro import (
+    COVER_9X16_SIZE,
+    VIRALLS_3X2_SIZE,
+    YOUTUBE_3X2_SIZE,
+    build_presets_comparison_grid,
+)
 from hbt.viralls.compositor.backdrop_baker import FONT_BOLD, bake_static_backdrop
 from hbt.viralls.compositor.layout_spec import compute_layout_spec
 from hbt.viralls.contracts import VirallsRenderResult
 from hbt.viralls.director.blueprint import (
     detect_dangling_anaphora,
     detect_early_spoiler,
+    extract_era_year_hint,
     validate_viral_blueprint,
 )
 from hbt.viralls.director.ingest import discover_sources_for_topic, ingest_source
@@ -41,13 +48,17 @@ from hbt.viralls.director.story_director import (
     dhash_hamming,
     generate_viralls_script,
 )
-from hbt.viralls.media.wikimedia_filter import resolve_wikimedia_for_beats
+from hbt.viralls.media.wikimedia_filter import (
+    _era_mismatch_blocked,
+    resolve_wikimedia_for_beats,
+)
 from hbt.viralls.models import (
     ScriptMeta,
     ThumbnailConfig,
     VirallsProject,
     VirallsStyle,
 )
+from hbt.viralls.packaging import generate_viralls_thumbnails
 from hbt.viralls.pipeline import render_viralls
 from hbt.viralls.storage import load_viralls_project, save_viralls_project
 
@@ -139,7 +150,9 @@ def _probe_streams(mp4: Path) -> dict[str, Any]:
 def _extract_frame_rgb(
     mp4: Path, t_sec: float, w: int = 1080, h: int = 1920
 ) -> np.ndarray | None:
-    return extract_frame_rgb(mp4, t_sec, width=w, height=h, scale_mode="raw", timeout=15.0)
+    return extract_frame_rgb(
+        mp4, t_sec, width=w, height=h, scale_mode="raw", timeout=15.0
+    )
 
 
 def _rgb_hist16_norm(arr: np.ndarray) -> np.ndarray:
@@ -152,11 +165,14 @@ def _rgb_hist16_norm(arr: np.ndarray) -> np.ndarray:
 
 
 def measure_mp4_continuity_metrics(
-    mp4: Path, stage_rect: tuple[int, int, int, int]
+    mp4: Path, stage_rect: tuple[int, int, int, int], *, max_dur_s: float | None = None
 ) -> dict[str, Any]:
     """Đo trực tiếp trên `.mp4` thật: lặp cảnh (0.5s sample, cách >= 3.0s) & đứng hình (0.25s step)."""
     sx, sy, sw, sh = stage_rect
     w, h = 160, 160
+    dur_args = (
+        ["-t", f"{max(1.0, float(max_dur_s)):.3f}"] if max_dur_s is not None else []
+    )
     cmd = [
         ffmpeg_exe(),
         "-hide_banner",
@@ -164,6 +180,7 @@ def measure_mp4_continuity_metrics(
         "error",
         "-threads",
         "1",
+        *dur_args,
         "-i",
         str(mp4),
         "-vf",
@@ -309,10 +326,16 @@ def measure_source_voice_leak_events(
                         hop = 12000  # 0.25s tại 48kHz
                         n_hops = n_frames // hop
                         act_rms = np.sqrt(
-                            np.mean(act[: n_hops * hop].reshape(n_hops, hop, 2) ** 2, axis=(1, 2))
+                            np.mean(
+                                act[: n_hops * hop].reshape(n_hops, hop, 2) ** 2,
+                                axis=(1, 2),
+                            )
                         )
                         ref_rms = np.sqrt(
-                            np.mean(ref_c[: n_hops * hop].reshape(n_hops, hop, 2) ** 2, axis=(1, 2))
+                            np.mean(
+                                ref_c[: n_hops * hop].reshape(n_hops, hop, 2) ** 2,
+                                axis=(1, 2),
+                            )
                         )
                         spike = (act_rms > 0.025) & (act_rms > (ref_rms * 1.7 + 0.015))
                         leaks += int(np.count_nonzero(spike))
@@ -329,6 +352,8 @@ def _measure_geometry_and_grid(
     grid_out: Path,
     *,
     is_full_bleed: bool,
+    body_dur_s: float | None = None,
+    include_outro: bool = False,
 ) -> dict[str, Any]:
     lay_d = (res.layout_spec_summary if res else None) or compute_layout_spec(
         frame_layout=project.style.frame_layout,
@@ -350,12 +375,27 @@ def _measure_geometry_and_grid(
         if bd.callout_reticle is not None:
             bd.callout_reticle.close()
 
-    n_samples = 24
-    ts_list = [
-        round(min(max(0.15, dur_s - 0.15), (i + 0.5) * dur_s / n_samples), 2)
-        for i in range(n_samples)
-    ]
-    tiles: list[tuple[float, Image.Image]] = []
+    eff_body_dur = float(body_dur_s) if body_dur_s is not None else dur_s
+    if include_outro and dur_s > eff_body_dur + 1.0:
+        body_ts = [
+            round(
+                min(max(0.15, eff_body_dur - 0.15), (i + 0.5) * eff_body_dur / 22),
+                2,
+            )
+            for i in range(22)
+        ]
+        outro_ts = [
+            round(eff_body_dur + 0.05, 2),
+            round(max(eff_body_dur + 0.25, dur_s - 0.8), 2),
+        ]
+        ts_list = [*body_ts, *outro_ts]
+    else:
+        n_samples = 24
+        ts_list = [
+            round(min(max(0.15, dur_s - 0.15), (i + 0.5) * dur_s / n_samples), 2)
+            for i in range(n_samples)
+        ]
+    tiles: list[tuple[float, Image.Image, bool]] = []
     headline_cxs: list[float] = []
     kar_cxs: list[float] = []
     kar_rights: list[int] = []
@@ -366,7 +406,10 @@ def _measure_geometry_and_grid(
         rgb = _extract_frame_rgb(mp4, t)
         if rgb is None:
             continue
-        tiles.append((t, Image.fromarray(rgb, mode="RGB")))
+        in_outro = bool(include_outro and t >= eff_body_dur)
+        tiles.append((t, Image.fromarray(rgb, mode="RGB"), in_outro))
+        if in_outro:
+            continue
 
         # Đo tâm Tiêu đề trực tiếp từ pixel chữ sáng trên frame thực (khi has_headline)
         if layout.has_headline and stage_y0 > layout.headline_y + 20:
@@ -433,14 +476,22 @@ def _measure_geometry_and_grid(
     grid = Image.new("RGB", (tw * cols, th * rows), (10, 12, 18))
     draw = ImageDraw.Draw(grid)
     font = load_cached_font(FONT_BOLD, 14)
-    for idx, (ts, im) in enumerate(tiles[:24]):
+    for idx, (ts, im, in_outro) in enumerate(tiles[:24]):
         gx, gy = (idx % cols) * tw, (idx // cols) * th
         resized = im.resize((tw, th), Image.Resampling.BILINEAR)
         grid.paste(resized, (gx, gy))
         resized.close()
         im.close()
-        draw.rectangle((gx + 4, gy + 4, gx + 66, gy + 24), fill=(9, 11, 16))
-        draw.text((gx + 8, gy + 6), f"{ts:.1f}s", font=font, fill=(246, 200, 95))
+        lbl = f"OUTRO {ts:.1f}s" if in_outro else f"{ts:.1f}s"
+        draw.rectangle(
+            (gx + 4, gy + 4, gx + (110 if in_outro else 66), gy + 24), fill=(9, 11, 16)
+        )
+        draw.text(
+            (gx + 8, gy + 6),
+            lbl,
+            font=font,
+            fill=(248, 113, 113) if in_outro else (246, 200, 95),
+        )
     grid_out.parent.mkdir(parents=True, exist_ok=True)
     grid.save(grid_out, format="PNG")
     grid.close()
@@ -474,6 +525,7 @@ def _prepare_project_for_case(
             d
             for d in (
                 pdir,
+                ws / "viralls" / f"_v62_{case_name}",
                 ws / "viralls" / f"_v611_{case_name}",
                 ws / "viralls" / f"_v61_{case_name}",
                 ws / "viralls" / f"_v6_{case_name}",
@@ -557,12 +609,19 @@ def _prepare_project_for_case(
             if script_res.story_blueprint
             else ""
         )
+        era_hint = extract_era_year_hint(
+            subj,
+            src_meta.original_title,
+            story_angle,
+            topic_prompt,
+        )
         final_beats, final_wiki_credits = resolve_wikimedia_for_beats(
             final_beats,
             library_dir,
             source_path=src_mp4,
             shots=script_res.shots or src_meta.shots,
             story_subject=subj,
+            era_year_hint=era_hint,
         )
     eff_source = src_meta.model_copy(
         update={
@@ -671,6 +730,16 @@ def run_single_audit(
     is_vert = (
         res.layout_spec_summary.get("is_full_bleed", False) if res else expect_vert
     )
+    meta_file = pdir / "renders" / "meta.json"
+    meta_obj = (
+        json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.is_file() else {}
+    )
+    outro_applied = bool(meta_obj.get("include_outro", False))
+    body_dur_s = (
+        max(1.0, streams["video_dur_s"] - 4.0)
+        if outro_applied and streams["video_dur_s"] > 5.0
+        else streams["video_dur_s"]
+    )
     geom = _measure_geometry_and_grid(
         out_mp4,
         streams["video_dur_s"],
@@ -678,11 +747,94 @@ def run_single_audit(
         res,
         grid_out,
         is_full_bleed=bool(is_vert),
+        body_dur_s=body_dur_s,
+        include_outro=outro_applied,
     )
     sr = tuple(geom["stage_rect"] or (0, 0, 1080, 1920))
     cont = measure_mp4_continuity_metrics(
-        out_mp4, (int(sr[0]), int(sr[1]), int(sr[2]), int(sr[3]))
+        out_mp4,
+        (int(sr[0]), int(sr[1]), int(sr[2]), int(sr[3])),
+        max_dur_s=body_dur_s if outro_applied else None,
     )
+
+    outro_rgb: list[float] | None = None
+    outro_ok = True
+    if outro_applied:
+        arr_outro = _extract_frame_rgb(out_mp4, body_dur_s + 0.04)
+        if arr_outro is None:
+            outro_ok = False
+        else:
+            outro_rgb = [round(float(arr_outro[:, :, c].mean()), 2) for c in range(3)]
+            outro_ok = outro_rgb[0] >= 60.0 and outro_rgb[0] > outro_rgb[1] + 20.0
+
+    rdir = pdir / "renders"
+    c9_p, y3_p = rdir / "cover_9x16.jpg", rdir / "youtube_3x2.jpg"
+    pk_json, pk_txt = rdir / "publish_kit.json", rdir / "publish.txt"
+    c9_size = None
+    y3_size = None
+    if c9_p.is_file():
+        with Image.open(c9_p) as im9:
+            c9_size = list(im9.size)
+    if y3_p.is_file():
+        with Image.open(y3_p) as im3:
+            y3_size = list(im3.size)
+    packaging_ok = bool(
+        tuple(c9_size or ()) == COVER_9X16_SIZE
+        and tuple(y3_size or ()) in (YOUTUBE_3X2_SIZE, VIRALLS_3X2_SIZE)
+        and pk_json.is_file()
+        and pk_txt.is_file()
+        and meta_obj.get("cover_9x16") == "cover_9x16.jpg"
+        and meta_obj.get("youtube_3x2") == "youtube_3x2.jpg"
+        and isinstance(meta_obj.get("publish_kit"), dict)
+    )
+
+    if c9_p.is_file() and case_name == "camry_chat":
+        grid_thumb = audit_dir / f"viralls_{prefix}_thumb_check.png"
+        hero_p = pdir / "build" / "hero_frame.jpg"
+        sec_p = pdir / "build" / "hero_secondary.jpg"
+        if not hero_p.is_file():
+            thumb_src = (
+                (pdir / "build" / "source.mp4")
+                if (pdir / "build" / "source.mp4").is_file()
+                else out_mp4
+            )
+            thumb_res = generate_viralls_thumbnails(
+                proj,
+                thumb_src,
+                rdir,
+                build_dir=pdir / "build",
+                brand_dir=BRAND_DIR,
+                all_presets=False,
+            )
+            hero_p = thumb_res["hero_frame"]
+        build_presets_comparison_grid(
+            hero_p,
+            grid_thumb,
+            hook_text=proj.thumbnail.hook_text or proj.style.headline_text or "VIRALLS",
+            series="HAY BIẾT TUỐT",
+            secondary_image=sec_p if sec_p.is_file() else None,
+            brand_dir=BRAND_DIR,
+        )
+
+    era_hint = extract_era_year_hint(
+        proj.script_meta.central_subject,
+        proj.source.original_title,
+        proj.source.story_angle,
+        proj.source.topic_prompt,
+    )
+    era_wiki_violations = [
+        wc.get("title") or ""
+        for wc in (
+            res.wikimedia_credits
+            if res
+            else [c.model_dump() for c in proj.wikimedia_credits]
+        )
+        if _era_mismatch_blocked(
+            f"{wc.get('title', '')} {wc.get('artist', '')}",
+            era_year_hint=era_hint,
+            story_subject=proj.script_meta.central_subject or proj.style.headline_text,
+        )
+    ]
 
     raw_dict = proj.model_dump()
     raw_dict["story_blueprint"] = (raw_dict.get("script_meta") or {}).get(
@@ -787,6 +939,13 @@ def run_single_audit(
             "pix_fmt": streams["pix_fmt"],
             "sample_rate": streams["sample_rate"],
             "duration_sec": streams["video_dur_s"],
+            "include_outro": outro_applied,
+            "outro_first_frame_rgb": outro_rgb,
+            "cover_9x16_size": c9_size,
+            "youtube_3x2_size": y3_size,
+            "meta_json": meta_obj,
+            "era_year_hint": era_hint,
+            "era_wiki_violations": era_wiki_violations,
             "render_peak_cpu": res.render_peak_cpu if res else 0.0,
             "render_peak_rss": res.render_peak_rss if res else 0.0,
             "render_wall_s": res.render_wall_s if res else 0.0,
@@ -862,6 +1021,9 @@ def run_single_audit(
             0.0 < report["performance_mp4"]["render_peak_rss"] <= 650.0
             and report["performance_mp4"]["render_peak_cpu"] <= 40.0
         ),
+        "wave5_outro_no_black": outro_ok,
+        "wave5_packaging_complete": packaging_ok,
+        "wave5_era_matched_wiki": len(era_wiki_violations) == 0,
     }
     report["checks"] = checks
     report["all_pass"] = all(checks.values())

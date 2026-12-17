@@ -20,6 +20,34 @@ VIRALLS_DIRECTOR_MODELS: tuple[str, ...] = (
 )
 DEFAULT_VIRALLS_DIRECTOR_MODEL: VirallsDirectorModel = "gemini-3.5-flash-lite"
 VisualSource = Literal["source_video", "wikimedia_photo"]
+VisualFocus = Literal[
+    "interior_detail",
+    "mechanical_detail",
+    "cargo_space",
+    "exterior_action",
+    "talking_head_cabin",
+    "general",
+]
+_VALID_VISUAL_FOCUS: frozenset[str] = frozenset(
+    {
+        "interior_detail",
+        "mechanical_detail",
+        "cargo_space",
+        "exterior_action",
+        "talking_head_cabin",
+        "general",
+    }
+)
+
+
+def normalize_visual_focus(value: Any) -> VisualFocus:
+    """Chuẩn hóa nhãn loại cảnh quay `visual_focus`, rơi về `general` nếu lạ/rỗng."""
+    clean = str(value or "").strip().lower()
+    if clean in _VALID_VISUAL_FOCUS:
+        return clean  # type: ignore[return-value]
+    return "general"
+
+
 DEFAULT_SOURCE_CACHE_MAX_BYTES = 2 * 1024**3  # 2 GB LRU source cache
 MAX_INTENSITY_FIVE_BEATS = 2
 MAX_FREEZE_CALLOUT_BEATS = 1
@@ -127,6 +155,12 @@ class ShotInfo(BaseModel):
     source_transcript: str = ""
     visual_cluster_id: str | None = None
     is_talking_head_cabin: bool = False
+    visual_focus: VisualFocus = "general"
+
+    @field_validator("visual_focus", mode="before")
+    @classmethod
+    def _norm_shot_visual_focus(cls, value: Any) -> VisualFocus:
+        return normalize_visual_focus(value)
 
 
 class SelectedSegment(BaseModel):
@@ -276,6 +310,7 @@ class VirallsBeat(BaseModel):
     evidence_mode: EvidenceMode = "none"
     visual_source: VisualSource = "source_video"
     visual_intent: str = ""
+    visual_focus: VisualFocus = "general"
     slot_type: ViralSlotType | None = None
     fact_ids: list[str] = Field(default_factory=list)
     broll_entity_en: str = ""
@@ -300,6 +335,11 @@ class VirallsBeat(BaseModel):
         ):
             return clean  # type: ignore[return-value]
         return None
+
+    @field_validator("visual_focus", mode="before")
+    @classmethod
+    def _norm_beat_visual_focus(cls, value: Any) -> VisualFocus:
+        return normalize_visual_focus(value)
 
     @field_validator("focus_xy", mode="before")
     @classmethod
