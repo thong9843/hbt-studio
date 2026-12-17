@@ -17,7 +17,7 @@ from pathlib import Path
 
 from hbt.models import Project
 from hbt.pipeline.text import RAW_TOKEN_RE, TOKEN_RE
-from hbt.postv.voice import (
+from hbt.shared.tts import (
     GAP_SECONDS,
     SynthItem,
     VoiceError,

@@ -33,6 +33,21 @@ MIN_ASPECT_RATIO = 0.72
 MAX_ASPECT_RATIO = 2.4
 MIN_RELEVANCE_SCORE = 0.45
 DEFAULT_AI_IMAGE_BUDGET = 10
+DHASH_DEDUPE_THRESHOLD = 6
+NO_TEXT_ILLUSTRATION_DIRECTIVE = (
+    "no text, no letters, no typography, no labels, no arrows, "
+    "no watermark, no emblem text, no stamp lettering, clean symbolic visual only"
+)
+_BURST_SUFFIX_RE = re.compile(
+    r"(?:[_\-\s]+(?:dsc|img|pxl|mvimg|vid|raw)?\d{3,6}|[_\-\s]+\d{1,3}"
+    r"|[_\-\s]+(?:crop|cropped|edit|edited|copy|alt|v\d+))$",
+    re.I,
+)
+_STAMP_WORDING_RE = re.compile(
+    r"(?i)\b(?:(?:red|black|blue|ink)\s+)?(?:top\s+secret|secret|classified|confidential)"
+    r"\s+stamps?\b"
+)
+_GENERIC_STAMP_WORDING_RE = re.compile(r"(?i)\b(?:rubber|ink|official|document)\s+stamps?\b")
 
 logger = logging.getLogger(__name__)
 
@@ -653,6 +668,130 @@ def download_reference_image_url(
             http.close()
 
 
+def normalize_wikimedia_series_key(title: str, artist: str = "") -> tuple[str, str, bool]:
+    """Chuẩn hóa `(stem, artist, is_burst)` để khử ảnh chụp liên thanh/trùng seri trong tập."""
+    raw_t = re.sub(r"^file:", "", (title or "").strip(), flags=re.I)
+    base_t = re.sub(r"\.(?:jpe?g|png|webp|gif)$", "", raw_t, flags=re.I).strip()
+    has_burst = bool(_BURST_SUFFIX_RE.search(base_t) or re.search(r"\(\d{4,}\)", base_t))
+    stripped = _BURST_SUFFIX_RE.sub("", re.sub(r"\(\d{4,}\)", " ", base_t).strip()).strip()
+    stripped = re.sub(r"\.\d{1,2}$", "", stripped).strip()
+    stem = " ".join(re.sub(r"[^a-z0-9]+", " ", stripped.lower()).split())
+    raw_a = re.split(
+        r"\bfrom\b|http", re.sub(r"<[^>]+>", " ", artist or ""), maxsplit=1, flags=re.I
+    )[0]
+    return stem, " ".join(re.sub(r"[^a-z0-9]+", " ", raw_a.lower()).split()), has_burst
+
+
+def wikimedia_series_token(title: str, artist: str = "") -> str:
+    """Tạo khóa chuỗi `(stem|artist)` cho bộ lọc khử trùng ảnh toàn video."""
+    stem, clean_artist, _ = normalize_wikimedia_series_key(title, artist)
+    if not stem:
+        return ""
+    return f"{stem}|{clean_artist}"
+
+
+def compute_image_dhash64(img_or_path: Image.Image | Path) -> int | None:
+    """Tính perceptual 64-bit dHash (lưới 9x8 grayscale) để phát hiện ảnh gần trùng."""
+    try:
+        if isinstance(img_or_path, (str, Path)):
+            with Image.open(img_or_path) as raw:
+                gray = np.asarray(
+                    raw.convert("L").resize((9, 8), Image.Resampling.BILINEAR),
+                    dtype=np.int16,
+                )
+        else:
+            gray = np.asarray(
+                img_or_path.convert("L").resize((9, 8), Image.Resampling.BILINEAR),
+                dtype=np.int16,
+            )
+    except Exception:
+        return None
+    if int(gray.max()) - int(gray.min()) < 6:
+        # Ảnh phẳng/đơn sắc không có cấu trúc cạnh -> không dùng dHash kẻo 2 màu trơn đụng 0x0
+        return None
+    bits = (gray[:, 1:] > gray[:, :-1]).flatten()
+    val = 0
+    for b in bits:
+        val = (val << 1) | int(b)
+    return val
+
+
+def dhash_hamming(a: int, b: int) -> int:
+    """Khoảng cách Hamming giữa hai giá trị dHash 64-bit."""
+    return (int(a) ^ int(b)).bit_count()
+
+
+def compute_file_sha1(path: Path) -> str:
+    """Tính SHA-1 hex cho tệp ảnh cục bộ."""
+    try:
+        return hashlib.sha1(Path(path).read_bytes(), usedforsecurity=False).hexdigest()
+    except OSError:
+        return ""
+
+
+def sanitize_editorial_flux_prompt(prompt: str, entity: str = "") -> str:
+    """Làm sạch prompt Flux 2D: gỡ từ gợi chữ/con dấu và ép chỉ thị không chữ chuẩn Wave 4."""
+    clean_entity = re.sub(r"\s+", " ", (entity or "").strip())
+    flux_prompt = re.sub(r"\s+", " ", (prompt or "").strip())
+    if clean_entity and clean_entity.lower() not in flux_prompt.lower():
+        flux_prompt = f"{clean_entity} — {flux_prompt}" if flux_prompt else clean_entity
+    # Gỡ cụm "top secret stamps" dễ khiến Flux vẽ chữ/con dấu méo nét trên tài liệu
+    flux_prompt = _STAMP_WORDING_RE.sub("blank crimson wax seal emblems", flux_prompt)
+    flux_prompt = _GENERIC_STAMP_WORDING_RE.sub("blank symbolic seal emblem", flux_prompt)
+    flux_prompt = re.sub(r"\s+", " ", flux_prompt).strip(" ,.")
+    low = flux_prompt.lower()
+    required_markers = ("no text", "no letters", "no typography", "no stamp lettering")
+    if not all(m in low for m in required_markers):
+        flux_prompt = (
+            f"{flux_prompt}, clean 2D editorial illustration, {NO_TEXT_ILLUSTRATION_DIRECTIVE}"
+            if flux_prompt
+            else f"Clean 2D editorial illustration, {NO_TEXT_ILLUSTRATION_DIRECTIVE}"
+        )
+    return flux_prompt.strip(" ,")
+
+
+def _is_duplicate_image_file(
+    path: Path,
+    *,
+    exclude_paths: set[str],
+    exclude_hashes: set[str],
+    exclude_dhashes: list[int],
+    dhash_threshold: int,
+) -> bool:
+    if not path.is_file() or path.stat().st_size <= 0:
+        return False
+    try:
+        resolved = str(path.resolve()).lower()
+    except OSError:
+        resolved = str(path).lower()
+    if resolved in exclude_paths:
+        return True
+    sha1 = compute_file_sha1(path)
+    if sha1 and sha1 in exclude_hashes:
+        return True
+    if exclude_dhashes:
+        dh = compute_image_dhash64(path)
+        if dh is not None and any(
+            dhash_hamming(dh, prev) <= max(0, int(dhash_threshold)) for prev in exclude_dhashes
+        ):
+            return True
+    return False
+
+
+def _alternate_unique_cache_path(
+    cached_jpg: Path,
+    *,
+    exclude_hashes: set[str],
+    exclude_urls: set[str],
+    beat_salt: str,
+) -> Path:
+    sig_seed = "|".join(
+        [beat_salt.strip(), *sorted(exclude_hashes)[:12], *sorted(exclude_urls)[:8]]
+    )
+    sig = hashlib.sha1(sig_seed.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
+    return cached_jpg.with_name(f"{cached_jpg.stem}_u{sig}.jpg")
+
+
 def resolve_reference_image_detailed(
     query: str,
     library_dir: Path,
@@ -668,8 +807,15 @@ def resolve_reference_image_detailed(
     cf_account_id: str = "",
     cf_api_token: str = "",
     ai_budget: list[int] | None = None,
+    exclude_urls: set[str] | None = None,
+    exclude_hashes: set[str] | None = None,
+    exclude_series_keys: set[str] | None = None,
+    exclude_dhashes: list[int] | None = None,
+    exclude_paths: set[str] | None = None,
+    dhash_threshold: int = DHASH_DEDUPE_THRESHOLD,
+    beat_salt: str = "",
 ) -> dict[str, Any]:
-    """Tải & cache ảnh 3 tầng (`v4_visual_mode_gate`) theo `visual_mode` + lọc rác."""
+    """Tải & cache ảnh 3 tầng (`v4_visual_mode_gate`) theo `visual_mode` + khử trùng toàn video."""
     ref_dir = Path(library_dir) / "reference_images"
     ref_dir.mkdir(parents=True, exist_ok=True)
     clean_q = (query or "").strip()
@@ -680,23 +826,71 @@ def resolve_reference_image_detailed(
         if str(visual_mode or "").strip().lower() == "editorial_illustration"
         else "real_photo"
     )
+    excl_urls = {str(u).strip() for u in (exclude_urls or ()) if str(u).strip()}
+    excl_hashes = {str(h).strip() for h in (exclude_hashes or ()) if str(h).strip()}
+    excl_series = {str(k).strip() for k in (exclude_series_keys or ()) if str(k).strip()}
+    excl_paths = {str(p).strip().lower() for p in (exclude_paths or ()) if str(p).strip()}
+    excl_dhashes = [int(d) for d in (exclude_dhashes or ())]
 
+    digest_prompt = (
+        sanitize_editorial_flux_prompt(clean_prompt or clean_q, clean_entity)
+        if clean_vmode == "editorial_illustration"
+        else clean_prompt
+    )
     digest = hashlib.sha1(
         (
             f"{REF_CACHE_VERSION}|{clean_vmode}|{clean_q.lower()}"
-            f"|{clean_prompt.lower()}|{clean_entity.lower()}"
+            f"|{digest_prompt.lower()}|{clean_entity.lower()}"
         ).encode(),
         usedforsecurity=False,
     ).hexdigest()[:16]
     cached_jpg = ref_dir / f"{REF_CACHE_VERSION}_{digest}.jpg"
+    target_jpg = cached_jpg
     if cached_jpg.is_file() and cached_jpg.stat().st_size > 0:
-        return {
-            "path": cached_jpg,
-            "source": "cache",
-            "score": 1.0,
-            "title": cached_jpg.name,
-            "query": clean_q,
-        }
+        if not _is_duplicate_image_file(
+            cached_jpg,
+            exclude_paths=excl_paths,
+            exclude_hashes=excl_hashes,
+            exclude_dhashes=excl_dhashes,
+            dhash_threshold=dhash_threshold,
+        ):
+            return {
+                "path": cached_jpg,
+                "source": "cache",
+                "score": 1.0,
+                "title": cached_jpg.name,
+                "query": clean_q,
+                "url": "",
+                "series_key": "",
+                "sha1": compute_file_sha1(cached_jpg),
+                "dhash": compute_image_dhash64(cached_jpg),
+            }
+        # Cache mặc định bị trùng với beat trước trong cùng video -> tách đường dẫn thay thế
+        target_jpg = _alternate_unique_cache_path(
+            cached_jpg,
+            exclude_hashes=excl_hashes,
+            exclude_urls=excl_urls,
+            beat_salt=beat_salt,
+        )
+        if target_jpg.is_file() and target_jpg.stat().st_size > 0:
+            if not _is_duplicate_image_file(
+                target_jpg,
+                exclude_paths=excl_paths,
+                exclude_hashes=excl_hashes,
+                exclude_dhashes=excl_dhashes,
+                dhash_threshold=dhash_threshold,
+            ):
+                return {
+                    "path": target_jpg,
+                    "source": "cache",
+                    "score": 1.0,
+                    "title": target_jpg.name,
+                    "query": clean_q,
+                    "url": "",
+                    "series_key": "",
+                    "sha1": compute_file_sha1(target_jpg),
+                    "dhash": compute_image_dhash64(target_jpg),
+                }
 
     scored_candidates: list[tuple[float, int, dict[str, Any]]] = []
     seen_urls: set[str] = set()
@@ -710,12 +904,19 @@ def resolve_reference_image_detailed(
         and not is_abstract_scene
     )
 
+    def _is_excluded_candidate(cand: dict[str, Any]) -> bool:
+        c_url = str(cand.get("url") or "").strip()
+        if c_url and c_url in excl_urls:
+            return True
+        s_key = wikimedia_series_token(str(cand.get("title") or ""), str(cand.get("artist") or ""))
+        return bool(s_key and s_key in excl_series)
+
     # Tầng 1 & 2 CHỈ chạy cho `real_photo`; `editorial_illustration` đi thẳng Cloudflare Flux 2D
     if not direct_flux:
         if clean_q:
             hits_1a = search_wikimedia_images(clean_q, limit=10, client=client)
             for it in hits_1a:
-                if it["url"] in seen_urls:
+                if it["url"] in seen_urls or _is_excluded_candidate(it):
                     continue
                 seen_urls.add(it["url"])
                 sc = score_candidate_relevance(it, clean_q, primary_entity_en=clean_entity)
@@ -725,7 +926,7 @@ def resolve_reference_image_detailed(
         if not scored_candidates and allow_pass_1b:
             hits_1b = search_wikimedia_images(clean_entity, limit=10, client=client)
             for it in hits_1b:
-                if it["url"] in seen_urls:
+                if it["url"] in seen_urls or _is_excluded_candidate(it):
                     continue
                 seen_urls.add(it["url"])
                 sc = score_candidate_relevance(it, clean_entity, primary_entity_en=clean_entity)
@@ -746,7 +947,7 @@ def resolve_reference_image_detailed(
                     client=client,
                 )
                 for it in hits_pix:
-                    if it["url"] in seen_urls:
+                    if it["url"] in seen_urls or _is_excluded_candidate(it):
                         continue
                     seen_urls.add(it["url"])
                     sc = score_candidate_relevance(it, pq, primary_entity_en=clean_entity)
@@ -764,6 +965,8 @@ def resolve_reference_image_detailed(
                 try:
                     resp = http.get(cand["url"], headers={"User-Agent": WIKIMEDIA_USER_AGENT})
                     resp.raise_for_status()
+                    dh_cand: int | None = None
+                    encoded_bytes: bytes | None = None
                     with Image.open(BytesIO(resp.content)) as raw:
                         if not _valid_image_geometry(raw.width, raw.height):
                             continue
@@ -772,10 +975,30 @@ def resolve_reference_image_detailed(
                         rgb = raw.convert("RGB")
                         try:
                             rgb.thumbnail((1080, 1080), Image.Resampling.LANCZOS)
-                            rgb.save(cached_jpg, format="JPEG", quality=90)
+                            dh_cand = compute_image_dhash64(rgb)
+                            if dh_cand is not None and any(
+                                dhash_hamming(dh_cand, prev) <= max(0, int(dhash_threshold))
+                                for prev in excl_dhashes
+                            ):
+                                continue
+                            buf = BytesIO()
+                            rgb.save(buf, format="JPEG", quality=90)
+                            encoded_bytes = buf.getvalue()
                         finally:
                             rgb.close()
+                    cand_sha1 = (
+                        hashlib.sha1(encoded_bytes, usedforsecurity=False).hexdigest()
+                        if encoded_bytes
+                        else ""
+                    )
+                    if cand_sha1 and cand_sha1 in excl_hashes:
+                        continue
+                    target_jpg.parent.mkdir(parents=True, exist_ok=True)
+                    target_jpg.write_bytes(encoded_bytes or b"")
                     src_name = str(cand.get("source") or "wikimedia")
+                    s_key = wikimedia_series_token(
+                        str(cand.get("title") or ""), str(cand.get("artist") or "")
+                    )
                     logger.info(
                         "[StickV Image] query=%r entity=%r -> source=%s score=%.2f title=%r",
                         clean_q,
@@ -785,11 +1008,17 @@ def resolve_reference_image_detailed(
                         str(cand.get("title") or "")[:60],
                     )
                     return {
-                        "path": cached_jpg,
+                        "path": target_jpg,
                         "source": src_name,
                         "score": sc,
                         "title": str(cand.get("title") or ""),
                         "query": clean_q,
+                        "url": str(cand.get("url") or ""),
+                        "series_key": s_key,
+                        "sha1": cand_sha1 or compute_file_sha1(target_jpg),
+                        "dhash": dh_cand
+                        if dh_cand is not None
+                        else compute_image_dhash64(target_jpg),
                     }
                 except Exception:
                     continue
@@ -806,19 +1035,13 @@ def resolve_reference_image_detailed(
             "CLOUDFLARE_API_TOKEN", workspace_dir
         )
         if acc_id and token:
-            flux_prompt = clean_prompt or clean_q
-            if clean_entity and clean_entity.lower() not in flux_prompt.lower():
-                flux_prompt = f"{clean_entity} — {flux_prompt}" if flux_prompt else clean_entity
-            _no_text_suffix = (
-                "clean 2D editorial illustration, strictly no text, no labels, "
-                "no arrows, no callout lines, no watermark"
-            )
-            if "no text" not in flux_prompt.lower() or "no arrows" not in flux_prompt.lower():
-                flux_prompt = f"{flux_prompt}, {_no_text_suffix}".strip(", ")
+            flux_prompt = sanitize_editorial_flux_prompt(clean_prompt or clean_q, clean_entity)
+            if target_jpg != cached_jpg and beat_salt:
+                flux_prompt = f"{flux_prompt}, distinct angle composition"
             try:
                 generate_illustration_image(
                     flux_prompt,
-                    cached_jpg,
+                    target_jpg,
                     account_id=acc_id,
                     api_token=token,
                     width=768,
@@ -833,11 +1056,15 @@ def resolve_reference_image_detailed(
                     clean_entity,
                 )
                 return {
-                    "path": cached_jpg,
+                    "path": target_jpg,
                     "source": "cloudflare_flux",
                     "score": 1.0,
                     "title": flux_prompt[:80],
                     "query": clean_q,
+                    "url": "",
+                    "series_key": "",
+                    "sha1": compute_file_sha1(target_jpg),
+                    "dhash": compute_image_dhash64(target_jpg),
                 }
             except CloudflareImageError as exc:
                 logger.warning("Cloudflare Flux 2D fallback thất bại: %s", exc)
@@ -849,6 +1076,10 @@ def resolve_reference_image_detailed(
         "score": 0.0,
         "title": fallback_path.name,
         "query": clean_q,
+        "url": "",
+        "series_key": "",
+        "sha1": compute_file_sha1(fallback_path),
+        "dhash": compute_image_dhash64(fallback_path),
     }
 
 
@@ -867,6 +1098,13 @@ def resolve_reference_image(
     cf_account_id: str = "",
     cf_api_token: str = "",
     ai_budget: list[int] | None = None,
+    exclude_urls: set[str] | None = None,
+    exclude_hashes: set[str] | None = None,
+    exclude_series_keys: set[str] | None = None,
+    exclude_dhashes: list[int] | None = None,
+    exclude_paths: set[str] | None = None,
+    dhash_threshold: int = DHASH_DEDUPE_THRESHOLD,
+    beat_salt: str = "",
 ) -> tuple[Path, str]:
     """Tải & cache ảnh 3 tầng về `library/reference_images/v4_visual_mode_gate_<sha1>.jpg`."""
     res = resolve_reference_image_detailed(
@@ -883,5 +1121,12 @@ def resolve_reference_image(
         cf_account_id=cf_account_id,
         cf_api_token=cf_api_token,
         ai_budget=ai_budget,
+        exclude_urls=exclude_urls,
+        exclude_hashes=exclude_hashes,
+        exclude_series_keys=exclude_series_keys,
+        exclude_dhashes=exclude_dhashes,
+        exclude_paths=exclude_paths,
+        dhash_threshold=dhash_threshold,
+        beat_salt=beat_salt,
     )
     return res["path"], str(res["source"])

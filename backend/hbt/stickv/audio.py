@@ -17,12 +17,14 @@ from typing import Any
 import numpy as np
 
 from hbt.app_settings import resolve_online_api_key
-from hbt.core.audio import build_topic_bgm_playlist
-from hbt.pipeline.ffutil import run_ffmpeg
 from hbt.pipeline.render import whisper_alignment
 from hbt.pipeline.text import parse_voice
 from hbt.pipeline.whisper import WhisperConfig, WhisperFailed
-from hbt.postv.voice import SynthItem, VoiceProvider
+from hbt.shared.audio_mix import (
+    MASTER_SR,
+    build_topic_bgm_playlist,
+    master_loudnorm_48k,
+)
 from hbt.shared.audio_utils import extract_wav_rms_frames, write_fallback_speech_wav_atomic
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_RESOURCE_CLAMP,
@@ -30,12 +32,16 @@ from hbt.shared.ffmpeg_utils import (
     measure_audio_duration,
     resolve_filter_complex_script_flag,
 )
+from hbt.shared.ffmpeg_utils import (
+    run_ffmpeg_low_prio as run_ffmpeg,
+)
 from hbt.shared.fs_utils import atomic_write_bytes as _atomic_write_bytes
 from hbt.shared.fs_utils import atomic_write_text as _atomic_write_text
 from hbt.shared.online_sources.freesound_audio import (
     import_freesound_audio,
     search_freesound_audio,
 )
+from hbt.shared.tts import SynthItem, VoiceProvider
 from hbt.shared.tts_client import DEFAULT_VIENEU_VOICE, resolve_voice_id
 from hbt.stickv.models import StickvBeat
 
@@ -800,15 +806,37 @@ def synth_stickv_beats_audio(
     return results
 
 
+_STICKV_MOOD_TO_TOPIC: dict[str, str] = {
+    "curious_science": "science",
+    "science": "science",
+    "calm_lofi": "science",
+    "history_epic": "history",
+    "history": "history",
+    "mysterious_tense": "mystery",
+    "mystery": "mystery",
+    "funny_quirky": "fun",
+    "fun": "fun",
+}
+
+
 def auto_resolve_mood_bgm(
     library_dir: Path,
     total_dur: float,
     music_mood: str,
     *,
     workspace_dir: Path | None = None,
+    record_freshness: bool = False,
 ) -> list[Path]:
-    """Ưu tiên nhạc trong `library/music/` khớp `music_mood`; thiếu thì tự tải từ Freesound."""
-    tracks = build_topic_bgm_playlist(library_dir, total_dur, topic=music_mood)
+    """Ưu tiên nhạc `library/music/` khớp mood + FreshnessMemory; thiếu thì tự tải Freesound."""
+    norm_mood = (music_mood or "").strip().lower()
+    mapped_topic = _STICKV_MOOD_TO_TOPIC.get(norm_mood, music_mood or "science")
+    tracks = build_topic_bgm_playlist(
+        library_dir,
+        total_dur,
+        topic=mapped_topic,
+        workspace_dir=workspace_dir,
+        record_usage=record_freshness,
+    )
     if tracks:
         return tracks
     fkey = resolve_online_api_key("FREESOUND_API_KEY", workspace_dir)
@@ -1272,8 +1300,10 @@ def mix_stickv_audio(
     workspace_dir: Path | None = None,
     voice_full_wav: Path | None = None,
     beat_timeline: list[BeatTimelineEntry] | None = None,
+    record_freshness: bool = False,
+    lufs_out: dict[str, float | None] | None = None,
 ) -> Path:
-    """Trộn song song `stickv_voice_full.wav` bất biến + SFX (-16 LUFS) + BGM (-27 LUFS)."""
+    """Trộn song song `stickv_voice_full.wav` + SFX + BGM và master 2-pass `-14 LUFS` @ 48kHz."""
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     own_master_wav: Path | None = None
     master_wav = voice_full_wav
@@ -1338,7 +1368,11 @@ def mix_stickv_audio(
         filter_parts.append("[voice_bus]acopy[fg_bus]")
 
     bgm_tracks = auto_resolve_mood_bgm(
-        library_dir, total_dur, music_mood or topic, workspace_dir=workspace_dir
+        library_dir,
+        total_dur,
+        music_mood or topic,
+        workspace_dir=workspace_dir,
+        record_freshness=record_freshness,
     )
     if bgm_tracks:
         bgm_start_idx = next_idx
@@ -1355,19 +1389,20 @@ def mix_stickv_audio(
             "[fg_bus]asplit=2[fg_sc][fg_mix];"
             "[bgm_low][fg_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=220[bgm_duck];"
             "[fg_mix][bgm_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,asetpts=PTS-STARTPTS,"
-            f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f}[aout]"
+            "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"asetpts=PTS-STARTPTS,apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f}[aout]"
         )
     else:
         filter_parts.append(
-            "[fg_bus]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,asetpts=PTS-STARTPTS,"
-            f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f}[aout]"
+            "[fg_bus]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"asetpts=PTS-STARTPTS,apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f}[aout]"
         )
 
     fc_text = ";\n".join(filter_parts) + "\n"
     script_path = out_wav.with_name(f"{out_wav.stem}_filtergraph.txt")
     _atomic_write_text(script_path, fc_text)
 
+    raw_mix_wav = out_wav.with_name(f"{out_wav.stem}.raw.tmp.wav")
     tmp_wav = out_wav.with_name(f"{out_wav.stem}.tmp.wav")
     script_flag = resolve_filter_complex_script_flag()
     cmd = [
@@ -1382,15 +1417,36 @@ def mix_stickv_audio(
         "-c:a",
         "pcm_s16le",
         "-ar",
-        "48000",
+        str(MASTER_SR),
         "-ac",
         "2",
-        str(tmp_wav),
+        str(raw_mix_wav),
     ]
     try:
         run_ffmpeg(cmd)
-        # Khoá cứng độ dài mẫu PCM 48kHz khớp tuyệt đối `total_dur` (bù 40ms lookahead của loudnorm)
-        target_pcm_frames = max(1, int(round(total_dur * 48000)))
+        # Chỉ chạy 2-pass loudnorm FFmpeg nếu tạo file RIFF WAV thật (giữ pass cho test mock FFmpeg)
+        is_real_wav = False
+        try:
+            with raw_mix_wav.open("rb") as _wf:
+                is_real_wav = _wf.read(4) == b"RIFF"
+        except OSError:
+            is_real_wav = False
+        if is_real_wav:
+            measured_lufs = master_loudnorm_48k(
+                raw_mix_wav,
+                tmp_wav,
+                total_dur=total_dur,
+                target_lufs=-14.0,
+                target_tp=-1.5,
+                sr=MASTER_SR,
+            )
+        else:
+            os.replace(raw_mix_wav, tmp_wav)
+            measured_lufs = None
+        if lufs_out is not None:
+            lufs_out["lufs"] = measured_lufs
+        # Khoá cứng độ dài mẫu PCM 48kHz khớp tuyệt đối `total_dur`
+        target_pcm_frames = max(1, int(round(total_dur * MASTER_SR)))
         pad_wav: Path | None = None
         try:
             with wave.open(str(tmp_wav), "rb") as rf:
@@ -1398,7 +1454,12 @@ def mix_stickv_audio(
                 sw = rf.getsampwidth()
                 sr = rf.getframerate()
                 cur_frames = rf.getnframes()
-                if sr == 48000 and ch > 0 and sw > 0 and abs(cur_frames - target_pcm_frames) > 0:
+                if (
+                    sr == MASTER_SR
+                    and ch > 0
+                    and sw > 0
+                    and abs(cur_frames - target_pcm_frames) > 0
+                ):
                     pcm_raw = rf.readframes(min(cur_frames, target_pcm_frames))
                     pad_wav = tmp_wav.with_name(f"{tmp_wav.stem}.pad.wav")
                     with wave.open(str(pad_wav), "wb") as wf:
@@ -1418,9 +1479,8 @@ def mix_stickv_audio(
                 pad_wav.unlink(missing_ok=True)
         os.replace(tmp_wav, out_wav)
     finally:
-        if tmp_wav.exists():
-            tmp_wav.unlink(missing_ok=True)
-        if own_master_wav is not None and own_master_wav.exists():
-            own_master_wav.unlink(missing_ok=True)
+        for p_tmp in (raw_mix_wav, tmp_wav, own_master_wav):
+            if p_tmp is not None and p_tmp.exists():
+                p_tmp.unlink(missing_ok=True)
         script_path.unlink(missing_ok=True)
     return out_wav

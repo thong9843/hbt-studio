@@ -770,7 +770,7 @@ def test_core_ken_burns_4_modes_and_xfade_and_loudnorm_ducking(
         assert f"transition={tr}:duration=0.450" in fc
     assert abs(total_dur - 19.0) < 0.01
 
-    # Kiểm chứng filtergraph phóng 4x (4320:7680) trước zoompan 60fps
+    # Kiểm chứng filtergraph render 1080x1920 trực tiếp (bỏ zoom 4x) ở 60fps
     base_png = tmp_path / "base.png"
     card_png = tmp_path / "card.png"
     Image.new("RGB", (1080, 1920), (35, 65, 110)).save(base_png)
@@ -796,27 +796,41 @@ def test_core_ken_burns_4_modes_and_xfade_and_loudnorm_ducking(
         height=1920,
     )
     clip_fc = str(captured_clip_cmd[captured_clip_cmd.index("-filter_complex") + 1])
-    assert "scale=4320:7680:flags=lanczos" in clip_fc
+    assert "scale=4320:7680" not in clip_fc
+    assert "scale=2160:3840:flags=lanczos" in clip_fc
+    assert ":s=1080x1920:fps=60" in clip_fc
     assert "cos(PI*on/" in clip_fc
-    assert ":fps=60" in clip_fc
 
     # Kiểm chứng thật bằng ffprobe: tốc độ khung hình đầu ra đúng 60/1
     info = probe(real_clip)
     v_stream = next(s for s in info.get("streams", []) if s.get("codec_type") == "video")
     assert v_stream.get("r_frame_rate") == "60/1"
 
-    captured_cmd: list[Any] = []
-    monkeypatch.setattr(core_render, "run_ffmpeg", lambda args: captured_cmd.extend(args))
+    from hbt.shared import audio_mix as _shared_audio_mix
+
+    captured_cmds: list[list[Any]] = []
+
+    def _spy_audio_ffmpeg(args: list[Any], **_kw: Any) -> None:
+        captured_cmds.append(list(args))
+        Path(args[-1]).parent.mkdir(parents=True, exist_ok=True)
+        Path(args[-1]).write_bytes(b"RIFF")
+
+    monkeypatch.setattr(_shared_audio_mix, "run_ffmpeg_low_prio", _spy_audio_ffmpeg)
+    monkeypatch.setattr(_shared_audio_mix, "measure_loudness_lufs", lambda *_a, **_kw: None)
     voice_f = tmp_path / "v.wav"
     bgm_f = tmp_path / "b.wav"
     voice_f.write_bytes(b"RIFF")
     bgm_f.write_bytes(b"RIFF")
     core_render.mix_core_audio_track(voice_f, bgm_f, [], 10.0, tmp_path / "out.wav")
-    fc_idx = captured_cmd.index("-filter_complex") + 1
-    fc_str = str(captured_cmd[fc_idx])
-    assert "loudnorm=I=-14:TP=-1.5:LRA=11" in fc_str
-    assert "loudnorm=I=-27:TP=-6:LRA=11" in fc_str
-    assert "sidechaincompress=" in fc_str
+    all_fc = "\n".join(
+        str(cmd[cmd.index("-filter_complex") + 1])
+        for cmd in captured_cmds
+        if "-filter_complex" in cmd
+    )
+    all_af = "\n".join(str(cmd[cmd.index("-af") + 1]) for cmd in captured_cmds if "-af" in cmd)
+    assert "loudnorm=I=-27" not in all_fc
+    assert "sidechaincompress=" in all_fc
+    assert "loudnorm=I=-14" in all_af
 
 
 def test_core_prepare_3_phase_endpoint_without_and_with_cloudflare(
@@ -852,7 +866,7 @@ def test_core_prepare_3_phase_endpoint_without_and_with_cloudflare(
     assert job1.output["generated_images"] == 0
     saved1 = client.get(f"/api/projects/{slug1}/core-script").json()["script"]
     assert saved1["segments"][0]["duration"] > 0.5
-    assert saved1["segments"][0]["audio_path"] == "audio/scene_01.wav"
+    assert saved1["segments"][0]["audio_path"] == "audio/segment_1.wav"
 
     # 2. Có Cloudflare key (mock vẽ ảnh): hoàn tất đủ 3 pha
     monkeypatch.setattr(
@@ -1060,8 +1074,17 @@ def test_core_audio_director_silence_tightening_and_punch_ducking(
     assert len(ducks) == 1
     assert 0.2 <= ducks[0][1] - ducks[0][0] <= 0.35
 
-    captured_cmd: list[Any] = []
-    monkeypatch.setattr(core_render, "run_ffmpeg", lambda args: captured_cmd.extend(args))
+    from hbt.shared import audio_mix as _shared_audio_mix
+
+    captured_cmds: list[list[Any]] = []
+
+    def _spy_audio_ffmpeg(args: list[Any], **_kw: Any) -> None:
+        captured_cmds.append(list(args))
+        Path(args[-1]).parent.mkdir(parents=True, exist_ok=True)
+        Path(args[-1]).write_bytes(b"RIFF")
+
+    monkeypatch.setattr(_shared_audio_mix, "run_ffmpeg_low_prio", _spy_audio_ffmpeg)
+    monkeypatch.setattr(_shared_audio_mix, "measure_loudness_lufs", lambda *_a, **_kw: None)
     v_f = tmp_path / "v.wav"
     b_f = tmp_path / "b.wav"
     v_f.write_bytes(b"RIFF")
@@ -1074,10 +1097,11 @@ def test_core_audio_director_silence_tightening_and_punch_ducking(
         tmp_path / "mixed.wav",
         punch_duck_windows=ducks,
     )
-    fc_str = str(captured_cmd[captured_cmd.index("-filter_complex") + 1])
+    fc_str = str(captured_cmds[0][captured_cmds[0].index("-filter_complex") + 1])
+    af_str = str(captured_cmds[-1][captured_cmds[-1].index("-af") + 1])
     assert "between(t," in fc_str
     assert ",0.18,1.0)" in fc_str
-    assert "loudnorm=I=-14:TP=-1.5:LRA=11" in fc_str
+    assert "loudnorm=I=-14" in af_str
 
 
 def test_core_publish_kit_api_endpoints(client: Any) -> None:  # noqa: F811

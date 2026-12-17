@@ -809,6 +809,25 @@ export interface ChatMediaSearchItem {
   source: string;
 }
 
+export interface ChatRadarIdea {
+  title: string;
+  hook: string;
+  premise: string;
+  suggested_characters: string[];
+  platform_hint: 'messenger' | 'instagram';
+  source_url?: string;
+  source_credit?: string;
+}
+
+export interface ChatDiscoverResponse {
+  ok: boolean;
+  source: 'reddit' | 'topic';
+  topic_hint: string;
+  fallback: boolean;
+  notice?: string | null;
+  ideas: ChatRadarIdea[];
+}
+
 export interface ChatDoc {
   hbt_chat: number;
   slug?: string;

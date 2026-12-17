@@ -31,7 +31,6 @@ from hbt.postv.backgrounds import BackgroundLibrary, background_problems
 from hbt.postv.censor import CensorStore
 from hbt.postv.models import PostvProject
 from hbt.postv.render import render_postv
-from hbt.postv.voice import VoiceError, VoiceProvider
 from hbt.runners import (
     resolve_stickv_stage,
     run_chatting_auto,
@@ -51,6 +50,7 @@ from hbt.runners import (
 )
 from hbt.sensitive import SensitiveStore
 from hbt.shared.sse_manager import format_sse_progress
+from hbt.shared.tts import VoiceError, VoiceProvider
 from hbt.storage import Conflict, NotFound, ServiceUnavailable, Storage, Unprocessable
 
 log = logging.getLogger(__name__)
@@ -598,25 +598,30 @@ class JobManager:
         return self._enqueue(job)
 
     def submit_chatting_render(
-        self, slug: str, preview: bool = False, aspect_mode: str | None = None
+        self,
+        slug: str,
+        preview: bool = False,
+        aspect_mode: str | None = None,
+        outro: bool | None = None,
+        thumbnail_preset: str | None = None,
     ) -> Job:
         if self.is_busy(slug):
             raise Conflict("Dự án đang bận (đang dựng), hãy đợi xong hoặc huỷ")
-        return self._enqueue(
-            Job(
-                uuid.uuid4().hex[:12],
-                slug,
-                preview,
-                None,
-                None,
-                False,
-                aspect_mode=aspect_mode,
-                kind="chatting_render",
-                engine="chatting",
-                title=slug,
-                route=f"/chatting/{slug}",
-            )
+        job = Job(
+            uuid.uuid4().hex[:12],
+            slug,
+            preview,
+            None,
+            outro,
+            False,
+            aspect_mode=aspect_mode,
+            kind="chatting_render",
+            engine="chatting",
+            title=slug,
+            route=f"/chatting/{slug}",
         )
+        job.thumbnail_preset = thumbnail_preset  # type: ignore[attr-defined]
+        return self._enqueue(job)
 
     def submit_hbt_core_auto(
         self,
@@ -734,7 +739,14 @@ class JobManager:
         )
         return self._enqueue(job)
 
-    def submit_stickv_render(self, slug: str, *, preview: bool = False) -> Job:
+    def submit_stickv_render(
+        self,
+        slug: str,
+        *,
+        preview: bool = False,
+        outro: bool | None = None,
+        thumbnail_preset: str | None = None,
+    ) -> Job:
         if self.is_busy(slug):
             raise Conflict("Dự án StickV đang bận, hãy đợi xong hoặc huỷ")
         if self._tool_check is not None:
@@ -755,7 +767,7 @@ class JobManager:
             preview,
             None,
             None,
-            False,
+            outro,
             kind="stickv",
             mode="preview" if preview else "final",
             stage="Sinh giọng VieNeu-TTS",
@@ -765,6 +777,8 @@ class JobManager:
             title=proj_title,
             route=f"/stickv?slug={slug}",
         )
+        job.stickv_outro = outro  # type: ignore[attr-defined]
+        job.stickv_thumbnail_preset = thumbnail_preset  # type: ignore[attr-defined]
         job._progress(
             2.0,
             "Sinh giọng VieNeu-TTS",
@@ -794,7 +808,7 @@ class JobManager:
         mute_source_on_vo: bool = True,
         target_duration_preset: str = "standard_65s",
         bgm_track: str = "auto",
-        director_model: str = "gemini-3.6-flash",
+        director_model: str = "gemini-3.5-flash-lite",
         narrative_mode: str | None = None,
     ) -> Job:
         clean_mode = (
@@ -841,7 +855,8 @@ class JobManager:
             "mute_source_on_vo": bool(mute_source_on_vo),
             "target_duration_preset": target_duration_preset or "standard_65s",
             "bgm_track": (bgm_track or "auto").strip() or "auto",
-            "director_model": (director_model or "gemini-3.6-flash").strip() or "gemini-3.6-flash",
+            "director_model": (director_model or "gemini-3.5-flash-lite").strip()
+            or "gemini-3.5-flash-lite",
             "narrative_mode": (narrative_mode or "").strip() or None,
         }
         job._progress(

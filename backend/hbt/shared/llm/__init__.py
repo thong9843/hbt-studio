@@ -20,7 +20,11 @@ from hbt.shared.llm.gemini import (
     is_valid_gemini_api_key,
     load_gemini_api_key,
     normalize_model_name,
+    post_gemini_json_with_fallback,
+    post_gemini_raw_with_fallback,
+    post_gemini_text_with_fallback,
     resolve_candidate_env_paths,
+    resolve_gemini_key_pool,
 )
 
 __all__ = [
@@ -41,5 +45,9 @@ __all__ = [
     "is_valid_gemini_api_key",
     "load_gemini_api_key",
     "normalize_model_name",
+    "post_gemini_json_with_fallback",
+    "post_gemini_raw_with_fallback",
+    "post_gemini_text_with_fallback",
     "resolve_candidate_env_paths",
+    "resolve_gemini_key_pool",
 ]

@@ -1300,6 +1300,20 @@ export const vi = {
     mediaKindVideo: 'GIF / Clip',
     attachingMedia: 'Đang gắn…',
     removeMedia: 'Gỡ media',
+    radar: {
+      title: 'Gợi ý truyện chat hôm nay',
+      huntHotBtn: 'Săn truyện hot',
+      hunting: 'Đang săn ý tưởng…',
+      hint: 'Chọn nhanh 1 chủ đề hoặc săn bài hot để điền sẵn vào khung tạo chat.',
+      useIdeaBtn: 'Dùng ý tưởng này',
+      errorFallback: 'Không tải được gợi ý truyện. Vui lòng thử lại.',
+      chips: {
+        cong_so: 'Công sở',
+        tinh_cam: 'Tình cảm',
+        gia_dinh: 'Gia đình',
+        hai_huoc: 'Hài hước',
+      },
+    },
   },
   hbtCore: {
     openBtn: 'HBT Core V1 / V2',

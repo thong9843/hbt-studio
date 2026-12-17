@@ -132,7 +132,7 @@ export function VirallsPage() {
     useState<VirallsNarrativeMode>('plot_twist_misdirect');
   const [createVoiceId, setCreateVoiceId] = useState('adam_bua');
   const [createDirectorModel, setCreateDirectorModel] =
-    useState<VirallsDirectorModel>('gemini-3.6-flash');
+    useState<VirallsDirectorModel>('gemini-3.5-flash-lite');
   const [createDurationPreset, setCreateDurationPreset] =
     useState<VirallsTargetDurationPreset>('standard_65s');
   const [createContextOpen, setCreateContextOpen] = useState(false);
@@ -359,7 +359,7 @@ export function VirallsPage() {
         callout_reveal_mode: draft.style.callout_reveal_mode ?? 'tease_then_reveal',
         mute_source_on_vo: draft.style.mute_source_on_vo ?? true,
         target_duration_preset: draft.style.target_duration_preset ?? 'standard_65s',
-        director_model: draft.style.director_model ?? 'gemini-3.6-flash',
+        director_model: draft.style.director_model ?? 'gemini-3.5-flash-lite',
       });
     },
     onSuccess: (res) => {
@@ -1007,7 +1007,7 @@ export function VirallsPage() {
 
                   <StudioSelect
                     label="Mô hình AI đạo diễn dự án"
-                    value={draft.style.director_model ?? 'gemini-3.6-flash'}
+                    value={draft.style.director_model ?? 'gemini-3.5-flash-lite'}
                     onChange={(v) =>
                       updateDraft((prev) => ({
                         ...prev,

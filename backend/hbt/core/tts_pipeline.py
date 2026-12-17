@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import shutil
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -25,8 +24,12 @@ from hbt.core.voice import (
     spoken_text_for_segment,
     wav_duration_us,
 )
-from hbt.postv.voice import VieNeuProvider, VoiceProvider
+from hbt.core.voice import (
+    sync_wavs_to_audio_folder as sync_wavs_to_audio_folder,
+)
 from hbt.shared.ffmpeg_utils import measure_audio_duration as _shared_measure_audio_duration
+from hbt.shared.tts import VieNeuProvider as VieNeuProvider
+from hbt.shared.tts import VoiceProvider as VoiceProvider
 from hbt.shared.tts_client import (
     DEFAULT_VOICE_ALIAS,
 )
@@ -179,19 +182,3 @@ async def synthesize_script_segments(
             )
 
     return enriched
-
-
-def sync_wavs_to_audio_folder(
-    timings_paths: Sequence[tuple[int, Path]],
-    project_dir: Path,
-) -> list[Path]:
-    """Sao chép các file giọng phân đoạn vào `project_dir/audio/segment_X.wav`."""
-    audio_dir = project_dir / "audio"
-    audio_dir.mkdir(parents=True, exist_ok=True)
-    out: list[Path] = []
-    for seg_id, src in timings_paths:
-        dest = audio_dir / f"segment_{seg_id}.wav"
-        if src.is_file() and src.resolve() != dest.resolve():
-            shutil.copy2(src, dest)
-        out.append(dest)
-    return out

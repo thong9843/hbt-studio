@@ -2,22 +2,36 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import random
 from pathlib import Path
-from typing import Any
 
 from PIL import Image
 
 from hbt.chatting.models import VALID_STICKER_TAGS
-from hbt.pipeline.ffutil import run_ffmpeg
-from hbt.postv.memes import resolve_memes_dir
+from hbt.shared.ffmpeg_utils import run_ffmpeg_low_prio as run_ffmpeg
+from hbt.shared.media_library import (
+    SUPPORTED_IMAGE_EXTS as SUPPORTED_IMAGE_EXTS,
+)
+from hbt.shared.media_library import (
+    SUPPORTED_VIDEO_EXTS,
+    load_memes_metadata,
+    resolve_memes_dir,
+)
+from hbt.shared.media_library import (
+    extract_meme_audio as extract_meme_audio,
+)
+from hbt.shared.media_library import (
+    get_meme_metadata as get_meme_metadata,
+)
+from hbt.shared.media_library import (
+    resolve_meme_or_sticker_path as resolve_meme_or_sticker_path,
+)
+from hbt.shared.media_library import (
+    resolve_sfx_path as resolve_sfx_path,
+)
 
 logger = logging.getLogger(__name__)
-
-SUPPORTED_IMAGE_EXTS = {".png", ".webp", ".gif", ".jpg", ".jpeg"}
-SUPPORTED_VIDEO_EXTS = {".mp4", ".mov", ".webm"}
 
 
 EMOJI_TAG_MAP = {
@@ -36,143 +50,6 @@ EMOJI_TAG_MAP = {
 
 def get_memes_dir(library_dir: Path) -> Path:
     return resolve_memes_dir(library_dir)
-
-
-def resolve_meme_or_sticker_path(library_dir: Path, meme_id: str | None) -> Path | None:
-    """Phân giải `meme_id` trên cả `library/memes/` và `library/stickers/`."""
-    mid = (meme_id or "").strip()
-    if not mid:
-        return None
-    dirs = [get_memes_dir(library_dir), Path(library_dir) / "stickers"]
-    all_exts = SUPPORTED_IMAGE_EXTS | SUPPORTED_VIDEO_EXTS
-
-    for base in dirs:
-        if not base.is_dir():
-            continue
-        direct = base / mid
-        if direct.is_file() and direct.suffix.lower() in all_exts:
-            return direct
-        idx_path = base / "index.json"
-        if idx_path.is_file():
-            try:
-                raw = json.loads(idx_path.read_text(encoding="utf-8"))
-                entries = (
-                    raw.get("memes", [])
-                    if isinstance(raw, dict) and isinstance(raw.get("memes"), list)
-                    else (raw if isinstance(raw, list) else [])
-                )
-                for item in entries:
-                    if not isinstance(item, dict):
-                        continue
-                    if str(item.get("id") or "") == mid or str(item.get("file") or "") == mid:
-                        fname = str(item.get("file") or "")
-                        if fname and (base / fname).is_file():
-                            return base / fname
-            except Exception:
-                pass
-        for ext in all_exts:
-            cand = base / f"{mid}{ext}"
-            if cand.is_file():
-                return cand
-    return None
-
-
-def resolve_sfx_path(library_dir: Path, sfx_id: str | None) -> Path | None:
-    """Phân giải `sfx_id` trong `library/sfx/` (theo index.json hoặc tên file)."""
-    sid = (sfx_id or "").strip()
-    if not sid:
-        return None
-    sfx_dir = Path(library_dir) / "sfx"
-    if not sfx_dir.is_dir():
-        return None
-    direct = sfx_dir / sid
-    if direct.is_file():
-        return direct
-    idx_path = sfx_dir / "index.json"
-    if idx_path.is_file():
-        try:
-            raw = json.loads(idx_path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                for item in raw:
-                    if not isinstance(item, dict):
-                        continue
-                    if str(item.get("id") or "") == sid or str(item.get("file") or "") == sid:
-                        fname = str(item.get("file") or "")
-                        if fname and (sfx_dir / fname).is_file():
-                            return sfx_dir / fname
-        except Exception:
-            pass
-    for ext in (".mp3", ".wav", ".ogg", ".m4a"):
-        cand = sfx_dir / f"{sid}{ext}"
-        if cand.is_file():
-            return cand
-    return None
-
-
-def load_memes_metadata(library_dir: Path) -> list[dict[str, Any]]:
-    """Đọc danh sách meme kèm metadata (file, tags, emojis, start_time, duration)."""
-    memes_dir = get_memes_dir(library_dir)
-    index_file = memes_dir / "index.json"
-    entries: list[dict[str, Any]] = []
-    if index_file.is_file():
-        try:
-            data = json.loads(index_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and "memes" in data and isinstance(data["memes"], list):
-                entries = [m for m in data["memes"] if isinstance(m, dict)]
-            elif isinstance(data, list):
-                entries = [m for m in data if isinstance(m, dict)]
-            elif isinstance(data, dict):
-                # Legacy format: { "soc": ["cat.mp4"] }
-                for tag, files in data.items():
-                    for f in files:
-                        entries.append(
-                            {
-                                "file": f,
-                                "tags": [tag],
-                                "emojis": [],
-                                "start_time": 0.0,
-                                "duration": 3.5,
-                            }
-                        )
-        except Exception as e:
-            logger.warning("Không đọc được memes/index.json: %s", e)
-
-    # Bổ sung mọi file video meme có thật trên đĩa dù chưa khai báo trong index.json
-    known_files = {str(item.get("file") or "") for item in entries}
-    if memes_dir.is_dir():
-        for path in sorted(memes_dir.iterdir(), key=lambda p: p.name.lower()):
-            if path.is_file() and path.suffix.lower() in SUPPORTED_VIDEO_EXTS:
-                if path.name not in known_files:
-                    entries.append(
-                        {
-                            "file": path.name,
-                            "tags": ["ok"],
-                            "emojis": [],
-                            "start_time": 0.0,
-                            "duration": 3.5,
-                        }
-                    )
-                    known_files.add(path.name)
-    return entries
-
-
-def get_meme_metadata(library_dir: Path, meme_file_or_name: Path | str) -> dict[str, Any]:
-    """Lấy thông tin metadata cao trào của 1 clip meme."""
-    name = (
-        meme_file_or_name.name
-        if isinstance(meme_file_or_name, Path)
-        else Path(meme_file_or_name).name
-    )
-    for m in load_memes_metadata(library_dir):
-        if m.get("file") == name:
-            return m
-    return {
-        "file": name,
-        "tags": [],
-        "emojis": [],
-        "start_time": 0.0,
-        "duration": 3.5,
-    }
 
 
 def find_meme_by_emojis(
@@ -297,52 +174,6 @@ def pick_sticker(
     chosen = random.choice(unused)
     used_memes.add(chosen.name)
     return chosen
-
-
-def extract_meme_audio(
-    meme_file: Path,
-    out_wav: Path,
-    start_time: float = 0.0,
-    max_duration: float = 3.5,
-) -> bool:
-    """Trích xuất âm thanh gốc từ clip meme tại mốc cao trào (-ss start_time -t duration)."""
-    if not meme_file.is_file():
-        return False
-    if meme_file.suffix.lower() not in SUPPORTED_VIDEO_EXTS:
-        return False
-
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "-y",
-        "-v",
-        "error",
-        "-threads",
-        "2",
-    ]
-    if start_time > 0:
-        cmd.extend(["-ss", f"{start_time:.2f}"])
-    cmd.extend(
-        [
-            "-i",
-            str(meme_file),
-            "-t",
-            str(max_duration),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "24000",
-            "-c:a",
-            "pcm_s16le",
-            str(out_wav),
-        ]
-    )
-    try:
-        run_ffmpeg(cmd)
-        return out_wav.is_file() and out_wav.stat().st_size > 1000
-    except Exception as e:
-        logger.warning("Không trích được audio từ meme %s: %s", meme_file, e)
-        return False
 
 
 def remove_green_screen(img: Image.Image) -> Image.Image:

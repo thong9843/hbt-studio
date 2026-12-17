@@ -15,11 +15,10 @@ VirallsDirectorModel = Literal[
     "gemini-3.1-flash-lite",
 ]
 VIRALLS_DIRECTOR_MODELS: tuple[str, ...] = (
-    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 )
-DEFAULT_VIRALLS_DIRECTOR_MODEL: VirallsDirectorModel = "gemini-3.6-flash"
+DEFAULT_VIRALLS_DIRECTOR_MODEL: VirallsDirectorModel = "gemini-3.5-flash-lite"
 VisualSource = Literal["source_video", "wikimedia_photo"]
 DEFAULT_SOURCE_CACHE_MAX_BYTES = 2 * 1024**3  # 2 GB LRU source cache
 MAX_INTENSITY_FIVE_BEATS = 2

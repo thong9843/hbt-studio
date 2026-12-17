@@ -11,9 +11,9 @@ Chuỗi 6 bước tự động:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
-import os
 import random
 import re
 import threading
@@ -65,6 +65,9 @@ STAGE_PROGRESS = {
     STAGE_RENDER: 95.0,
     STAGE_DONE: 100.0,
 }
+
+DEFAULT_USE_AI_RANKER: bool = True
+DEFAULT_USE_AI_VOICE: bool = True
 
 
 def _setup_auto_logger(workspace_dir: Path | None) -> logging.Logger:
@@ -848,11 +851,9 @@ def _step_pick(job_manager: Any, job: Any, options: dict[str, Any], logger: logg
         key=lambda c: (-score_comment(c, _subtree_count(c.id)), c.id),
     )
 
-    # Tầng 2 AI Curator (mặc định bật ngoài pytest, hoặc khi caller truyền use_ai_ranker=True)
+    # Tầng 2 AI Curator (hoặc khi caller truyền use_ai_ranker=True/False tường minh)
     explicit_ai = options.get("use_ai_ranker")
-    use_ai = (
-        bool(explicit_ai) if explicit_ai is not None else (not os.getenv("PYTEST_CURRENT_TEST"))
-    )
+    use_ai = bool(explicit_ai) if explicit_ai is not None else DEFAULT_USE_AI_RANKER
     explicit_max = options.get("max_comments")
     max_pick = int(explicit_max) if explicit_max is not None else MAX_AUTO_COMMENTS
 
@@ -1104,9 +1105,7 @@ def _step_script(
     if explicit_ai_voice is None:
         explicit_ai_voice = options.get("use_ai_ranker")
     use_ai_voice = (
-        bool(explicit_ai_voice)
-        if explicit_ai_voice is not None
-        else (not os.getenv("PYTEST_CURRENT_TEST"))
+        bool(explicit_ai_voice) if explicit_ai_voice is not None else DEFAULT_USE_AI_VOICE
     )
     normalized_voices = normalize_segments_voice_with_llm(
         [raw for _, raw in raw_segments],
@@ -1178,9 +1177,12 @@ def _step_script(
     if music_opt == "none":
         project.music = None
     elif project.music is None or preferred_music:
+        ws_dir = getattr(getattr(job_manager, "storage", None), "workspace_dir", None)
         track = pick_default_bgm(
             getattr(job_manager, "library_dir", None),
             preferred_id=preferred_music if isinstance(preferred_music, str) else None,
+            workspace_dir=ws_dir,
+            record_usage=True,
         )
         if track and track.path.is_file():
             # Chép file BGM đầu vào thư mục project nếu có, giữ nguyên credit
@@ -1388,11 +1390,20 @@ def _step_render(
             "Gợi ý: Trên Threads cuộn và bấm Xem thêm bình luận trước khi copy cả trang."
         )
 
+    publish_kit_data: dict[str, Any] | None = None
+    kit_json = res.job_dir / "publish_kit.json"
+    if kit_json.is_file():
+        try:
+            publish_kit_data = json.loads(kit_json.read_text(encoding="utf-8"))
+        except Exception:
+            publish_kit_data = None
+
     output = {
         "video": _safe_rel(job_manager.storage, res.video),
         "cover": _safe_rel(job_manager.storage, res.cover),
         "youtube_cover": _safe_rel(job_manager.storage, res.youtube_cover),
         "publish": _safe_rel(job_manager.storage, res.publish),
+        "publish_kit": publish_kit_data,
         "log": _safe_rel(job_manager.storage, res.log),
         "duration": duration_rounded,
         "fps": res.fps,

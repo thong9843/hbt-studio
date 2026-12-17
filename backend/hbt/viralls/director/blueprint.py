@@ -238,11 +238,11 @@ def fold_plain_vi(text: str) -> str:
 
 
 def resolve_viralls_director_model(requested: str | None = None) -> list[str]:
-    """Trả về chuỗi model Director (3.6 -> 3.5 -> 3.1, cấm hạ về Gemini 2.x)."""
+    """Trả về chuỗi model Director (`3.5 -> 3.1`; ánh xạ `3.6-flash` lỗi, cấm 2.x)."""
     clean = str(requested or "").strip()
     while clean.startswith("models/"):
         clean = clean[len("models/") :].strip()
-    if clean not in VIRALLS_DIRECTOR_MODELS:
+    if clean == "gemini-3.6-flash" or clean not in VIRALLS_DIRECTOR_MODELS:
         clean = DEFAULT_VIRALLS_DIRECTOR_MODEL
     return list(VIRALLS_DIRECTOR_MODELS[VIRALLS_DIRECTOR_MODELS.index(clean) :])
 
@@ -423,15 +423,25 @@ def parse_story_blueprint(
         if mode_raw in ("plot_twist_misdirect", "truth_decode")
         else fallback_mode
     )
+
+    def _is_meaningful_fact(text: str) -> bool:
+        cleaned = " ".join(str(text or "").split()).strip()
+        if len(cleaned) < 8:
+            return False
+        if re.fullmatch(r"(?:f(?:act)?[\s_-]*\d+|id[\s_-]*\d+)", cleaned, flags=re.I):
+            return False
+        return len(re.findall(r"[A-Za-zÀ-ỹ0-9]{2,}", cleaned)) >= 2
+
     facts: list[VerifiedFact] = []
     for i, row in enumerate(raw_obj.get("verified_facts") or ()):
         if isinstance(row, VerifiedFact):
-            facts.append(row)
+            if _is_meaningful_fact(row.fact):
+                facts.append(row)
         elif isinstance(row, dict):
             ftext = (
                 row.get("fact") or row.get("claim") or row.get("statement") or row.get("text") or ""
             )
-            if str(ftext).strip():
+            if _is_meaningful_fact(str(ftext)):
                 ev = row.get("source_evidence") or row.get("evidence") or ""
                 facts.append(
                     VerifiedFact(
@@ -440,7 +450,7 @@ def parse_story_blueprint(
                         source_evidence=" ".join(str(ev).split()).strip(),
                     )
                 )
-        elif isinstance(row, str) and row.strip():
+        elif isinstance(row, str) and _is_meaningful_fact(row):
             facts.append(VerifiedFact(id=f"F{i + 1}", fact=" ".join(row.split()).strip()))
     bp = StoryBlueprint(
         narrative_mode=mode,

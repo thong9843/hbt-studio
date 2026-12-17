@@ -6,7 +6,12 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
-from hbt.postv.voice import DEFAULT_NARRATOR, SynthItem, VieNeuProvider, VoiceProvider
+from hbt.shared.tts import (
+    DEFAULT_NARRATOR,
+    SynthItem,
+    VieNeuProvider,
+    VoiceProvider,
+)
 
 logger = logging.getLogger(__name__)
 

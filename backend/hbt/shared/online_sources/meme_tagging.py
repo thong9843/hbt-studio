@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
-import os
 import re
 import unicodedata
 from pathlib import Path
 from typing import Any
 
-from hbt.pipeline.ffutil import media_duration
+from hbt.shared.ffmpeg_utils import media_duration
+from hbt.shared.media_library import load_media_index, save_media_index
 
 # Bộ từ khóa ánh xạ tag chuẩn hóa -> (từ khóa tiếng Anh/Việt, mô tả chủ đề mặc định)
 TAG_RULES: list[tuple[str, tuple[str, ...], str]] = [
@@ -127,22 +126,11 @@ def auto_tag_meme(
 
 
 def load_memes_index(memes_dir: Path) -> list[dict[str, Any]]:
-    idx_path = memes_dir / "index.json"
-    if not idx_path.is_file():
-        return []
-    try:
-        data = json.loads(idx_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    return load_media_index(memes_dir, kind="meme")
 
 
 def save_memes_index(memes_dir: Path, items: list[dict[str, Any]]) -> None:
-    memes_dir.mkdir(parents=True, exist_ok=True)
-    idx_path = memes_dir / "index.json"
-    tmp = idx_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, idx_path)
+    save_media_index(memes_dir, items, kind="meme")
 
 
 def batch_auto_tag_memes(memes_dir: Path, *, use_gemini: bool = False) -> dict[str, Any]:

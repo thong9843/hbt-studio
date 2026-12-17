@@ -33,13 +33,13 @@ from hbt.chatting.store import (
     save_job,
     save_source,
 )
-from hbt.postv.voice import VoiceProvider
 from hbt.shared.online_sources.reference_images import (
     WIKIMEDIA_USER_AGENT,
     search_pixabay_images,
     search_wikimedia_images,
 )
 from hbt.shared.online_sources.stickers_online import DEFAULT_HEADERS, search_giphy_stickers
+from hbt.shared.tts import VoiceProvider
 
 logger = logging.getLogger(__name__)
 

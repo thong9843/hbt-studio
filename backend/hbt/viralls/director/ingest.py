@@ -7,7 +7,6 @@ import importlib.util
 import json
 import logging
 import math
-import os
 import re
 import shutil
 import subprocess
@@ -21,11 +20,11 @@ import httpx
 import numpy as np
 
 from hbt.config import load_settings
-from hbt.pipeline.ffutil import ffmpeg_exe
 from hbt.pipeline.whisper import WhisperConfig, WhisperFailed, is_installed, run_whisper
 from hbt.shared.ffmpeg_utils import (
     FFMPEG_RESOURCE_CLAMP,
     WINDOWS_LOW_PRIO_FLAGS,
+    ffmpeg_exe,
     probe_media_info,
     run_ffmpeg_low_prio,
 )
@@ -44,6 +43,8 @@ from hbt.viralls.models import (
 from hbt.viralls.storage import cleanup_source_cache
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ENABLE_WHISPER_TRANSCRIPT: bool = True
 
 YTDLP_FORMAT_H264_1080P = (
     "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/"
@@ -1525,7 +1526,7 @@ def ingest_source(
     use_wh = (
         enable_whisper_transcript
         if enable_whisper_transcript is not None
-        else (not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+        else DEFAULT_ENABLE_WHISPER_TRANSCRIPT
     )
     if (not entries or len(transcript.strip()) < 40) and use_wh and source_path.is_file():
         wt = extract_source_transcript_whisper(source_path)

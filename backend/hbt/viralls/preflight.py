@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import math
-import subprocess
 import time
 from pathlib import Path
 from typing import Literal
@@ -12,8 +11,7 @@ from typing import Literal
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
-from hbt.pipeline.ffutil import ffmpeg_exe
-from hbt.shared.ffmpeg_utils import WINDOWS_LOW_PRIO_FLAGS, probe_media_info
+from hbt.shared.ffmpeg_utils import extract_frame_rgb, probe_media_info
 from hbt.shared.pillow_utils import load_cached_font
 from hbt.viralls.compositor.backdrop_baker import (
     CHAMPAGNE_GOLD_HEX,
@@ -45,39 +43,17 @@ class PreflightReport(BaseModel):
 
 
 def _sample_frame_rgb(source_path: Path, t_sec: float, tile_w: int, tile_h: int) -> Image.Image:
-    cmd = [
-        ffmpeg_exe(),
-        "-hide_banner",
-        "-v",
-        "error",
-        "-threads",
-        "1",
-        "-ss",
-        f"{max(0.0, float(t_sec)):.3f}",
-        "-i",
-        str(source_path),
-        "-frames:v",
-        "1",
-        "-vf",
-        (
-            f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease:flags=bilinear,"
-            f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=0x0B0D12"
-        ),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-",
-    ]
-    exp = tile_w * tile_h * 3
-    try:
-        pr = subprocess.run(
-            cmd, capture_output=True, timeout=5.0, creationflags=WINDOWS_LOW_PRIO_FLAGS, check=False
-        )
-        if pr.returncode == 0 and len(pr.stdout) >= exp:
-            return Image.frombytes("RGB", (tile_w, tile_h), pr.stdout[:exp])
-    except Exception:
-        pass
+    arr = extract_frame_rgb(
+        source_path,
+        t_sec,
+        width=tile_w,
+        height=tile_h,
+        scale_mode="pad",
+        flags="bilinear",
+        timeout=5.0,
+    )
+    if arr is not None:
+        return Image.fromarray(arr, mode="RGB")
     return Image.new("RGB", (tile_w, tile_h), (18, 22, 30))
 
 
