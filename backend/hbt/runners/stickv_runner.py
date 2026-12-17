@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -140,8 +141,14 @@ def run_stickv_render(manager: JobManager, job: Job) -> None:
             last_render["youtube_cover_url"] = yt_cover_url
         if pub_url:
             last_render["publish_url"] = pub_url
-        if res.get("lufs") is not None:
-            last_render["lufs"] = res["lufs"]
+        raw_lufs = res.get("lufs")
+        safe_lufs = (
+            round(float(raw_lufs), 2)
+            if isinstance(raw_lufs, (int, float)) and math.isfinite(float(raw_lufs))
+            else None
+        )
+        if safe_lufs is not None:
+            last_render["lufs"] = safe_lufs
         if res.get("aligner"):
             last_render["aligner"] = res["aligner"]
 
@@ -171,7 +178,7 @@ def run_stickv_render(manager: JobManager, job: Job) -> None:
                 "cover": cover_url,
                 "youtube_cover": yt_cover_url,
                 "publish": pub_url,
-                "lufs": res.get("lufs"),
+                "lufs": safe_lufs,
                 "aligner": res.get("aligner"),
             },
         )

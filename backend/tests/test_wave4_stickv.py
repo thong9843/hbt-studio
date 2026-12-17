@@ -464,6 +464,42 @@ def test_stickv_packaging_final_vs_preview_and_custom_cover_and_16_9(
         assert meta["aligner"] == "whisper"
         assert "publish_kit" in meta
 
+    # Silent track trả input_i=-inf -> phải được chuẩn hóa thành None (hợp lệ JSON allow_nan=False)
+    with (
+        patch("hbt.stickv.render.synth_stickv_beats_audio", side_effect=fake_synth),
+        patch(
+            "hbt.stickv.render.mix_stickv_audio",
+            side_effect=lambda *, out_wav, lufs_out=None, **_k: (
+                _write_silent_wav(out_wav, sr=48000, duration_s=1.5),
+                lufs_out.__setitem__("lufs", None) if lufs_out is not None else None,
+                out_wav,
+            )[-1],
+        ),
+        patch(
+            "hbt.stickv.render.align_stickv_master_karaoke",
+            return_value=({0: [("Sự", 0.2, 0.5)]}, {"method": "rms20_vn"}),
+        ),
+        patch("hbt.stickv.render._stream_chunk_frames_to_ffmpeg", side_effect=fake_stream_chunk),
+        patch("hbt.stickv.render._resolve_beat_visual_image", return_value=(None, "iconify")),
+        patch("hbt.stickv.render.run_ffmpeg", side_effect=fake_ff),
+        patch("hbt.stickv.render.media_duration", return_value=1.5),
+        patch("hbt.stickv.render.measure_audio_duration", return_value=1.5),
+        patch("hbt.stickv.render.measure_loudness_lufs", return_value={"input_i": float("-inf")}),
+    ):
+        res_silent = render_stickv(
+            proj,
+            pdir,
+            library_dir=lib,
+            assets_dir=assets,
+            brand_dir=brand,
+            preview=False,
+        )
+        assert res_silent["lufs"] is None
+        silent_meta_raw = (pdir / "renders" / "meta.json").read_text(encoding="utf-8")
+        silent_meta = json.loads(silent_meta_raw)
+        assert silent_meta["lufs"] is None
+        json.dumps(silent_meta, allow_nan=False)
+
 
 def test_stickv_api_publish_kit_and_thumbnail_pro_endpoints(tmp_path: Path, monkeypatch) -> None:
     """API /api/stickv/{slug}/publish-kit và thumbnail-pro (3 preset + renders static)."""

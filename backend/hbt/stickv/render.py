@@ -2114,7 +2114,13 @@ def render_stickv(
             round(len(unique_hashes or unique_paths) / n_logged, 4) if n_logged else 1.0
         )
 
-        final_lufs = mix_lufs_box.get("lufs")
+        def _finite_lufs(val: Any) -> float | None:
+            if not isinstance(val, (int, float)):
+                return None
+            f_val = float(val)
+            return round(f_val, 2) if math.isfinite(f_val) else None
+
+        final_lufs = _finite_lufs(mix_lufs_box.get("lufs"))
         aligner_name = str((align_meta or {}).get("method") or "rms20_vn")
         cover_9x16_name: str | None = None
         youtube_3x2_name: str | None = None
@@ -2128,7 +2134,9 @@ def render_stickv(
             emit(95.0, "Đang đóng gói Publish Kit Pro & Ảnh bìa High-CTR...")
             measured_final = measure_loudness_lufs(out_mp4)
             if measured_final is not None:
-                final_lufs = round(float(measured_final["input_i"]), 2)
+                parsed_lufs = _finite_lufs(measured_final.get("input_i"))
+                if parsed_lufs is not None:
+                    final_lufs = parsed_lufs
             try:
                 from hbt.stickv.packaging import (
                     build_stickv_publish_kit,
