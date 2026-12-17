@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import random
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from hbt.library import MusicLibrary
@@ -23,6 +26,41 @@ if TYPE_CHECKING:
     from hbt.jobs import Job, JobManager
 
 log = logging.getLogger(__name__)
+
+
+def mirror_postv_render_to_workspace(
+    workspace_dir: Path, project_dir: Path, result: Any, job_id: str
+) -> Any:
+    """Đồng bộ thư mục render PostV vào `projects/<slug>/renders/<job_id>/` khi nó nằm ngoài
+    `workspace` để `storage.rel()` và `/api/files/projects/...` phục vụ ổn định."""
+    raw_job_dir = getattr(result, "job_dir", None)
+    if raw_job_dir is None:
+        return result
+    job_dir = Path(raw_job_dir).resolve()
+    ws = Path(workspace_dir).resolve()
+    if job_dir.is_relative_to(ws) or not job_dir.is_dir():
+        return result
+
+    dest_dir = (Path(project_dir).resolve() / "renders" / job_id).resolve()
+    shutil.copytree(job_dir, dest_dir, dirs_exist_ok=True)
+    updates: dict[str, Any] = {"job_dir": dest_dir}
+    for field in (
+        "video",
+        "publish",
+        "log",
+        "srt",
+        "cover",
+        "youtube_cover",
+        "trimmed_tail",
+    ):
+        val = getattr(result, field, None)
+        if isinstance(val, (Path, str)) and str(val):
+            resolved = Path(val).resolve()
+            if resolved.is_relative_to(job_dir):
+                updates[field] = dest_dir / resolved.relative_to(job_dir)
+    if dataclasses.is_dataclass(result):
+        return dataclasses.replace(result, **updates)
+    return SimpleNamespace(**(vars(result) | updates))
 
 
 def run_postv_auto(manager: JobManager, job: Job) -> None:
@@ -136,6 +174,9 @@ def run_postv_auto(manager: JobManager, job: Job) -> None:
                 ),
                 cancel_token=job.token,
                 censor_words=words,
+            )
+            render_res = mirror_postv_render_to_workspace(
+                manager.storage.workspace_dir, pdir, render_res, job.id
             )
 
             rel = manager.storage.rel

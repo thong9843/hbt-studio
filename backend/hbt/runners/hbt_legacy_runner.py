@@ -13,6 +13,7 @@ from hbt.pipeline.audio import TailTrimNeedsConfirmation
 from hbt.pipeline.cancel import RenderCancelled
 from hbt.pipeline.render import RenderOptions
 from hbt.postv.voice import VoiceError, build_plan, synthesize_plan
+from hbt.runners.postv_runner import mirror_postv_render_to_workspace
 
 if TYPE_CHECKING:
     from hbt.jobs import Job, JobManager
@@ -49,7 +50,8 @@ def run_legacy_render(manager: JobManager, job: Job) -> None:
     )
     timing_before = _timing_mtime(folder)
     try:
-        if manager.storage.kind_of(job.slug) == "postv":
+        is_postv = manager.storage.kind_of(job.slug) == "postv"
+        if is_postv:
             words = manager.postv_words.load() if manager.postv_words is not None else None
             result = manager._render_postv(
                 folder,
@@ -58,17 +60,12 @@ def run_legacy_render(manager: JobManager, job: Job) -> None:
                 cancel_token=job.token,
                 censor_words=words,
             )
+            result = mirror_postv_render_to_workspace(
+                manager.storage.workspace_dir, folder, result, job.id
+            )
         else:
             result = manager._render(folder, opts, progress=job._progress, cancel_token=job.token)
-    except RenderCancelled:
-        job._finish(CANCELLED)
-    except TailTrimNeedsConfirmation as e:
-        cut = manager.storage.rel(e.cut_file) if e.cut_file else None
-        job._finish(FAILED, error=str(e), needs_confirmation=True, cut_audio=cut)
-    except BaseException as e:  # noqa: BLE001
-        log.exception("Lỗi job dựng '%s': %s", job.slug, e)
-        job._finish(FAILED, error=str(e) or e.__class__.__name__)
-    else:
+
         rel = manager.storage.rel
         output = {
             "video": rel(result.video),
@@ -94,7 +91,7 @@ def run_legacy_render(manager: JobManager, job: Job) -> None:
         }
         align_cached = timing_before is not None and timing_before == _timing_mtime(folder)
         write_run_stats(result.job_dir, result.seconds, align_cached)
-        eng = "postv" if manager.storage.kind_of(job.slug) == "postv" else "core"
+        eng = "postv" if is_postv else "core"
         try:
             proj_title = manager.storage.load_any(job.slug).title
         except Exception:  # noqa: BLE001
@@ -109,6 +106,14 @@ def run_legacy_render(manager: JobManager, job: Job) -> None:
             publish_path=result.publish,
         )
         job._finish(DONE, output=output)
+    except RenderCancelled:
+        job._finish(CANCELLED)
+    except TailTrimNeedsConfirmation as e:
+        cut = manager.storage.rel(e.cut_file) if e.cut_file else None
+        job._finish(FAILED, error=str(e), needs_confirmation=True, cut_audio=cut)
+    except BaseException as e:  # noqa: BLE001
+        log.exception("Lỗi job dựng '%s': %s", job.slug, e)
+        job._finish(FAILED, error=str(e) or e.__class__.__name__)
 
 
 def run_postv_voice(manager: JobManager, job: Job) -> None:
