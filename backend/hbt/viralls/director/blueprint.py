@@ -237,6 +237,142 @@ def fold_plain_vi(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
 
 
+DETAIL_VISUAL_FOCUSES: frozenset[str] = frozenset(
+    {"interior_detail", "mechanical_detail", "cargo_space"}
+)
+
+_VISUAL_FOCUS_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "interior_detail",
+        (
+            "phanh tay",
+            "phanh chan",
+            "dap chan",
+            "vo lang",
+            "bang dong ho",
+            "dong ho",
+            "man hinh",
+            "tap lo",
+            "be trung tam",
+            "can so",
+            "noi that",
+            "hang ghe",
+            "ghe sau",
+            "dieu hoa",
+            "nut bam",
+            "dashboard",
+            "steering",
+            "handbrake",
+            "parking brake",
+            "interior",
+            "cockpit",
+            "gauge",
+            "infotainment",
+        ),
+    ),
+    (
+        "mechanical_detail",
+        (
+            "khoang may",
+            "dong co",
+            "hop so",
+            "cvt",
+            "direct shift",
+            "hybrid",
+            "turbo",
+            "khung gam",
+            "he thong treo",
+            "giam xoc",
+            "phanh dia",
+            "may xang",
+            "may dau",
+            "engine",
+            "transmission",
+            "suspension",
+            "chassis",
+            "underhood",
+            "powertrain",
+        ),
+    ),
+    (
+        "cargo_space",
+        (
+            "cop xe",
+            "cop sau",
+            "khoang hanh ly",
+            "gap ghe",
+            "cho do",
+            "do dac",
+            "trunk",
+            "cargo",
+            "boot space",
+            "luggage",
+        ),
+    ),
+    (
+        "exterior_action",
+        (
+            "ngoai that",
+            "form",
+            "kieu dang",
+            "mat ca lang",
+            "den pha",
+            "den hau",
+            "mam xe",
+            "la zang",
+            "lan banh",
+            "chay thu",
+            "tang toc",
+            "bam duong",
+            "vao cua",
+            "exterior",
+            "headlight",
+            "wheel",
+            "driving",
+        ),
+    ),
+)
+
+_EXPLICIT_ERA_YEAR_RE = re.compile(r"\b(20(?:0[7-9]|[12]\d))\b")
+_AGE_YEARS_RE = re.compile(r"(?:(\d{1,2})\s*nam\s*tuoi|(?:sau|duoc|hon)\s*(\d{1,2})\s*nam)")
+
+
+def infer_visual_focus(text: str, *, is_talking_head_cabin: bool = False) -> str:
+    """Phân loại nhẹ trọng tâm góc quay (`interior_detail`/`mechanical_detail`...) từ text."""
+    folded = f" {fold_plain_vi(text)} "
+    best_focus = "general"
+    best_hits = 0
+    for focus, keywords in _VISUAL_FOCUS_RULES:
+        hits = sum(1 for kw in keywords if f" {kw} " in folded)
+        if hits > best_hits:
+            best_hits = hits
+            best_focus = focus
+    if best_hits > 0:
+        return best_focus
+    if is_talking_head_cabin:
+        return "talking_head_cabin"
+    return "general"
+
+
+def extract_era_year_hint(*texts: str, reference_year: int = 2025) -> int | None:
+    """Suy ra năm đời sản phẩm mục tiêu từ tên thực thể hoặc tuổi xe (vd `10 năm tuổi` -> 2015)."""
+    for txt in texts:
+        m = _EXPLICIT_ERA_YEAR_RE.search(txt or "")
+        if m:
+            yr = int(m.group(1))
+            if 2007 <= yr <= reference_year + 2:
+                return yr
+    for txt in texts:
+        folded = fold_plain_vi(txt or "")
+        m_age = _AGE_YEARS_RE.search(folded)
+        if m_age:
+            raw_age = m_age.group(1) or m_age.group(2)
+            age = int(raw_age)
+            if 1 <= age <= 25:
+                return reference_year - age
+    return None
+
+
 def resolve_viralls_director_model(requested: str | None = None) -> list[str]:
     """Trả về chuỗi model Director (`3.5 -> 3.1`; ánh xạ `3.6-flash` lỗi, cấm 2.x)."""
     clean = str(requested or "").strip()

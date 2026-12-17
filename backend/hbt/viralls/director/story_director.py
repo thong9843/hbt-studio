@@ -34,9 +34,12 @@ from hbt.shared.pillow_utils import load_cached_font
 from hbt.shared.tts_pronunciation import analyze_pronunciation, strip_voice_noise
 from hbt.viralls.contracts import StoryBeatSpec, StoryPlan
 from hbt.viralls.director.blueprint import (
+    SLOT_ORDER,
     compute_density_capped_preset,
+    extract_era_year_hint,
     filter_chapter_transcript,
     infer_slot_type,
+    infer_visual_focus,
     parse_story_blueprint,
     resolve_viralls_director_model,
     should_lock_source_video_only,
@@ -68,6 +71,7 @@ from hbt.viralls.models import (
     VirallsScriptResult,
     VisualSource,
     default_narrative_mode_for_tone,
+    normalize_visual_focus,
     pacing_budget_for_beats,
 )
 
@@ -622,7 +626,8 @@ def draft_spoken_narrative(
         "2) Thân bài (2–3 câu): Chỉ chọn 1–2 bằng chứng đắt giá nhất có cầu nối cảm xúc tự nhiên "
         "(CẤM liệt kê > 3 thông số kỹ thuật rời rạc kiểu đọc brochure!).\n"
         "3) Cú lật / Mặt trái (1–2 câu): Chỉ rõ cái giá phải trả hoặc góc ít người để ý.\n"
-        "4) Chốt hạ (1 câu): Kết luận dứt khoát AI NÊN CHỌN và AI NÊN CÂN NHẮC/TRÁNH "
+        "4) Chốt hạ (1 câu thật gọn 9–14 từ, TUYỆT ĐỐI <= 16 từ): "
+        "Kết luận dứt khoát AI NÊN CHỌN và AI NÊN CÂN NHẮC/TRÁNH "
         "(CẤM sáo ngữ rỗng như 'bóc trần sự thật', 'cú ngã đau đớn', 'bài học đắt giá')."
     )
     return _post_gemini_text_with_fallback(
@@ -672,7 +677,8 @@ def segment_to_story_plan(
         f"2) Chia {cfg['min_beats']}–{cfg['max_beats']} beats (tối thiểu 5 beats), tuần tự 5 ô: "
         "`hook_bait` == 1 -> `setup_misdirect` >= 1 -> `tension_clue` >= 1 -> "
         "`twist_reveal` >= 1 -> `closing_payoff` == 1.\n"
-        "3) `closing_payoff.voice` <= 16 từ, chốt rõ ai nên chọn / tránh; "
+        "3) Ô 5 `closing_payoff.voice` ngắn gọn 9–14 từ (TUYỆT ĐỐI <= 16 từ), "
+        "chốt rõ ai nên chọn / tránh; "
         "`tension_clue` và `twist_reveal` gắn `fact_ids` thật.\n"
         f"4) Mọi `broll_entity_en` và `broll_query` dùng ảnh tư liệu PHẢI chứa `{subject}` "
         "(cấm query chung chung như 'car gauge', 'old car').\n"
@@ -746,7 +752,14 @@ def _maybe_insert_pause_listen_quote(
         if b.src_start <= qs + 0.05:
             insert_at = i + 1
     prev_slot = beats[insert_at - 1].slot_type or "tension_clue"
+    next_slot = beats[insert_at].slot_type if insert_at < len(beats) else "closing_payoff"
     quote_slot = "setup_misdirect" if prev_slot == "hook_bait" else prev_slot
+    if (
+        next_slot in SLOT_ORDER
+        and quote_slot in SLOT_ORDER
+        and SLOT_ORDER[quote_slot] > SLOT_ORDER[next_slot]
+    ):
+        quote_slot = next_slot  # type: ignore[assignment]
     quote_beat = VirallsBeat(
         id="b_quote",
         beat_role="evidence",
@@ -831,9 +844,12 @@ def _pass2_cast_visuals_to_beats(
         + "Trả JSON gồm `banned_shot_ids`, `talking_head_cabin_ids`, "
         "`burned_in_text_banned_ids`, `off_topic_meme_banned_ids`, "
         "`off_topic_brand_banned_ids`, `spoiler_shot_ids`, "
+        '`shot_visual_focus` (map tùy chọn `{"S06":"interior_detail"}`: '
+        "`interior_detail|mechanical_detail|cargo_space|exterior_action|"
+        "talking_head_cabin|general`), "
         "`hero_beat_id`, `beats` "
         "(id, visual_source, shot_ids, src_start, src_end, broll_entity_en, broll_query, "
-        "visual_match, orig_audio_mode, evidence_mode, impact_fx, focus_shot_id, "
+        "visual_match, visual_focus, orig_audio_mode, evidence_mode, impact_fx, focus_shot_id, "
         "focus_subject, focus_xy [0.0..1.0, 0.0..1.0] quanh chủ thể, mặc định [0.5, 0.5])."
     )
     parts: list[dict[str, Any]] = [{"text": prompt}]
@@ -1028,6 +1044,13 @@ def _build_beats_from_merged(
             except Exception:
                 fx_pt = (0.5, 0.5)
 
+        raw_vf = normalize_visual_focus(rb.get("visual_focus"))
+        v_intent = str(rb.get("visual_intent") or "")
+        v_voice = _clean_text(str(rb.get("voice") or ""), 280)
+        eff_vf = normalize_visual_focus(
+            raw_vf if raw_vf != "general" else infer_visual_focus(f"{v_voice} {v_intent}")
+        )
+
         out.append(
             VirallsBeat(
                 id=bid,
@@ -1035,7 +1058,7 @@ def _build_beats_from_merged(
                 intensity=inten,
                 src_start=round(st, 3),
                 src_end=round(en, 3),
-                voice=_clean_text(str(rb.get("voice") or ""), 280),
+                voice=v_voice,
                 orig_audio_mode=orig_m,
                 impact_fx=fx,
                 impact_offset_ratio=max(
@@ -1050,13 +1073,37 @@ def _build_beats_from_merged(
                 visual_match=str(rb.get("visual_match") or ""),
                 evidence_mode=ev_m,
                 visual_source=v_src,
-                visual_intent=str(rb.get("visual_intent") or ""),
+                visual_intent=v_intent,
+                visual_focus=eff_vf,
                 slot_type=sl,
                 fact_ids=[str(f) for f in (rb.get("fact_ids") or ()) if str(f).strip()],
                 broll_entity_en=b_entity,
                 broll_query=b_query,
             )
         )
+    if len(out) >= 3:
+        # Giữ thứ tự 5 ô đơn điệu không giảm (`hook_bait <= ... <= closing_payoff`)
+        out[0] = out[0].model_copy(update={"slot_type": "hook_bait"})
+        out[-1] = out[-1].model_copy(update={"slot_type": "closing_payoff"})
+        max_rank = SLOT_ORDER["setup_misdirect"]
+        for i in range(1, len(out) - 1):
+            cur_sl = out[i].slot_type or "tension_clue"
+            cur_rank = SLOT_ORDER.get(cur_sl, 2)
+            if cur_rank < max_rank:
+                # Tiến tối thiểu tới mức trước đó (trần là twist_reveal cho beat giữa)
+                clamped_sl = next(
+                    (k for k, r in SLOT_ORDER.items() if r == min(max_rank, 3)),
+                    "tension_clue",
+                )
+                out[i] = out[i].model_copy(update={"slot_type": clamped_sl})
+            elif cur_sl == "closing_payoff":
+                out[i] = out[i].model_copy(update={"slot_type": "twist_reveal"})
+                max_rank = max(max_rank, SLOT_ORDER["twist_reveal"])
+            elif cur_sl == "hook_bait":
+                out[i] = out[i].model_copy(update={"slot_type": "setup_misdirect"})
+                max_rank = max(max_rank, SLOT_ORDER["setup_misdirect"])
+            else:
+                max_rank = max(max_rank, cur_rank)
     hero_id = next(
         (b.id for b in out if b.impact_fx in STRONG_IMPACT_FX),
         out[min(len(out) - 1, max(0, len(out) // 2))].id if out else "b01",
@@ -1316,12 +1363,28 @@ def generate_viralls_script(
     base_ban = _upper_ids(p2.get("banned_shot_ids"))
     talking_head_ids = _upper_ids(p2.get("talking_head_cabin_ids"))
     talking_head_set = set(talking_head_ids)
-    if talking_head_set and shots:
+    raw_shot_focus = p2.get("shot_visual_focus")
+    shot_focus_map: dict[str, str] = {}
+    if isinstance(raw_shot_focus, dict):
+        for k, v in raw_shot_focus.items():
+            nf = normalize_visual_focus(v)
+            if str(k).strip() and nf != "general":
+                shot_focus_map[str(k).strip().upper()] = nf
+    if shots:
         shots = [
             s.model_copy(
                 update={
                     "is_talking_head_cabin": s.is_talking_head_cabin
-                    or (s.shot_id.upper() in talking_head_set)
+                    or (s.shot_id.upper() in talking_head_set),
+                    "visual_focus": normalize_visual_focus(
+                        shot_focus_map.get(s.shot_id.upper())
+                        or infer_visual_focus(
+                            s.source_transcript,
+                            is_talking_head_cabin=(
+                                s.is_talking_head_cabin or (s.shot_id.upper() in talking_head_set)
+                            ),
+                        )
+                    ),
                 }
             )
             for s in shots
@@ -1454,6 +1517,11 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
                 sfx_query=b.sfx_query,
                 orig_audio_mode=b.orig_audio_mode,
                 evidence_mode=b.evidence_mode,
+                visual_focus=(
+                    b.visual_focus
+                    if b.visual_focus != "general"
+                    else infer_visual_focus(f"{b.voice} {b.visual_intent}")
+                ),
             )
         )
     story_txt = " ".join(
@@ -1494,6 +1562,13 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
         )
         or ""
     ).strip()
+    era_year_hint = extract_era_year_hint(
+        central_subject,
+        project.source.original_title,
+        project.source.story_angle,
+        project.source.topic_prompt,
+        project.source.context_notes,
+    )
     return StoryPlan(
         slug=project.slug,
         headline_text=project.style.headline_text,
@@ -1508,6 +1583,7 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
         director_model_used=project.script_meta.director_model_used or project.style.director_model,
         central_subject=central_subject,
         talking_head_cabin_shot_ids=talking_head_ids,
+        era_year_hint=era_year_hint,
     )
 
 

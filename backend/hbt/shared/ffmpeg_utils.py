@@ -712,6 +712,7 @@ def open_rawvideo_encoder_pipe(
     fps: int = 60,
     crf: int = 22,
     preset: str = "veryfast",
+    timescale: int = 15360,
 ) -> subprocess.Popen[bytes]:
     """Mở pipe FFmpeg nhận rawvideo `rgb24` qua stdin, kẹp CPU/RAM & `BELOW_NORMAL`."""
     encode_args = list(FFMPEG_ENCODE_CLAMP)
@@ -741,12 +742,16 @@ def open_rawvideo_encoder_pipe(
         "-i",
         "pipe:0",
         *encode_args,
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
         "-pix_fmt",
         "yuv420p",
         "-r",
         str(fps),
         "-video_track_timescale",
-        "60000",
+        str(int(timescale)),
         "-an",
         str(out_path),
     ]

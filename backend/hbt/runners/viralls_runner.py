@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import uuid
 from pathlib import Path
@@ -44,6 +45,7 @@ def unique_viralls_slug(ws: Path, url: str, requested_slug: str | None = None) -
 def run_viralls_create(manager: JobManager, job: Job) -> None:
     """Thực thi Topic-Discovery -> Multi-Window Ingest -> 3-Stage Director cho Viralls."""
     from hbt.jobs import CANCELLED, DONE, FAILED
+    from hbt.viralls.director.blueprint import extract_era_year_hint
     from hbt.viralls.director.ingest import discover_sources_for_topic, ingest_source
     from hbt.viralls.director.story_director import generate_viralls_script
     from hbt.viralls.media.wikimedia_filter import resolve_wikimedia_for_beats
@@ -167,12 +169,19 @@ def run_viralls_create(manager: JobManager, job: Job) -> None:
                         if script_res.story_blueprint
                         else ""
                     )
+                    era_hint = extract_era_year_hint(
+                        subj,
+                        eff_source.original_title,
+                        eff_source.story_angle,
+                        eff_source.topic_prompt,
+                    )
                     final_beats, final_wiki_credits = resolve_wikimedia_for_beats(
                         final_beats,
                         manager.library_dir,
                         source_path=ing.source_path,
                         shots=script_res.shots or eff_source.shots,
                         story_subject=subj,
+                        era_year_hint=era_hint,
                     )
                 except Exception as exc:
                     log.warning("Không tải được ảnh Wikimedia cho '%s': %s", job.slug, exc)
@@ -330,7 +339,12 @@ def run_viralls_render(manager: JobManager, job: Job) -> None:
                 "width": res.width,
                 "height": res.height,
                 "fps": res.fps,
-                "lufs": res.integrated_lufs,
+                "lufs": (
+                    round(float(res.integrated_lufs), 2)
+                    if isinstance(res.integrated_lufs, (int, float))
+                    and math.isfinite(float(res.integrated_lufs))
+                    else None
+                ),
                 "alignment_source": res.alignment_source,
                 "source_cleaned": res.source_cleaned,
                 "warnings": list(res.warnings),
