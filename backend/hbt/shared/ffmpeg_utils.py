@@ -640,13 +640,6 @@ def resolve_filter_complex_script_flag(
     return flag
 
 
-def reset_script_flag_cache() -> None:
-    """Xóa cache cờ filter_complex (dùng trong unit test)."""
-    global _CACHED_SCRIPT_FLAG
-    with _SCRIPT_FLAG_LOCK:
-        _CACHED_SCRIPT_FLAG = None
-
-
 def measure_audio_duration(audio_path: Path, fallback_us_fn=None) -> float:
     """Đo thời lượng chính xác (giây) của file audio bằng `ffprobe`, fallback sang `wave`."""
     try:

@@ -127,6 +127,8 @@ class Job:
 
     def _emit(self, kind: str, data: dict) -> None:
         with self._lock:
+            if self.status in FINISHED:
+                return
             now = time.time()
             self.last_heartbeat = now
             self.updated_at = now
@@ -134,6 +136,8 @@ class Job:
 
     def _progress(self, pct: float, step: str, message: str, **extra: Any) -> None:
         with self._lock:
+            if self.status in FINISHED:
+                return
             now = time.time()
             self.last_heartbeat = now
             self.updated_at = now
