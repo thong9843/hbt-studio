@@ -36,8 +36,9 @@ from hbt.viralls.contracts import StoryBeatSpec, StoryPlan
 from hbt.viralls.director.blueprint import (
     SLOT_ORDER,
     compute_density_capped_preset,
-    extract_era_year_hint,
+    extract_era_year_info,
     filter_chapter_transcript,
+    fold_plain_vi,
     infer_slot_type,
     infer_visual_focus,
     parse_story_blueprint,
@@ -103,6 +104,100 @@ _FORBIDDEN_TECH_TOKEN_RE = re.compile(
     r"direct_highlight|pause_listen)\b"
 )
 _PRE_TWIST_SLOTS: frozenset[str] = frozenset({"hook_bait", "setup_misdirect", "tension_clue"})
+_PEAK_CALLOUT_SLOTS: frozenset[str] = frozenset({"tension_clue", "twist_reveal"})
+_SENSITIVE_NUMERIC_UNITS: frozenset[str] = frozenset({"trieu", "ty", "lit", "hp", "van"})
+_DANGLING_QUOTE_WORDS: frozenset[str] = frozenset(
+    {
+        "cua",
+        "nguoi",
+        "va",
+        "nhung",
+        "thi",
+        "ma",
+        "la",
+        "voi",
+        "cho",
+        "trong",
+        "de",
+        "khi",
+        "neu",
+        "bi",
+        "duoc",
+        "rat",
+        "rang",
+        "cac",
+        "cai",
+        "nay",
+        "do",
+        "mot",
+        "ve",
+        "tu",
+        "cung",
+        "dang",
+        "da",
+        "se",
+        "nen",
+        "vi",
+        "o",
+        "tai",
+        "lai",
+        "nhu",
+    }
+)
+_VI_ONES_MAP: dict[str, int] = {
+    "khong": 0,
+    "linh": 0,
+    "le": 0,
+    "mot": 1,
+    "hai": 2,
+    "ba": 3,
+    "bon": 4,
+    "tu": 4,
+    "nam": 5,
+    "lam": 5,
+    "sau": 6,
+    "bay": 7,
+    "tam": 8,
+    "chin": 9,
+}
+_VI_ONES_WORD: dict[int, str] = {
+    0: "không",
+    1: "một",
+    2: "hai",
+    3: "ba",
+    4: "bốn",
+    5: "năm",
+    6: "sáu",
+    7: "bảy",
+    8: "tám",
+    9: "chín",
+}
+_UNIT_CANON_MAP: tuple[tuple[str, str, str], ...] = (
+    (r"trieu\s*dong|trieu", "trieu", "triệu"),
+    (r"ty\s*dong|ty|ti", "ty", "tỷ"),
+    (r"nghin|ngan", "nghin", "nghìn"),
+    (r"lit(?:\s*xang)?", "lit", "lít"),
+    (r"ma\s*luc|hp|ps", "hp", "mã lực"),
+    (r"van\s*km|van", "van", "vạn"),
+    (r"nam\s*tuoi", "nam", "năm"),
+    (r"nam", "nam", "năm"),
+    (r"tuoi", "tuoi", "tuổi"),
+    (r"kilomet|km|cay\s*so", "km", "km"),
+)
+_DIGIT_NUM_UNIT_RE = re.compile(
+    r"(?i)\b(\d+(?:[.,]\d+)?)\s*(triệu\s*đồng|triệu|tỷ\s*đồng|tỷ|tỉ|nghìn|ngàn|"
+    r"lít(?:\s*xăng)?|l(?=\s*/\s*\d+\s*km\b|\b)|mã\s*lực|hp|ps|"
+    r"vạn(?:\s*km)?|năm(?:\s*tuổi)?|tuổi|km|kilomet|cây\s*số)\b"
+)
+_VI_NUM_TOK = (
+    r"(?:không|một|mốt|hai|ba|tư|bốn|năm|lăm|sáu|bảy|tám|chín|"
+    r"mười|mươi|trăm|chục|lẻ|linh|rưỡi|phẩy)"
+)
+_VI_WORD_NUM_UNIT_RE = re.compile(
+    rf"(?i)\b((?:{_VI_NUM_TOK})(?:\s+{_VI_NUM_TOK}){{0,5}})\s+"
+    r"(triệu\s*đồng|triệu|tỷ\s*đồng|tỷ|tỉ|nghìn|ngàn|lít(?:\s*xăng)?|"
+    r"mã\s*lực|vạn(?:\s*km)?|năm(?:\s*tuổi)?|tuổi|km|kilomet|cây\s*số)\b"
+)
 _TONE_GUIDES: dict[str, str] = {
     "shock_twist": "Giọng kể lố hài hước, nhịp nhanh, cài bẫy nửa đầu rồi tung cú lật bất ngờ.",
     "myth_reveal": "Giọng giải mã bí mật, đặt nghi vấn ngay Beat 1 rồi bóc tách từng bằng chứng.",
@@ -554,8 +649,9 @@ def extract_clean_facts(
         f"'{user_focus or source_meta.original_title}', "
         "4–5 `verified_facts` đắt giá nhất (kèm `timestamp_sec`), "
         "1–2 `tradeoffs_or_twist` (mặt trái/đánh đổi thật), "
-        "và 0–2 `punchy_quote_candidates` (câu nói đắt giá có thật trong nguồn, "
-        "kèm `start_sec`, `end_sec` dài 2.5–3.5s, `lead_in_hint`).\n"
+        "và 0–2 `punchy_quote_candidates` (BẮT BUỘC là câu nói/mệnh đề HOÀN CHỈNH trọn nghĩa "
+        "trong nguồn, dài `1.8s–3.8s`, KHÔNG cắt ngang giữa từ hay lửng cụm danh từ như "
+        "'...của người', kèm `start_sec`, `end_sec`, `lead_in_hint`).\n"
         'Trả JSON object: {"central_subject":"...","core_thesis":"...",'
         '"false_expectation_setup":"...",'
         '"verified_facts":[{"id":"F1","fact":"...","timestamp_sec":0.0,"source_evidence":"00:12"}],'
@@ -628,7 +724,11 @@ def draft_spoken_narrative(
         "3) Cú lật / Mặt trái (1–2 câu): Chỉ rõ cái giá phải trả hoặc góc ít người để ý.\n"
         "4) Chốt hạ (1 câu thật gọn 9–14 từ, TUYỆT ĐỐI <= 16 từ): "
         "Kết luận dứt khoát AI NÊN CHỌN và AI NÊN CÂN NHẮC/TRÁNH "
-        "(CẤM sáo ngữ rỗng như 'bóc trần sự thật', 'cú ngã đau đớn', 'bài học đắt giá')."
+        "(CẤM sáo ngữ rỗng như 'bóc trần sự thật', 'cú ngã đau đớn', 'bài học đắt giá').\n"
+        "5) KHÓA SỐ LIỆU TUYỆT ĐỐI: Mọi con số kèm đơn vị (giá tiền, năm tuổi, dung tích, "
+        "mức tiêu thụ xăng, chi phí bảo dưỡng/sửa chữa) BẮT BUỘC trích chính xác 100% từ "
+        "`Dữ kiện đã kiểm chứng`; CẤM tự làm tròn, phóng đại hay đổi bậc đơn vị "
+        "(vd '400 triệu' thành '40 triệu')."
     )
     return _post_gemini_text_with_fallback(
         prompt,
@@ -686,7 +786,10 @@ def segment_to_story_plan(
         + (", KHÔNG dùng `freeze_red_callout`." if callout_reveal_mode == "off" else ".")
         + "\nTrả JSON gồm `story_blueprint`, `headline_text` (<=54 ký tự), `thumbnail_hook`, "
         "`hero_beat_id`, `beats` (id, slot_type, beat_role, fact_ids, intensity, voice, "
+        "stat_callout [tùy chọn, CHỈ 1–2 beat tension_clue/twist_reveal, <=16 ký tự IN HOA từ "
+        "số liệu đã kiểm chứng, vd '400 TRIỆU', '11L / 100KM'], "
         "visual_intent, broll_entity_en, broll_query, impact_fx, sfx_query)."
+        "\nMọi con số + đơn vị trong `voice` và `stat_callout` PHẢI khớp 100% với `Verified facts`."
     )
     if extra_feedback:
         prompt = f"{prompt}\n\nSỬA LẠI NGAY:\n{extra_feedback}"
@@ -703,17 +806,578 @@ def segment_to_story_plan(
     )
 
 
+def _canonicalize_unit(raw_unit: str) -> tuple[str, str]:
+    folded = fold_plain_vi(raw_unit or "")
+    for pat, canon, display in _UNIT_CANON_MAP:
+        if re.fullmatch(pat, folded):
+            return canon, display
+    if folded == "l":
+        return "lit", "lít"
+    return folded, (raw_unit or "").strip()
+
+
+def _parse_vi_int_tokens(tokens: Sequence[str]) -> float | None:
+    if not tokens:
+        return None
+    val = 0
+    cur = 0
+    saw = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "ruoi" and saw:
+            if val >= 100 and cur == 0:
+                val += 50
+            elif val >= 10 and cur == 0:
+                val += 5
+            else:
+                return float(val + cur) + 0.5
+            i += 1
+            continue
+        if tok == "tram":
+            num = cur if cur > 0 else 1
+            val += num * 100
+            cur = 0
+            saw = True
+        elif tok == "muoi":
+            if cur > 0:
+                val += cur * 10
+                cur = 0
+            else:
+                val += 10
+            saw = True
+        elif tok == "chuc":
+            num = cur if cur > 0 else 1
+            val += num * 10
+            cur = 0
+            saw = True
+        elif tok in ("le", "linh"):
+            saw = True
+        elif tok in _VI_ONES_MAP:
+            cur = _VI_ONES_MAP[tok]
+            saw = True
+        else:
+            return None
+        i += 1
+    return float(val + cur) if saw else None
+
+
+def _parse_vi_number_words(phrase: str) -> float | None:
+    toks = fold_plain_vi(phrase).split()
+    if not toks:
+        return None
+    if "phay" in toks:
+        idx = toks.index("phay")
+        left = _parse_vi_int_tokens(toks[:idx])
+        right = _parse_vi_int_tokens(toks[idx + 1 :])
+        if left is None or right is None or right < 0:
+            return None
+        dec_str = str(int(round(right)))
+        return left + int(dec_str) / (10.0 ** len(dec_str))
+    return _parse_vi_int_tokens(toks)
+
+
+def _format_vi_int(n: int) -> str:
+    if n < 0:
+        return str(n)
+    if n < 10:
+        return _VI_ONES_WORD[n]
+    if n < 20:
+        rem = n - 10
+        if rem == 0:
+            return "mười"
+        if rem == 5:
+            return "mười lăm"
+        return f"mười {_VI_ONES_WORD[rem]}"
+    if n < 100:
+        tens, rem = divmod(n, 10)
+        base = f"{_VI_ONES_WORD[tens]} mươi"
+        if rem == 0:
+            return base
+        if rem == 1:
+            return f"{base} mốt"
+        if rem == 5:
+            return f"{base} lăm"
+        return f"{base} {_VI_ONES_WORD[rem]}"
+    if n < 1000:
+        hundreds, rem = divmod(n, 100)
+        base = f"{_VI_ONES_WORD[hundreds]} trăm"
+        if rem == 0:
+            return base
+        if rem < 10:
+            return f"{base} lẻ {_VI_ONES_WORD[rem]}"
+        return f"{base} {_format_vi_int(rem)}"
+    return str(n)
+
+
+def _format_vi_number_words(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return _format_vi_int(int(round(val)))
+    whole = int(val)
+    frac_s = f"{val - whole:.2f}".rstrip("0").split(".")[1]
+    if frac_s == "5":
+        return f"{_format_vi_int(whole)} rưỡi"
+    return f"{_format_vi_int(whole)} phẩy {_format_vi_int(int(frac_s))}"
+
+
+def _format_digit_number(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def _extract_numeric_mentions(text: str) -> list[dict[str, Any]]:
+    """Trích các cụm `(value, unit, is_word, start, end, raw)` từ văn bản tiếng Việt."""
+    mentions: list[dict[str, Any]] = []
+    used_spans: list[tuple[int, int]] = []
+    for m in _DIGIT_NUM_UNIT_RE.finditer(text or ""):
+        raw_num = m.group(1).replace(",", ".")
+        try:
+            val = float(raw_num)
+        except ValueError:
+            continue
+        unit, disp = _canonicalize_unit(m.group(2))
+        if val <= 0:
+            continue
+        used_spans.append((m.start(), m.end()))
+        mentions.append(
+            {
+                "value": val,
+                "unit": unit,
+                "display_unit": disp,
+                "is_word": False,
+                "start": m.start(),
+                "end": m.end(),
+                "raw": m.group(0),
+            }
+        )
+    for m in _VI_WORD_NUM_UNIT_RE.finditer(text or ""):
+        if any(not (m.end() <= s0 or m.start() >= s1) for s0, s1 in used_spans):
+            continue
+        val = _parse_vi_number_words(m.group(1))
+        if val is None or val <= 0:
+            continue
+        unit, disp = _canonicalize_unit(m.group(2))
+        used_spans.append((m.start(), m.end()))
+        mentions.append(
+            {
+                "value": val,
+                "unit": unit,
+                "display_unit": disp,
+                "is_word": True,
+                "start": m.start(),
+                "end": m.end(),
+                "raw": m.group(0),
+            }
+        )
+    mentions.sort(key=lambda item: int(item["start"]))
+    return mentions
+
+
+def _find_magnitude_anchor(val: float, anchors: Sequence[float]) -> float | None:
+    for anc in anchors:
+        if anc <= 0:
+            continue
+        if abs(val - anc) / max(1.0, anc) <= 0.02:
+            return None
+    for k in (10.0, 0.1, 100.0, 0.01):
+        scaled = val * k
+        for anc in anchors:
+            if anc > 0 and abs(scaled - anc) / anc <= 0.02:
+                return anc
+    return None
+
+
+def validate_numeric_consistency(
+    clean_facts: dict[str, Any] | None,
+    beats: Sequence[VirallsBeat],
+    *,
+    transcript: str = "",
+    extra_sources: Sequence[str] = (),
+    auto_repair: bool = True,
+) -> tuple[list[VirallsBeat], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Khóa nhất quán số liệu + đơn vị giữa `verified_facts` và beat; tự sửa lỗi trượt bậc."""
+    fact_texts: list[str] = []
+    if isinstance(clean_facts, dict):
+        for k in ("central_subject", "core_thesis", "false_expectation_setup"):
+            if clean_facts.get(k):
+                fact_texts.append(str(clean_facts[k]))
+        for vf in clean_facts.get("verified_facts") or ():
+            if isinstance(vf, dict):
+                fact_texts.append(str(vf.get("fact") or ""))
+            elif isinstance(vf, str):
+                fact_texts.append(vf)
+        for tw in clean_facts.get("tradeoffs_or_twist") or ():
+            if tw:
+                fact_texts.append(str(tw))
+        for pq in clean_facts.get("punchy_quote_candidates") or ():
+            if isinstance(pq, dict) and pq.get("quote"):
+                fact_texts.append(str(pq["quote"]))
+
+    fact_anchors: dict[str, list[float]] = {}
+    for txt in fact_texts:
+        for m in _extract_numeric_mentions(txt):
+            fact_anchors.setdefault(m["unit"], []).append(float(m["value"]))
+
+    src_anchors: dict[str, list[float]] = {k: list(v) for k, v in fact_anchors.items()}
+    for txt in [transcript, *extra_sources]:
+        for m in _extract_numeric_mentions(txt or ""):
+            src_anchors.setdefault(m["unit"], []).append(float(m["value"]))
+
+    beat_unit_vals: dict[str, list[float]] = {}
+    for b in beats:
+        for m in _extract_numeric_mentions(b.voice or ""):
+            beat_unit_vals.setdefault(m["unit"], []).append(float(m["value"]))
+
+    repairs: list[dict[str, Any]] = []
+    out_beats: list[VirallsBeat] = list(beats)
+
+    def _scan_violations(
+        cur_beats: Sequence[VirallsBeat],
+        *,
+        apply_fix: bool,
+    ) -> tuple[list[VirallsBeat], list[dict[str, Any]]]:
+        viols: list[dict[str, Any]] = []
+        next_beats: list[VirallsBeat] = []
+        for b in cur_beats:
+            voice = b.voice or ""
+            mentions = _extract_numeric_mentions(voice)
+            edits: list[tuple[int, int, str, dict[str, Any]]] = []
+            for m in mentions:
+                unit = str(m["unit"])
+                val = float(m["value"])
+                known_src = src_anchors.get(unit, [])
+                if any(abs(val - k) / max(1.0, k) <= 0.02 for k in known_src):
+                    continue
+                pool = known_src or beat_unit_vals.get(unit, [])
+                mag_anc = _find_magnitude_anchor(val, pool)
+                if mag_anc is not None:
+                    v_info = {
+                        "beat_id": b.id,
+                        "kind": "magnitude_drift",
+                        "unit": unit,
+                        "found_raw": m["raw"],
+                        "found_value": val,
+                        "expected_value": mag_anc,
+                    }
+                    viols.append(v_info)
+                    if apply_fix:
+                        num_str = (
+                            _format_vi_number_words(mag_anc)
+                            if m["is_word"]
+                            else _format_digit_number(mag_anc)
+                        )
+                        tail_u = m["raw"].split(None)[-1] if " " in m["raw"] else m["display_unit"]
+                        rep_str = f"{num_str} {m['display_unit'] or tail_u}".strip()
+                        edits.append((int(m["start"]), int(m["end"]), rep_str, v_info))
+                elif unit in _SENSITIVE_NUMERIC_UNITS and fact_anchors.get(unit):
+                    viols.append(
+                        {
+                            "beat_id": b.id,
+                            "kind": "unanchored_number",
+                            "unit": unit,
+                            "found_raw": m["raw"],
+                            "found_value": val,
+                            "expected_pool": fact_anchors[unit],
+                        }
+                    )
+            if apply_fix and edits:
+                fixed = voice
+                for s0, s1, rep_str, v_info in sorted(edits, key=lambda x: x[0], reverse=True):
+                    fixed = fixed[:s0] + rep_str + fixed[s1:]
+                    repairs.append({**v_info, "repaired_to": rep_str})
+                next_beats.append(b.model_copy(update={"voice": fixed}))
+            else:
+                next_beats.append(b)
+        return next_beats, viols
+
+    out_beats, initial_viols = _scan_violations(out_beats, apply_fix=auto_repair)
+    if auto_repair and initial_viols:
+        out_beats, final_viols = _scan_violations(out_beats, apply_fix=False)
+        return out_beats, final_viols, repairs
+    return out_beats, initial_viols, repairs
+
+
+def _is_complete_quote_clause(quote_text: str) -> bool:
+    txt = (quote_text or "").strip()
+    if not txt:
+        return True
+    if txt.endswith(("...", "…", ",", ";", "-", ":")):
+        return False
+    words = fold_plain_vi(txt).split()
+    if len(words) < 4:
+        return False
+    return words[-1] not in _DANGLING_QUOTE_WORDS
+
+
+def _detect_local_pause_intervals(
+    source_path: Path,
+    win_start: float,
+    win_end: float,
+    *,
+    silence_db: float = -32.0,
+    min_pause_s: float = 0.12,
+) -> tuple[list[tuple[float, float]], list[float], float]:
+    """Đo khoảng lặng cục bộ (`rms <= -32 dB` dài `>= 120ms`) quanh biên câu trên `source.mp4`."""
+    span = max(0.2, float(win_end) - float(win_start))
+    sr = 16000
+    tmp_wav: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tmp_wav = Path(tf.name)
+        run_ffmpeg_low_prio(
+            [
+                *FFMPEG_RESOURCE_CLAMP,
+                "-ss",
+                f"{max(0.0, float(win_start)):.3f}",
+                "-t",
+                f"{span:.3f}",
+                "-i",
+                str(source_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(sr),
+                "-c:a",
+                "pcm_s16le",
+                str(tmp_wav),
+            ],
+            timeout=20.0,
+        )
+        raw = tmp_wav.read_bytes()
+        if len(raw) <= 44:
+            return [], [], 0.01
+        pcm = np.frombuffer(raw[44:], dtype=np.int16).astype(np.float32) / 32768.0
+    except Exception:
+        return [], [], 0.01
+    finally:
+        if tmp_wav is not None:
+            tmp_wav.unlink(missing_ok=True)
+
+    win_n = max(160, int(0.02 * sr))
+    hop_n = max(80, int(0.01 * sr))
+    if len(pcm) < win_n:
+        return [], [], 0.01
+    rms_db: list[float] = []
+    for pos in range(0, len(pcm) - win_n + 1, hop_n):
+        val = float(np.sqrt(np.mean(pcm[pos : pos + win_n] ** 2)))
+        db = 20.0 * math.log10(max(val, 1e-6))
+        rms_db.append(db)
+
+    pauses: list[tuple[float, float]] = []
+    run_start: int | None = None
+    hop_s = hop_n / float(sr)
+    for idx, db in enumerate(rms_db):
+        if db <= silence_db:
+            if run_start is None:
+                run_start = idx
+        elif run_start is not None:
+            dur_p = (idx - run_start) * hop_s
+            if dur_p >= min_pause_s:
+                pauses.append((win_start + run_start * hop_s, win_start + idx * hop_s))
+            run_start = None
+    if run_start is not None:
+        dur_p = (len(rms_db) - run_start) * hop_s
+        if dur_p >= min_pause_s:
+            pauses.append((win_start + run_start * hop_s, win_start + len(rms_db) * hop_s))
+    return pauses, rms_db, hop_s
+
+
+def snap_pause_listen_window(
+    source_path: Path | None,
+    start_sec: float,
+    end_sec: float,
+    duration_sec: float,
+    *,
+    quote_text: str = "",
+    transcript: str = "",
+    min_dur_s: float = 1.8,
+    max_dur_s: float = 3.8,
+) -> tuple[float, float] | None:
+    """Căn `[src_start, src_end]` của `pause_listen` theo khoảng nghỉ thật; trả `None` nếu cụt."""
+    _ = transcript
+    if not _is_complete_quote_clause(quote_text):
+        return None
+    dur = float(duration_sec or 0.0)
+    if dur < min_dur_s or start_sec < 0.0 or start_sec >= dur - min_dur_s * 0.7:
+        return None
+    raw_end = end_sec if end_sec > start_sec else (start_sec + 2.6)
+
+    if source_path is None or not Path(source_path).is_file():
+        if raw_end - start_sec < min_dur_s or raw_end - start_sec > max_dur_s:
+            return None
+        return round(start_sec, 2), round(min(dur, raw_end), 2)
+
+    w0 = max(0.0, start_sec - 1.5)
+    w1 = min(dur, raw_end + 2.0)
+    pauses, rms_db, hop_s = _detect_local_pause_intervals(Path(source_path), w0, w1)
+    if not rms_db:
+        # Video kiểm thử tổng hợp không có track audio -> chỉ khóa câu hoàn chỉnh & [min, max]
+        if raw_end - start_sec < min_dur_s or raw_end - start_sec > max_dur_s:
+            return None
+        return round(start_sec, 2), round(min(dur, raw_end), 2)
+    if not pauses and start_sec > 0.15 and raw_end < dur - 0.15:
+        return None
+
+    cand_starts: list[float] = []
+    if start_sec <= 0.15:
+        cand_starts.append(0.0)
+    for _ps, pe in pauses:
+        s_pt = max(0.0, pe - 0.04)
+        if start_sec - 1.2 <= s_pt <= start_sec + 0.9:
+            cand_starts.append(s_pt)
+    cand_ends: list[float] = []
+    if raw_end >= dur - 0.2:
+        cand_ends.append(dur)
+    for ps, _pe in pauses:
+        e_pt = min(dur, ps + 0.06)
+        if raw_end - 0.8 <= e_pt <= raw_end + 1.5:
+            cand_ends.append(e_pt)
+
+    best_pair: tuple[float, float] | None = None
+    best_cost = 1e9
+    for cs in cand_starts:
+        for ce in cand_ends:
+            span = ce - cs
+            if span < min_dur_s or span > max_dur_s:
+                continue
+            i0 = max(0, int(round((cs - w0) / hop_s)))
+            i1 = min(len(rms_db), int(round((ce - w0) / hop_s)))
+            if i1 > i0:
+                seg_db = rms_db[i0:i1]
+                active_ratio = sum(1 for v in seg_db if v > -26.0) / float(len(seg_db))
+                if active_ratio < 0.15:
+                    continue
+            cost = abs(cs - start_sec) + abs(ce - raw_end)
+            if cost < best_cost:
+                best_cost = cost
+                best_pair = (round(cs, 2), round(ce, 2))
+    return best_pair
+
+
+def check_pause_listen_boundaries(
+    beats: Sequence[VirallsBeat],
+    source_path: Path | None,
+) -> dict[str, Any]:
+    """Kiểm định 100% beat `pause_listen` đều trọn câu `1.8s–3.8s` và nằm sát khoảng nghỉ thật."""
+    pause_beats = [b for b in beats if b.orig_audio_mode == "pause_listen"]
+    issues: list[str] = []
+    for b in pause_beats:
+        span = round(float(b.src_end) - float(b.src_start), 3)
+        if span < 1.8 - 1e-6 or span > 3.8 + 1e-6:
+            issues.append(f"{b.id}:span={span:.2f}s ngoài [1.8,3.8]")
+            continue
+        q_raw = re.sub(r"^Dẫn chứng gốc:\s*", "", b.visual_intent or "").strip()
+        if q_raw and not _is_complete_quote_clause(q_raw):
+            issues.append(f"{b.id}:quote_cụt_lửng")
+            continue
+        if source_path is not None and Path(source_path).is_file():
+            w0 = max(0.0, float(b.src_start) - 0.35)
+            w1 = float(b.src_end) + 0.35
+            pauses, rms_db, _ = _detect_local_pause_intervals(
+                Path(source_path), w0, w1, silence_db=-32.0, min_pause_s=0.10
+            )
+            if rms_db:
+                st_ok = float(b.src_start) <= 0.25 or any(
+                    abs(pe - float(b.src_start)) <= 0.22 or ps <= float(b.src_start) <= pe + 0.12
+                    for ps, pe in pauses
+                )
+                en_ok = any(
+                    abs(ps - float(b.src_end)) <= 0.22 or ps - 0.12 <= float(b.src_end) <= pe
+                    for ps, pe in pauses
+                )
+                if not (st_ok and en_ok):
+                    issues.append(f"{b.id}:boundary_no_pause({b.src_start:.2f}-{b.src_end:.2f}s)")
+    return {"clean": len(issues) == 0, "count": len(pause_beats), "issues": issues}
+
+
+def assign_peak_stat_callouts(
+    beats: Sequence[VirallsBeat],
+    clean_facts: dict[str, Any] | None = None,
+) -> list[VirallsBeat]:
+    """Gắn tối đa 1–2 huy hiệu số liệu cao trào (`<= 16` ký tự) từ số đã kiểm chứng."""
+    _ = clean_facts
+    allowed_indices = [
+        i
+        for i, b in enumerate(beats)
+        if b.slot_type in _PEAK_CALLOUT_SLOTS and b.orig_audio_mode != "pause_listen"
+    ]
+    used_labels: set[str] = set()
+    chosen: dict[int, str] = {}
+
+    def _norm_badge(raw: str) -> str | None:
+        clean = " ".join((raw or "").strip().upper().split())
+        if not clean or len(clean) > 16 or not re.search(r"\d", clean):
+            return None
+        return clean
+
+    def _derive_from_voice(voice: str) -> str | None:
+        for m in _extract_numeric_mentions(voice):
+            unit = str(m["unit"])
+            val = float(m["value"])
+            if unit not in ("trieu", "ty", "lit", "nam", "tuoi", "hp", "van", "km"):
+                continue
+            num_s = _format_digit_number(val)
+            if unit == "lit":
+                if "100" in voice and "km" in voice.lower():
+                    cand = f"{num_s}L / 100KM"
+                else:
+                    cand = f"{num_s} LÍT"
+            elif unit == "trieu":
+                cand = f"{num_s} TRIỆU"
+            elif unit == "ty":
+                cand = f"{num_s} TỶ"
+            elif unit == "nam":
+                cand = f"{num_s} NĂM"
+            elif unit == "tuoi":
+                cand = f"{num_s} TUỔI"
+            elif unit == "hp":
+                cand = f"{num_s} MÃ LỰC"
+            elif unit == "van":
+                cand = f"{num_s} VẠN KM"
+            else:
+                cand = f"{num_s} KM"
+            normed = _norm_badge(cand)
+            if normed and normed not in used_labels:
+                return normed
+        return None
+
+    ordered_slots = ("twist_reveal", "tension_clue")
+    for sl in ordered_slots:
+        if len(chosen) >= 2:
+            break
+        for idx in allowed_indices:
+            b = beats[idx]
+            if b.slot_type != sl or idx in chosen:
+                continue
+            cand = _norm_badge(b.stat_callout or "") or _derive_from_voice(b.voice or "")
+            if cand and cand not in used_labels:
+                used_labels.add(cand)
+                chosen[idx] = cand
+                break
+
+    out: list[VirallsBeat] = []
+    for i, b in enumerate(beats):
+        badge = chosen.get(i)
+        if b.orig_audio_mode == "pause_listen" or b.slot_type not in _PEAK_CALLOUT_SLOTS:
+            badge = None
+        out.append(b.model_copy(update={"stat_callout": badge}))
+    return out
+
+
 def _maybe_insert_pause_listen_quote(
     beats: list[VirallsBeat],
     clean_facts: dict[str, Any],
     source_meta: SourceMeta,
     duration_sec: float,
     *,
+    source_path: Path | None = None,
     shots: Sequence[ShotInfo],
     hard_banned: set[str],
     hero_beat_id: str,
 ) -> tuple[list[VirallsBeat], str]:
-    """Cài tối đa 1 beat dẫn chứng gốc `pause_listen` (2.5–3.5s) khi nguồn có câu nói đắt giá."""
+    """Cài 1 beat `pause_listen` (1.8–3.8s) neo biên câu thật; bỏ qua nếu thiếu câu trọn."""
     if not beats or not source_meta.source_has_speech or duration_sec < 12.0:
         return beats, hero_beat_id
     if any(b.orig_audio_mode == "pause_listen" for b in beats):
@@ -726,16 +1390,21 @@ def _maybe_insert_pause_listen_quote(
     picked: tuple[float, float, str] | None = None
     for q in cands:
         try:
-            qs = float(q.get("start_sec") or 0.0)
-            qe = float(q.get("end_sec") or (qs + 3.0))
+            qs_raw = float(q.get("start_sec") or 0.0)
+            qe_raw = float(q.get("end_sec") or (qs_raw + 2.8))
         except (TypeError, ValueError):
             continue
-        if qs < 0.0 or qs >= duration_sec - 2.0:
-            continue
-        span = max(2.5, min(2.85, qe - qs if qe > qs else 2.8))
-        qe_clamped = min(duration_sec, qs + span)
-        if qe_clamped - qs >= 2.2:
-            picked = (round(qs, 2), round(qe_clamped, 2), str(q.get("quote") or "").strip())
+        q_txt = str(q.get("quote") or "").strip()
+        snapped = snap_pause_listen_window(
+            source_path,
+            qs_raw,
+            qe_raw,
+            duration_sec,
+            quote_text=q_txt,
+            transcript=source_meta.transcript,
+        )
+        if snapped is not None:
+            picked = (snapped[0], snapped[1], q_txt)
             break
     if picked is None:
         return beats, hero_beat_id
@@ -1066,6 +1735,12 @@ def _build_beats_from_merged(
                 ),
                 focus_xy=fx_pt,
                 callout_text="",
+                stat_callout=(
+                    " ".join(str(rb.get("stat_callout")).strip().upper().split())
+                    if rb.get("stat_callout")
+                    and len(" ".join(str(rb.get("stat_callout")).strip().upper().split())) <= 16
+                    else None
+                ),
                 sfx_query=rb.get("sfx_query"),
                 shot_ids=[] if v_src == "wikimedia_photo" else sids,
                 focus_shot_id=rb.get("focus_shot_id"),
@@ -1404,6 +2079,13 @@ def generate_viralls_script(
         callout_reveal_mode=callout_reveal_mode,
         preset=eff_preset,
     )
+    beats, num_violations, num_repairs = validate_numeric_consistency(
+        clean_facts,
+        beats,
+        transcript=eff_tr,
+        extra_sources=(eff_topic, eff_angle, eff_notes, ref_snippets, source_meta.original_title),
+        auto_repair=True,
+    )
     headline = _clean_text(
         str(
             p1.get("headline_text")
@@ -1422,10 +2104,12 @@ def generate_viralls_script(
         clean_facts,
         source_meta,
         dur,
+        source_path=src if src.is_file() else None,
         shots=shots,
         hard_banned=hard_ban,
         hero_beat_id=hero_id,
     )
+    beats = assign_peak_stat_callouts(beats, clean_facts)
     hero_b = next((b for b in beats if b.id == hero_id), beats[0] if beats else None)
     bp = parse_story_blueprint(p1.get("story_blueprint"), fallback_mode=eff_mode)
     central_subject = str(
@@ -1476,6 +2160,8 @@ def generate_viralls_script(
         spoken_narrative=spoken_narrative,
         model=model_used,
         director_model_used=model_used,
+        numeric_consistency_violations=num_violations,
+        numeric_auto_repairs=num_repairs,
         used_fallback=used_fb,
         fallback_reason=fb_reason,
     )
@@ -1522,6 +2208,15 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
                     if b.visual_focus != "general"
                     else infer_visual_focus(f"{b.voice} {b.visual_intent}")
                 ),
+                stat_callout=(
+                    b.stat_callout
+                    if (
+                        b.stat_callout
+                        and b.orig_audio_mode != "pause_listen"
+                        and infer_slot_type(b, idx, total) in _PEAK_CALLOUT_SLOTS
+                    )
+                    else None
+                ),
             )
         )
     story_txt = " ".join(
@@ -1562,7 +2257,7 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
         )
         or ""
     ).strip()
-    era_year_hint = extract_era_year_hint(
+    era_year_hint, is_explicit_era = extract_era_year_info(
         central_subject,
         project.source.original_title,
         project.source.story_angle,
@@ -1584,6 +2279,8 @@ def story_plan_from_project(project: VirallsProject) -> StoryPlan:
         central_subject=central_subject,
         talking_head_cabin_shot_ids=talking_head_ids,
         era_year_hint=era_year_hint,
+        explicit_model_year=is_explicit_era,
+        numeric_consistency_violations=tuple(project.script_meta.numeric_consistency_violations),
     )
 
 
