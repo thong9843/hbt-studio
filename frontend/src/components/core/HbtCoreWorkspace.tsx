@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiError } from '../../api/client';
 import { api, projectFileUrl } from '../../api/endpoints';
-import { useSafeZone } from '../SafeZoneOverlay';
+import { useSafeZone } from '../../hooks/useSafeZone';
 import { ExportPopover } from '../studio/ExportPopover';
 import { PhonePreviewStage } from '../studio/PhonePreviewStage';
 import { SceneTimelineStrip } from '../studio/SceneTimelineStrip';

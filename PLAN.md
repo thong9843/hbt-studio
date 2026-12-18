@@ -1,8 +1,8 @@
 # HBT Studio — Kế hoạch tổng thể
 
 > Web app chạy **local** sản xuất video ngắn cho kênh **Hay Biết Tuốt** (TikTok, YouTube Shorts, Facebook Reels).
-> Phiên bản kế hoạch: **v2.0 · 09/11/2026** — Kế hoạch & lộ trình duy nhất cho toàn bộ hệ thống HBT Studio.
-> Quy tắc tài liệu: **Đặc tả chỉ ở IMPLEMENT.md, kế hoạch chỉ ở PLAN.md**. File cũ lưu tại `docs/archive/`.
+> Trạng thái hiện tại: **Wave 0–5 hoàn tất · Gate 1 Housekeeping** — Chuẩn hoá đồng bộ toàn bộ **5 động cơ** (`HBT Core`, `PostV`, `Chatting`, `StickV`, `Viralls V6.2.1`).
+> Quy tắc tài liệu: **Đặc tả chỉ ở IMPLEMENT.md, bất biến kiểm thử ở `docs/REGRESSION-LEDGER.md`, kế hoạch chỉ ở PLAN.md**. Tài liệu pha cũ lưu tại `docs/archive/`.
 
 ---
 
@@ -12,15 +12,17 @@ Quy trình sản xuất nội dung video ngắn chuyển từ thủ công phân 
 - **Dạng 1 · HBT Video (GĐ1):** Video thông tin khoa học/đời sống 8 cảnh, 50fps, phụ đề karaoke Whisper chính xác, zoompan chuyển cảnh mượt mà, ducking nhạc tự động, xuất bản kèm ảnh bìa và mô tả.
 - **Dạng 2 · GĐ2 Bán tự động:** Claude chat sinh JSON nháp `hbt_draft: 1` → ComfyUI local hoặc đường tay vẽ ảnh → VieNeu-TTS đọc tiếng Việt → tự chọn nhạc theo mood.
 - **Dạng 3 · PostV (Mạng xã hội):** Video chuyển thể bài viết/bình luận ngắn (Threads/FB/Reddit) trên nền gameplay dọc 60fps, giọng đọc đa nhân vật VieNeu, thẻ Pillow bo góc, che từ nhạy cảm K-41, meme phông xanh PV7b, Quick UI 1 chạm PV9.
-- **Dạng 4 · Chatting (Tin nhắn hội thoại):** Video chat đối thoại 2–4 người kiểu Messenger/Zalo trên nền gameplay dọc 60fps, Ollama `qwen2.5:3b-instruct` viết kịch bản, sticker 10 tag cảm xúc, âm thanh pop/typing, giọng VieNeu.
+- **Dạng 4 · Chatting (Tin nhắn hội thoại):** Video chat đối thoại 2–4 người kiểu Messenger / Instagram iOS `60fps` (Smooth Scroll cache `INV-15`), Story Radar 1 chạm, In-Chat Media Bubbles, sticker cảm xúc, âm thanh pop/typing, giọng VieNeu.
+- **Dạng 5 · StickV (Người que 2D):** MC Người que 2D diễn hoạt `60fps` (`v5_a_stance_legs`, Crown Halo `!/?`), chống lặp ảnh toàn video + prompt Flux 2D sạch chữ, ảnh tư liệu Polaroid, Whisper Karaoke.
+- **Dạng 6 · Viralls (`V6.2.1`):** Kiến trúc 4 tầng 1 chiều (`director → media → audio → compositor`, `INV-20`), Dual-Mode (`topic_chat` & `guided_link`), khớp cảnh cận chi tiết + lọc niên đại Wikimedia, từ điển phiên âm mở rộng.
 
 ## 2. Nguyên tắc bất biến
 
 1. **Chạy local, dữ liệu tại máy người dùng:** Server chỉ lắng nghe tại `127.0.0.1`.
 2. **Con người duyệt ở các điểm kiểm soát:** Kịch bản → Hình ảnh/Sticker → Video xuất xưởng.
 3. **Kịch bản là nguồn chữ chuẩn:** Phụ đề/bong bóng lấy chữ từ kịch bản, Whisper/VieNeu lấy mốc thời gian.
-4. **Không làm vỡ logic đã kiểm chứng:** Vùng cấm `backend/hbt/pipeline/`, `backend/hbt/models.py`, `reference/`, `backend/hbt/api/projects.py`, `backend/hbt/postv/`.
-5. **Mã nguồn trên Git, media không lên Git:** `workspace/`, `models/`, media file đều nằm ngoài git.
+4. **Không làm vỡ logic đã kiểm chứng:** 6 vùng cấm mặc định: `backend/hbt/pipeline/`, `backend/hbt/models.py`, `reference/`, `backend/hbt/api/projects.py`, `backend/hbt/postv/`, `backend/hbt/chatting/`.
+5. **Mã nguồn trên Git, media không lên Git:** `workspace/`, `models/`, `assets/`, media file đều nằm ngoài git.
 
 ## 3. Lộ trình tổng hợp các giai đoạn (HBT · PostV · GĐ2 · Chatting · GĐ4)
 
@@ -129,5 +131,11 @@ Quy trình sản xuất nội dung video ngắn chuyển từ thủ công phân 
 | **Creator Workstation v5.0** | ☑ | **`v5.0.0`** | **Tái thiết kế Dual-Theme Daylight Studio & Midnight Aurora, Global SSE Job Dock, PhonePreviewStage 9:16, Watermark trong suốt `bottom-right`, Chatting iOS Messenger/Instagram DM phân trang Fill & Reset + meme `<5s`, Kho tài nguyên trực tuyến (Pixabay, GreenScreenMemes, Giphy, SigStick) & AI auto-tag meme (CI run 43832163147 xanh)** |
 | **StickV v6.1** | ☑ | **`v6.1.0`** | **Động cơ thứ 4 StickV (Người que 2D/2.5D Shorts 9:16 & Longform 16:9, Audio Anchoring, VieNeu-TTS batch `"Thanh Bình"`, phụ đề Karaoke, bảng minh họa co giãn, tách nền trắng tự động 4 cạnh, Video Pose `.mp4`, Voicemod Tuna Meme SFX + TTL Cache 10p, Gemini 3.1 Flash Lite + 3 chế độ đầu vào, Outro 4s `@HayBietTuot`, quét động 27+ pose)** |
 | **StickV & Studio DB v6.1.1** | ☑ | **`v6.1.1`** | **Khoảng nghỉ giọng đọc VieNeu tự nhiên (`0.10s` đầu, `0.30s` giữa câu, `0.25–0.45s` cuối beat) & khóa Karaoke/Lip-sync theo vùng nói; tự động quét & khử trùng lặp POSIX cho 4 động cơ (`core`, `postv`, `chatting`, `stickv`) vào `workspace/studio.db` (30 video thực tế, CI run 44058663169 xanh)** |
+| **Wave 0–1 · HBT Core** | ☑ | **`v1`** | **Lõi dùng chung `shared/` (`audio_mix` 48 kHz / -14 LUFS, `normalize_outro_clip` `trim_start_s=0.12`, `Publish Kit Pro`, `Thumbnail Pro`, `FreshnessMemory`, kẹp tài nguyên FFmpeg) + hợp nhất `HBT Core` lên `main`** |
+| **Wave 2 · PostV** | ☑ | **`v2`** | **Hạ đỉnh RAM `compose_postv` xuống `<= 525 MB` (`17.2x`), đồng nhất `48 kHz / -14 LUFS` & Outro sạch không nháy đen, phủ `Publish Kit Pro` + `Thumbnail Pro` (`red_spotlight 3:2`)** |
+| **Wave 3 · Chatting** | ☑ | **`v3`** | **Chuẩn hoá `48 kHz / -14 LUFS` & Outro sạch (`INV-15` `<= 381 MB RSS`, `<= 34% CPU`), phủ `Publish Kit Pro` + `Thumbnail Pro`, thêm `Story Radar` gợi ý truyện 1 chạm** |
+| **Wave 4 · StickV** | ☑ | **`v4`** | **Chống lặp ảnh toàn video (`unique_image_ratio == 1.0`), siết prompt Flux 2D sạch chữ/con dấu, đồng nhất `48 kHz` & Outro sạch, phủ `Publish Kit Pro` + `Thumbnail Pro`** |
+| **Wave 5 · Viralls `V6.2.1`** | ☑ | **`v5`** | **Khớp cảnh cận chi tiết (`visual_focus`) + lọc đúng niên đại Wikimedia (`era_year_hint`), mở rộng từ điển phiên âm VieNeu dùng chung, Outro sạch `48 kHz` & API `Publish Kit + Thumbnail Pro` đồng nhất 5 động cơ** |
+| **Gate 1 · Housekeeping** | ☑ | **`main`** | **Vá SSE post-finish & mirror PostV runner, dọn 0 lint warning/duplicate `operation_id`, loại bỏ mã chết & E2E GD2 cũ (20/20 E2E xanh), lưu trữ đặc tả cũ vào `docs/archive/`, đồng bộ ngược `GD1-HBT..GD5-Viralls`** |
 | G4 | ☐ | `v1.19.0` | ComfyUI SDXL local (chờ setup trên máy mới có GPU) |
 | GĐ4 | ☐ | — | Threads Graph API chính thức, mở rộng xuất video đa kênh |

@@ -104,7 +104,12 @@ def _resolve_beat_sample_window(
         matched = next((mb for mb in plan.beats if mb.beat_id == beat.id), None)
         if matched is not None:
             return _resolve_beat_sample_window(video_path, matched, plan, vid_dur)
-    return float(beat.src_start), float(beat.src_end), float(beat.impact_offset_ratio)
+    s, e = float(beat.src_start), float(beat.src_end)
+    if video_path.name in ("final.mp4", "preview_10s.mp4") and e > vid_dur:
+        body_end = max(1.5, vid_dur - 4.5) if video_path.name == "final.mp4" else vid_dur
+        s = min(s, max(0.2, body_end * 0.45))
+        e = min(s + 2.5, body_end)
+    return s, e, float(beat.impact_offset_ratio)
 
 
 def extract_sharpest_hero_frame(
@@ -232,6 +237,7 @@ def generate_viralls_publish_kit(
     out_dir: Path,
     *,
     use_llm: bool = True,
+    timeout: float = 15.0,
     api_key: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
@@ -277,6 +283,7 @@ def generate_viralls_publish_kit(
         topic=topic,
         series="Hay Biết Tuốt Viralls",
         use_llm=use_llm,
+        timeout=timeout,
         api_key=api_key,
         transport=transport,
         engine="viralls",

@@ -139,3 +139,33 @@ def test_postv_submit_validates_options_like_hbt(env, tmp_path):
         m.submit(slug, fps=45)
     with pytest.raises(Unprocessable, match="preview_seconds"):
         m.submit(slug, preview=False, preview_seconds=5)
+
+
+@needs_ffmpeg
+def test_postv_mirrors_external_assets_render_into_workspace(env, tmp_path):
+    store, opts = env
+    slug = ready_postv(store, opts.library_dir, tmp_path)
+
+    class ExternalPostvRender:
+        def __call__(
+            self, folder, render_opts, progress=None, cancel_token=None, censor_words=None
+        ):
+            job_dir = tmp_path / "external_assets" / "renders" / "postv" / render_opts.job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("video.mp4", "publish.txt", "log.txt"):
+                (job_dir / name).write_bytes(b"mp4data")
+            (job_dir / "meta.json").write_text(json.dumps({"fps": 60}), encoding="utf-8")
+            return SimpleNamespace(
+                job_dir=job_dir, video=job_dir / "video.mp4", srt=None,
+                publish=job_dir / "publish.txt", log=job_dir / "log.txt", fps=60, width=1080,
+                height=1920, duration=9.0, lufs=-14.0, aligner="silence", aligner_info={},
+                seconds=1.0, warnings=[], preview_seconds=None, cover=None, youtube_cover=None,
+                trimmed_tail=None, trimmed_tail_seconds=None,
+            )  # fmt: skip
+
+    m = manager(env, ExternalPostvRender())
+    job = m.submit(slug, preview=True, preview_seconds=10)
+    assert job.wait(10) and job.status == DONE, job.error
+    assert job.output["video"] == f"projects/{slug}/renders/{job.id}/video.mp4"
+    assert (store.project_dir(slug) / "renders" / job.id / "video.mp4").is_file()
+    m.shutdown()

@@ -497,19 +497,6 @@ def load_beat_spoken_segments(wav_path: Path) -> list[tuple[float, float, str]]:
         return []
 
 
-def build_global_spoken_segments(
-    beat_wavs: list[tuple[Path, float]],
-) -> list[tuple[float, float, str]]:
-    """Chuyển `spoken_segments` của từng beat sang trục thời gian toàn cục của video."""
-    global_segs: list[tuple[float, float, str]] = []
-    cur_t = 0.0
-    for wav_p, dur in beat_wavs:
-        for st, et, txt in load_beat_spoken_segments(wav_p):
-            global_segs.append((round(cur_t + st, 4), round(cur_t + et, 4), txt))
-        cur_t += float(dur)
-    return global_segs
-
-
 def resolve_sfx_file(
     sfx_tag: str, library_dir: Path, assets_dir: Path | None = None
 ) -> Path | None:

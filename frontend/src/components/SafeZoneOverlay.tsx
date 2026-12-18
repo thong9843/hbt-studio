@@ -1,5 +1,3 @@
-import { useState } from 'react';
-
 export type SafeZonePlatform = 'none' | 'tiktok' | 'shorts' | 'reels';
 
 const LABELS: Record<SafeZonePlatform, string> = {
@@ -56,9 +54,4 @@ export function SafeZoneOverlay({ platform }: { platform: SafeZonePlatform }) {
       </div>
     </div>
   );
-}
-
-export function useSafeZone(initial: SafeZonePlatform = 'none') {
-  const [platform, setPlatform] = useState<SafeZonePlatform>(initial);
-  return { platform, setPlatform };
 }

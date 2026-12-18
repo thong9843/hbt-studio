@@ -167,7 +167,7 @@ def _ensure_project_for_script(
 
 
 @router.get("/hbt/core/models")
-@router.get("/hbt-core/models")
+@router.get("/hbt-core/models", include_in_schema=False)
 def get_hbt_core_models() -> Any:
     """Trả về danh sách các model Gemini thế hệ mới khả dụng cho Chế độ V2."""
     try:
