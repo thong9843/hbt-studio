@@ -89,7 +89,9 @@ def _build_system_prompt(available_poses: list[str] | None = None) -> str:
         "`prop_query` (2-5 từ tiếng Anh neo đúng thực thể + bối cảnh từng beat để ưu tiên tìm ảnh "
         "thật Wikimedia Commons -> Pixabay, cấm từ chung chung như 'ruler', 'blueprint', "
         "'old building'), `image_prompt` (1 câu tiếng Anh mô tả tranh minh họa editorial 2D "
-        "trực quan, không chữ, không nhãn chú thích, không mũi tên sơ đồ, không watermark) và "
+        "trực quan, không chữ, không nhãn chú thích, không mũi tên sơ đồ, không con dấu văn bản, "
+        "không watermark: no text, no letters, no typography, no watermark, no emblem text, "
+        "no stamp lettering, clean symbolic visual only) và "
         "`visual_mode` (`real_photo` CHỈ cho địa danh/công trình/máy móc/vật thể/nhân vật có ảnh "
         "chụp thật rõ ràng; `editorial_illustration` BẮT BUỘC cho khái niệm trừu tượng, tâm lý, "
         "giả thuyết bí ẩn, cảm xúc, ẩn dụ, tài liệu văn bản hoặc beat CTA cuối video).\n"
@@ -457,7 +459,10 @@ _DANGLING_VI_ENDINGS = frozenset(
     }
 )
 
-_NO_TEXT_IMAGE_DIRECTIVE = "no text, no labels, no arrows, no watermark"
+_NO_TEXT_IMAGE_DIRECTIVE = (
+    "no text, no letters, no typography, no labels, no arrows, "
+    "no watermark, no emblem text, no stamp lettering, clean symbolic visual only"
+)
 
 _EDITORIAL_CTA_PHRASES = (
     "audience engagement",
@@ -745,7 +750,7 @@ def _enforce_meaningful_boards(beats: list[StickvBeat]) -> list[StickvBeat]:
             pin_style = "pin" if idx % 2 == 0 else "tape"
 
         raw_prompt = re.sub(r"\s+", " ", (beat.image_prompt or "").strip())
-        if raw_prompt and "no text" not in raw_prompt.lower():
+        if raw_prompt and "no stamp lettering" not in raw_prompt.lower():
             raw_prompt = f"{raw_prompt.rstrip('.')}, {_NO_TEXT_IMAGE_DIRECTIVE}"
 
         eff_shot = beat.camera_shot
@@ -918,7 +923,7 @@ def _ensure_balanced_pinned_photos(
         if pin_style not in ("pin", "tape"):
             pin_style = "pin" if idx % 2 == 0 else "tape"
         raw_prompt = re.sub(r"\s+", " ", (b.image_prompt or "").strip())
-        if raw_prompt and "no text" not in raw_prompt.lower():
+        if raw_prompt and "no stamp lettering" not in raw_prompt.lower():
             raw_prompt = f"{raw_prompt.rstrip('.')}, {_NO_TEXT_IMAGE_DIRECTIVE}"
         out.append(
             b.model_copy(
@@ -1028,11 +1033,11 @@ def anchor_beat_image_queries(
             )[:320]
         elif not all(tok in p_tokens for tok in entity_tokens):
             base_p = f"{eff_entity} — {raw_prompt}"
-            if "no text" not in base_p.lower():
+            if "no stamp lettering" not in base_p.lower():
                 base_p = f"{base_p.rstrip('.')}, {_NO_TEXT_IMAGE_DIRECTIVE}"
             new_prompt = base_p[:320]
         else:
-            if "no text" not in raw_prompt.lower():
+            if "no stamp lettering" not in raw_prompt.lower():
                 raw_prompt = f"{raw_prompt.rstrip('.')}, {_NO_TEXT_IMAGE_DIRECTIVE}"
             new_prompt = raw_prompt[:320]
 

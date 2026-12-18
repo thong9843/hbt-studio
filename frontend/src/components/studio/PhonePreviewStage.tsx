@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
 import { PlayIcon, UploadIcon } from '../icons';
 import { SafeZoneOverlay, SafeZoneToolbar, type SafeZonePlatform } from '../SafeZoneOverlay';
-import { useWatermarkSettings, WatermarkControl } from '../WatermarkControl';
+import { WatermarkControl } from '../WatermarkControl';
+import { useWatermarkSettings } from '../../hooks/useWatermarkSettings';
 import { Button } from '../ui/Button';
 
 export interface PhonePreviewStageProps {

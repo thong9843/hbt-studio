@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import logging
 import random
-from typing import TYPE_CHECKING
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 from hbt.library import MusicLibrary
 from hbt.models import Music
@@ -21,6 +26,41 @@ if TYPE_CHECKING:
     from hbt.jobs import Job, JobManager
 
 log = logging.getLogger(__name__)
+
+
+def mirror_postv_render_to_workspace(
+    workspace_dir: Path, project_dir: Path, result: Any, job_id: str
+) -> Any:
+    """Đồng bộ thư mục render PostV vào `projects/<slug>/renders/<job_id>/` khi nó nằm ngoài
+    `workspace` để `storage.rel()` và `/api/files/projects/...` phục vụ ổn định."""
+    raw_job_dir = getattr(result, "job_dir", None)
+    if raw_job_dir is None:
+        return result
+    job_dir = Path(raw_job_dir).resolve()
+    ws = Path(workspace_dir).resolve()
+    if job_dir.is_relative_to(ws) or not job_dir.is_dir():
+        return result
+
+    dest_dir = (Path(project_dir).resolve() / "renders" / job_id).resolve()
+    shutil.copytree(job_dir, dest_dir, dirs_exist_ok=True)
+    updates: dict[str, Any] = {"job_dir": dest_dir}
+    for field in (
+        "video",
+        "publish",
+        "log",
+        "srt",
+        "cover",
+        "youtube_cover",
+        "trimmed_tail",
+    ):
+        val = getattr(result, field, None)
+        if isinstance(val, (Path, str)) and str(val):
+            resolved = Path(val).resolve()
+            if resolved.is_relative_to(job_dir):
+                updates[field] = dest_dir / resolved.relative_to(job_dir)
+    if dataclasses.is_dataclass(result):
+        return dataclasses.replace(result, **updates)
+    return SimpleNamespace(**(vars(result) | updates))
 
 
 def run_postv_auto(manager: JobManager, job: Job) -> None:
@@ -135,6 +175,9 @@ def run_postv_auto(manager: JobManager, job: Job) -> None:
                 cancel_token=job.token,
                 censor_words=words,
             )
+            render_res = mirror_postv_render_to_workspace(
+                manager.storage.workspace_dir, pdir, render_res, job.id
+            )
 
             rel = manager.storage.rel
             loaded_proj = manager.storage.load_any(job.slug)
@@ -147,9 +190,17 @@ def run_postv_auto(manager: JobManager, job: Job) -> None:
                 duration_sec=float(getattr(render_res, "duration", 0.0) or 0.0),
                 publish_path=render_res.publish,
             )
+            publish_kit_data: dict[str, Any] | None = None
+            kit_json = render_res.job_dir / "publish_kit.json"
+            if kit_json.is_file():
+                try:
+                    publish_kit_data = json.loads(kit_json.read_text(encoding="utf-8"))
+                except Exception:
+                    publish_kit_data = None
             output = {
                 "video": rel(render_res.video),
                 "publish": rel(render_res.publish),
+                "publish_kit": publish_kit_data,
                 "preview_seconds": 10.0,
                 "project": loaded_proj.model_dump(mode="json"),
             }
@@ -173,15 +224,21 @@ def run_postv_quick(manager: JobManager, job: Job) -> None:
         vpath = manager.storage.workspace_dir / vrel
         if not vpath.is_file():
             vpath = manager.storage.project_dir(job.slug) / vrel
+        if not vpath.is_file() and Path(vrel).is_file():
+            vpath = Path(vrel)
         if vpath.is_file():
             try:
                 ptitle = manager.storage.load_any(job.slug).title
             except Exception:  # noqa: BLE001
                 ptitle = job.slug
+            cover_cand = vpath.parent / "cover_9x16.jpg"
+            pub_cand = vpath.parent / "publish.txt"
             manager._upsert_render_index(
                 engine="postv",
                 slug=job.slug,
                 title=ptitle,
                 video_path=vpath,
+                cover_path=cover_cand if cover_cand.is_file() else "",
                 duration_sec=float(job.output.get("duration") or 0.0),
+                publish_path=pub_cand if pub_cand.is_file() else None,
             )

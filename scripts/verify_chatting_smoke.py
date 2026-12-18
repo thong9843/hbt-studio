@@ -11,10 +11,13 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +33,7 @@ for p in (BACKEND_DIR, SCRIPTS_DIR):
 from benchmark_render_resources import ResourceMonitor
 from hbt.chatting.draw import CANVAS_HEIGHT, CANVAS_WIDTH, ChatFrameRenderer
 from hbt.chatting.models import Character, ChatDoc, Message
+from hbt.chatting.packaging import resolve_chatting_thumbnail_sources
 from hbt.chatting.render import (
     cubic_ease_out,
     render_chat_video,
@@ -40,6 +44,9 @@ from hbt.chatting.themes import get_theme
 from hbt.config import BRAND_DIR, load_settings
 from hbt.pipeline.ffutil import ffmpeg_exe
 from hbt.postv.voice import FileVoice, VoiceStatus
+from hbt.shared.audio_mix import measure_loudness_lufs
+from hbt.shared.ffmpeg_utils import ProcessTreeProfiler, extract_frame_rgb, probe
+from hbt.shared.thumbnail_pro import build_presets_comparison_grid
 
 
 class CachedOrSilentVoice(FileVoice):
@@ -384,7 +391,9 @@ def _build_media_bubble_check_assets(proj_dir: Path) -> tuple[Path, Path]:
     static_img = media_dir / "sample_photo.png"
     img = Image.new("RGB", (960, 540), (28, 78, 216))
     dr = ImageDraw.Draw(img)
-    dr.rectangle((40, 40, 920, 500), fill=(37, 99, 235), outline=(255, 255, 255), width=8)
+    dr.rectangle(
+        (40, 40, 920, 500), fill=(37, 99, 235), outline=(255, 255, 255), width=8
+    )
     dr.ellipse((360, 150, 600, 390), fill=(250, 204, 21))
     img.save(static_img, format="PNG")
     img.close()
@@ -398,9 +407,14 @@ def _build_media_bubble_check_assets(proj_dir: Path) -> tuple[Path, Path]:
             fr = Image.new("RGB", (520, 300), (22, 32, 52))
             fdr = ImageDraw.Draw(fr)
             bx = 24 + int((idx / float(n_frames - 1)) * 360)
-            fdr.rounded_rectangle([(bx, 55), (bx + 110, 215)], radius=18, fill=(34, 197, 94))
+            fdr.rounded_rectangle(
+                [(bx, 55), (bx + 110, 215)], radius=18, fill=(34, 197, 94)
+            )
             fdr.rectangle([(24, 248), (496, 266)], fill=(51, 65, 85))
-            fdr.rectangle([(24, 248), (24 + int((idx / float(n_frames - 1)) * 472), 266)], fill=(250, 204, 21))
+            fdr.rectangle(
+                [(24, 248), (24 + int((idx / float(n_frames - 1)) * 472), 266)],
+                fill=(250, 204, 21),
+            )
             fr.save(tdir / f"f_{idx:03d}.png", format="PNG")
             fr.close()
 
@@ -428,7 +442,9 @@ def _build_media_bubble_check_assets(proj_dir: Path) -> tuple[Path, Path]:
     return static_img, vid_clip
 
 
-def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> dict[str, Any]:
+def run_media_bubble_gate(
+    out_dir: Path, rss_limit: float, cpu_limit: float
+) -> dict[str, Any]:
     """Dựng 1 video Chatting 60fps thật có bong bóng ảnh + video đang phát mượt & xuất strip."""
     from hbt.chatting.timeline import build_timeline
     from hbt.chatting.voice import synthesize_chat_voices
@@ -445,7 +461,9 @@ def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> 
         Character(id="a", name="Linh", side="left"),
     ]
     msgs = [
-        Message(from_="a", text="Alo bà ơi xem cái ảnh tui vừa chụp ngoài quán trà sữa nè!"),
+        Message(
+            from_="a", text="Alo bà ơi xem cái ảnh tui vừa chụp ngoài quán trà sữa nè!"
+        ),
         Message(from_="me", text="Đâu gửi qua xem thử coi sao mà khen dữ vậy trời?"),
         Message(
             from_="a",
@@ -461,11 +479,23 @@ def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> 
             media_path="media/sample_clip.mp4",
         ),
         Message(from_="me", text="Trời đất ơi nhìn mượt dữ vậy luôn hả!"),
-        Message(from_="a", text="Tất nhiên rồi tui canh góc mãi mới quay được đoạn này đó."),
-        Message(from_="me", text="Chiều mai rủ thêm cả nhóm ra đúng góc đó quay tiếp đi."),
-        Message(from_="a", text="Ok chốt kèo luôn nha, đúng năm giờ chiều có mặt trước cổng."),
-        Message(from_="me", text="Nhớ sạc đầy pin điện thoại đừng để hết pin giữa chừng nữa nha."),
-        Message(from_="a", text="Yên tâm đi tui mang luôn hai cục sạc dự phòng theo rồi nè!"),
+        Message(
+            from_="a", text="Tất nhiên rồi tui canh góc mãi mới quay được đoạn này đó."
+        ),
+        Message(
+            from_="me", text="Chiều mai rủ thêm cả nhóm ra đúng góc đó quay tiếp đi."
+        ),
+        Message(
+            from_="a",
+            text="Ok chốt kèo luôn nha, đúng năm giờ chiều có mặt trước cổng.",
+        ),
+        Message(
+            from_="me",
+            text="Nhớ sạc đầy pin điện thoại đừng để hết pin giữa chừng nữa nha.",
+        ),
+        Message(
+            from_="a", text="Yên tâm đi tui mang luôn hai cục sạc dự phòng theo rồi nè!"
+        ),
         Message(from_="me", text="Ok bạn tui, mai gặp ở quán đầu ngõ nhé!"),
     ]
     doc = ChatDoc(
@@ -481,15 +511,27 @@ def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> 
     tl = build_timeline(doc, voice_durs, library_dir=settings.library_dir)
     # Tìm state khi tin nhắn #4 (clip video) bắt đầu pop-in, đứng giữ phát và khi cuộn lên
     pop_vid_state = next(
-        (s for s in tl.states if s.visible_count == 5 and not s.show_typing and s.scale_last_msg < 1.0),
+        (
+            s
+            for s in tl.states
+            if s.visible_count == 5 and not s.show_typing and s.scale_last_msg < 1.0
+        ),
         tl.states[3],
     )
     vid_state = next(
-        (s for s in tl.states if s.visible_count == 5 and not s.show_typing and s.scale_last_msg >= 1.0),
+        (
+            s
+            for s in tl.states
+            if s.visible_count == 5 and not s.show_typing and s.scale_last_msg >= 1.0
+        ),
         tl.states[4],
     )
     scroll_state = next(
-        (s for s in tl.states if s.visible_count == 7 and not s.show_typing and s.scale_last_msg >= 1.0),
+        (
+            s
+            for s in tl.states
+            if s.visible_count == 7 and not s.show_typing and s.scale_last_msg >= 1.0
+        ),
         tl.states[-2],
     )
 
@@ -503,8 +545,15 @@ def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> 
         _, _, vx, vy, vw, vh = vid_rects[0]
         video_box = (vx + 12, vy + 12, vx + vw - 12, vy + vh - 12)
         fx = (CANVAS_WIDTH - renderer.theme.frame_width) // 2
-        max_bot = min(CANVAS_HEIGHT, renderer.theme.top_y + renderer.theme.frame_max_height + 16)
-        card_box_check = (fx - 24, renderer.theme.top_y - 16, fx + renderer.theme.frame_width + 24, max_bot)
+        max_bot = min(
+            CANVAS_HEIGHT, renderer.theme.top_y + renderer.theme.frame_max_height + 16
+        )
+        card_box_check = (
+            fx - 24,
+            renderer.theme.top_y - 16,
+            fx + renderer.theme.frame_width + 24,
+            max_bot,
+        )
     finally:
         renderer.close()
 
@@ -557,7 +606,11 @@ def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> 
         # Dùng 3x2 grid (6 frame liên tiếp) từ MP4 thật showing both image + video bubbles + scroll
         tile_w, tile_h = 310, 440
         pad_x, pad_y, label_h = 18, 18, 28
-        sheet = Image.new("RGB", (pad_x + 6 * (tile_w + pad_x), 70 + tile_h + label_h + pad_y), (18, 20, 28))
+        sheet = Image.new(
+            "RGB",
+            (pad_x + 6 * (tile_w + pad_x), 70 + tile_h + label_h + pad_y),
+            (18, 20, 28),
+        )
         sd = ImageDraw.Draw(sheet)
         sd.text(
             (pad_x, 18),
@@ -566,7 +619,9 @@ def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> 
         )
         for idx, ts in enumerate(sample_timestamps):
             fr = _extract_frame(stable_mp4, ts, tdir / f"st_{idx}.png")
-            cropped = fr.crop(card_box_check).resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+            cropped = fr.crop(card_box_check).resize(
+                (tile_w, tile_h), Image.Resampling.LANCZOS
+            )
             tx = pad_x + idx * (tile_w + pad_x)
             ty = 56
             sheet.paste(cropped, (tx, ty))
@@ -580,7 +635,9 @@ def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> 
     if m["peak_rss_mb"] > rss_limit:
         errors.append(f"media_bubble: peak_rss={m['peak_rss_mb']}MB > {rss_limit}MB")
     if m["peak_cpu_pct_machine"] > cpu_limit:
-        errors.append(f"media_bubble: peak_cpu={m['peak_cpu_pct_machine']}% > {cpu_limit}%")
+        errors.append(
+            f"media_bubble: peak_cpu={m['peak_cpu_pct_machine']}% > {cpu_limit}%"
+        )
 
     return {
         "video": str(stable_mp4),
@@ -589,7 +646,331 @@ def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> 
         "ffprobe_pixel": mp4_check,
         "performance": {
             **m,
-            "peak_single_process_mb_by_exe": perf.get("peak_single_process_mb_by_exe", {}),
+            "peak_single_process_mb_by_exe": perf.get(
+                "peak_single_process_mb_by_exe", {}
+            ),
+        },
+        "errors": errors,
+    }
+
+
+def _build_wave3_contact_sheet(
+    mp4_path: Path,
+    body_dur: float,
+    total_dur: float,
+    out_png: Path,
+) -> Path:
+    """Xuất lưới 4x4 (16 khung 270x480) kiểm Chatting Wave 3 từ mở đầu -> meme -> CUT -> OUTRO."""
+    sample_specs: list[tuple[float, str]] = [
+        (0.25, "INTRO 0.25s"),
+        (min(2.5, body_dur * 0.08), "OPEN DIALOGUE"),
+        (min(6.0, body_dur * 0.16), "TYPING / POP"),
+        (min(10.0, body_dur * 0.26), "SCROLL VIEW"),
+        (body_dur * 0.34, "MID CHAT 1"),
+        (body_dur * 0.44, "MEME / REACTION"),
+        (body_dur * 0.54, "MID CHAT 2"),
+        (body_dur * 0.64, "TWIST BUILD"),
+        (body_dur * 0.74, "HIGH INTENSITY"),
+        (body_dur * 0.84, "LATE SCROLL"),
+        (max(0.5, body_dur - 1.0), "END HOLD -1.0s"),
+        (max(0.5, body_dur - 0.12), "BODY END -0.12s"),
+        (min(total_dur - 0.05, body_dur + 0.04), "CUT -> OUTRO"),
+        (min(total_dur - 0.05, body_dur + 0.50), "OUTRO +0.5s"),
+        (min(total_dur - 0.05, body_dur + 2.00), "OUTRO +2.0s"),
+        (max(0.1, total_dur - 0.15), "FINAL FRAME"),
+    ]
+
+    tw, th = 270, 480
+    sheet = Image.new("RGB", (tw * 4, th * 4), (11, 13, 18))
+    draw = ImageDraw.Draw(sheet)
+    for idx, (t_s, label) in enumerate(sample_specs[:16]):
+        col, row = idx % 4, idx // 4
+        x0, y0 = col * tw, row * th
+        arr = extract_frame_rgb(
+            mp4_path, t_s, width=tw, height=th, scale_mode="crop", flags="bilinear"
+        )
+        if arr is not None:
+            tile = Image.fromarray(arr, mode="RGB")
+            try:
+                sheet.paste(tile, (x0, y0))
+            finally:
+                tile.close()
+        draw.rectangle((x0, y0, x0 + tw - 1, y0 + 24), fill=(11, 13, 18))
+        draw.rectangle(
+            (x0, y0, x0 + tw - 1, y0 + th - 1), outline=(70, 80, 95), width=1
+        )
+        draw.text((x0 + 8, y0 + 6), f"t={t_s:.2f}s | {label}", fill=(250, 204, 21))
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_png, format="PNG")
+    sheet.close()
+    return out_png
+
+
+def run_wave3_gate(
+    slug: str,
+    out_dir: Path,
+    rss_limit: float,
+    cpu_limit: float,
+) -> dict[str, Any]:
+    """Nghiệm thu đo thật Wave 3 GD3-Chatting bằng ProcessTreeProfiler + ffprobe + lưới."""
+    settings = load_settings()
+    src_proj = settings.workspace_dir / "chatting" / slug
+    if not (src_proj / "chat.json").is_file():
+        raise FileNotFoundError(f"Không tìm thấy dự án Chatting thật: {src_proj}")
+
+    ws_tmp = out_dir / "_wave3_ws"
+    if ws_tmp.exists():
+        shutil.rmtree(ws_tmp, ignore_errors=True)
+    dst_proj = ws_tmp / "chatting" / slug
+    dst_proj.mkdir(parents=True, exist_ok=True)
+    for fname in ("chat.json", "source.json"):
+        if (src_proj / fname).is_file():
+            shutil.copy2(src_proj / fname, dst_proj / fname)
+    for sub in ("avatars", "media"):
+        if (src_proj / sub).is_dir():
+            shutil.copytree(src_proj / sub, dst_proj / sub, dirs_exist_ok=True)
+    if (src_proj / "build" / "voice").is_dir():
+        (dst_proj / "build" / "voice").mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            src_proj / "build" / "voice",
+            dst_proj / "build" / "voice",
+            dirs_exist_ok=True,
+        )
+
+    doc = ChatDoc.model_validate_json(
+        (dst_proj / "chat.json").read_text(encoding="utf-8")
+    )
+    source_data = (
+        json.loads((dst_proj / "source.json").read_text(encoding="utf-8"))
+        if (dst_proj / "source.json").is_file()
+        else {}
+    )
+
+    profiler = ProcessTreeProfiler(os.getpid())
+    stop_ev = threading.Event()
+    phase_ref = {"name": "init"}
+
+    def _poll() -> None:
+        while not stop_ev.is_set():
+            profiler.sample()
+            stop_ev.wait(0.15)
+
+    def _on_progress(_pct: int, msg: str) -> None:
+        phase_ref["name"] = msg
+
+    poll_thread = threading.Thread(target=_poll, daemon=True)
+    poll_thread.start()
+    t0 = time.perf_counter()
+    try:
+        out_mp4 = render_chat_video(
+            workspace_dir=ws_tmp,
+            slug=slug,
+            doc=doc,
+            voice_provider=CachedOrSilentVoice(),
+            library_dir=settings.library_dir,
+            brand_dir=BRAND_DIR,
+            preview=False,
+            progress=_on_progress,
+            outro=True,
+            use_llm_publish_kit=False,
+        )
+    finally:
+        stop_ev.set()
+        poll_thread.join(timeout=2.0)
+        profiler.sample()
+    wall_s = round(time.perf_counter() - t0, 2)
+
+    renders_dir = out_mp4.parent
+    stable_mp4 = out_dir / "wave3_chatting_final.mp4"
+    shutil.copy2(out_mp4, stable_mp4)
+
+    probe_raw = probe(stable_mp4)
+    streams = probe_raw.get("streams") or []
+    vs = next((s for s in streams if s.get("codec_type") == "video"), {})
+    aus = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    fmt_dur = float((probe_raw.get("format") or {}).get("duration") or 0.0)
+    v_dur = float(vs.get("duration") or fmt_dur)
+    a_dur = float(aus.get("duration") or fmt_dur)
+    av_drift_ms = round(abs(v_dur - a_dur) * 1000.0, 2)
+    sample_rate = int(aus.get("sample_rate") or 0)
+    fps_raw = str(vs.get("avg_frame_rate") or vs.get("r_frame_rate") or "0/1")
+    num_f, den_f = (
+        (fps_raw.split("/", 1) + ["1"])[:2] if "/" in fps_raw else (fps_raw, "1")
+    )
+    fps_val = round(float(num_f) / max(1.0, float(den_f)), 3)
+
+    loud = measure_loudness_lufs(stable_mp4)
+    measured_lufs = round(float(loud["input_i"]), 2) if loud else None
+
+    meta_path = renders_dir / "meta.json"
+    meta = (
+        json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    )
+    body_dur = float(meta.get("body_duration") or max(1.0, fmt_dur - 4.0))
+
+    # Kiem tra frame reversions & +1.2s end hold ngay truoc body_dur
+    viewport_box = (110, 300, 970, 1320)
+    card_box = (80, 170, 1000, 1430)
+    reverted_ts: list[float] = []
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        early_ref = _extract_frame(
+            stable_mp4, min(4.2, body_dur * 0.1), tdir / "early.png"
+        )
+        for idx, ts in enumerate(range(12, max(13, int(body_dur) - 2), 4)):
+            fr = _extract_frame(stable_mp4, float(ts), tdir / f"s_{idx}.png")
+            d = _mean_abs_diff(early_ref, fr, viewport_box)
+            fr.close()
+            if d < 2.5:
+                reverted_ts.append(float(ts))
+        early_ref.close()
+
+        tail_a = _extract_frame(
+            stable_mp4, max(0.0, body_dur - 1.12), tdir / "tail_a.png"
+        )
+        tail_b = _extract_frame(
+            stable_mp4, max(0.0, body_dur - 0.12), tdir / "tail_b.png"
+        )
+        end_hold_diff = round(_mean_abs_diff(tail_a, tail_b, card_box), 3)
+        tail_a.close()
+        tail_b.close()
+
+    outro_arr = extract_frame_rgb(
+        stable_mp4,
+        min(fmt_dur - 0.05, body_dur + 0.04),
+        width=270,
+        height=480,
+        scale_mode="crop",
+        flags="bilinear",
+    )
+    outro_rgb = (
+        [round(float(outro_arr[:, :, c].mean()), 2) for c in range(3)]
+        if outro_arr is not None
+        else [0.0, 0.0, 0.0]
+    )
+    outro_non_black = bool(
+        outro_rgb[0] > 100.0
+        and outro_rgb[0] > outro_rgb[1] + 40.0
+        and outro_rgb[0] > outro_rgb[2] + 40.0
+    )
+
+    cover_9x16 = renders_dir / "cover_9x16.jpg"
+    yt_3x2 = renders_dir / "youtube_3x2.jpg"
+    pub_json = renders_dir / "publish_kit.json"
+    pub_txt = renders_dir / "publish.txt"
+
+    cover_9_size = None
+    if cover_9x16.is_file():
+        with Image.open(cover_9x16) as im9:
+            cover_9_size = list(im9.size)
+        shutil.copy2(cover_9x16, out_dir / "wave3_cover_9x16.jpg")
+    yt_3_size = None
+    if yt_3x2.is_file():
+        with Image.open(yt_3x2) as im3:
+            yt_3_size = list(im3.size)
+        shutil.copy2(yt_3x2, out_dir / "wave3_youtube_3x2.jpg")
+    if pub_json.is_file():
+        shutil.copy2(pub_json, out_dir / "wave3_publish_kit.json")
+    if pub_txt.is_file():
+        shutil.copy2(pub_txt, out_dir / "wave3_publish.txt")
+
+    contact_sheet = _build_wave3_contact_sheet(
+        stable_mp4, body_dur, fmt_dur, out_dir / "chatting_wave3_contact_sheet.png"
+    )
+
+    thumb_grid = out_dir / "chatting_wave3_thumb_check.png"
+    primary_src, secondary_src = resolve_chatting_thumbnail_sources(
+        ws_tmp,
+        slug,
+        doc,
+        settings.library_dir,
+        dst_proj / "build",
+        rendered_mp4=stable_mp4,
+        peak_time_s=body_dur * 0.6,
+    )
+    kit_data = (
+        json.loads(pub_json.read_text(encoding="utf-8")) if pub_json.is_file() else {}
+    )
+    hook_txt = str(kit_data.get("thumbnail_hook") or doc.title)
+    build_presets_comparison_grid(
+        primary_src,
+        thumb_grid,
+        hook_text=hook_txt,
+        series="Hay Biết Tuốt",
+        secondary_image=secondary_src,
+        brand_dir=BRAND_DIR,
+        banner_title="HBT CHATTING WAVE 3 — AUTO-THUMBNAIL HIGH-CTR PRESETS (9:16 + 3:2)",
+    )
+
+    errors: list[str] = []
+    if profiler.peak_rss_mb > rss_limit:
+        errors.append(f"peak_rss={profiler.peak_rss_mb}MB > {rss_limit}MB")
+    if profiler.peak_cpu_pct > cpu_limit:
+        errors.append(f"peak_cpu={profiler.peak_cpu_pct}% > {cpu_limit}%")
+    if int(vs.get("width") or 0) != 1080 or int(vs.get("height") or 0) != 1920:
+        errors.append(f"resolution={vs.get('width')}x{vs.get('height')} != 1080x1920")
+    if abs(fps_val - 60.0) > 0.05:
+        errors.append(f"fps={fps_val} != 60.0")
+    if vs.get("pix_fmt") != "yuv420p":
+        errors.append(f"pix_fmt={vs.get('pix_fmt')} != yuv420p")
+    if str(aus.get("codec_name") or "") != "aac" or sample_rate != 48000:
+        errors.append(f"audio={aus.get('codec_name')}@{sample_rate} != aac@48000")
+    if measured_lufs is None or not (-14.5 <= measured_lufs <= -13.5):
+        errors.append(f"measured_lufs={measured_lufs} outside [-14.5, -13.5]")
+    if av_drift_ms > 30.0:
+        errors.append(f"av_drift_ms={av_drift_ms} > 30.0ms")
+    if not outro_non_black:
+        errors.append(f"outro_first_frame RGB={outro_rgb} is dark/non-brand-red")
+    if reverted_ts:
+        errors.append(f"reverted frames at t={reverted_ts}")
+    if end_hold_diff > 2.0:
+        errors.append(f"end_hold_diff={end_hold_diff} > 2.0")
+    if cover_9_size != [1080, 1920]:
+        errors.append(f"cover_9x16 size={cover_9_size} != [1080, 1920]")
+    if yt_3_size != [1080, 720]:
+        errors.append(f"youtube_3x2 size={yt_3_size} != [1080, 720]")
+    if not (pub_json.is_file() and pub_txt.is_file()):
+        errors.append("missing publish_kit.json or publish.txt")
+
+    return {
+        "slug": slug,
+        "source_title": source_data.get("title") or doc.title,
+        "video": str(stable_mp4),
+        "contact_sheet": str(contact_sheet),
+        "thumb_check": str(thumb_grid),
+        "wall_clock_sec": wall_s,
+        "performance": {
+            "peak_rss_mb": profiler.peak_rss_mb,
+            "peak_cpu_pct": profiler.peak_cpu_pct,
+            "peak_children_count": profiler.peak_children_count,
+            "rss_limit_mb": rss_limit,
+            "cpu_limit_pct": cpu_limit,
+        },
+        "media_metrics": {
+            "width": int(vs.get("width") or 0),
+            "height": int(vs.get("height") or 0),
+            "r_frame_rate": str(vs.get("r_frame_rate") or ""),
+            "fps": fps_val,
+            "pix_fmt": str(vs.get("pix_fmt") or ""),
+            "video_codec": str(vs.get("codec_name") or ""),
+            "audio_codec": str(aus.get("codec_name") or ""),
+            "audio_sample_rate": sample_rate,
+            "video_duration_s": round(v_dur, 4),
+            "audio_duration_s": round(a_dur, 4),
+            "format_duration_s": round(fmt_dur, 4),
+            "body_duration_s": round(body_dur, 4),
+            "av_drift_ms": av_drift_ms,
+            "measured_lufs": measured_lufs,
+            "bgm_track": meta.get("bgm_track"),
+            "outro_applied": meta.get("outro"),
+            "outro_first_frame_rgb": outro_rgb,
+            "outro_first_frame_non_black": outro_non_black,
+            "reverted_frames": len(reverted_ts),
+            "end_hold_card_diff": end_hold_diff,
+            "cover_9x16_size": cover_9_size,
+            "youtube_3x2_size": yt_3_size,
+            "publish_titles": kit_data.get("titles", []),
         },
         "errors": errors,
     }
@@ -597,10 +978,12 @@ def run_media_bubble_gate(out_dir: Path, rss_limit: float, cpu_limit: float) -> 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Smoke & Resource Gate cho Chatting P2.1 (INV-15)"
+        description="Smoke & Resource Gate cho Chatting P2.1 + Wave 3 (INV-15)"
     )
     parser.add_argument("--render-samples", action="store_true")
     parser.add_argument("--render-media-bubble", action="store_true")
+    parser.add_argument("--wave3-gate", action="store_true")
+    parser.add_argument("--wave3-slug", default="chat-aac97e")
     parser.add_argument("--messenger-slug", default="chat-e27242")
     parser.add_argument("--instagram-slug", default="chat-b81df5")
     parser.add_argument("--messenger-video", type=Path, default=None)
@@ -620,6 +1003,32 @@ def main() -> int:
     strip_png = out_dir / "chatting_scroll_check.png"
     strip_info = verify_renderer_invariants_and_build_strip(strip_png)
     print(f"[STRIP] Đã xuất {strip_png}: {json.dumps(strip_info, ensure_ascii=False)}")
+
+    if args.wave3_gate:
+        gc.collect()
+        w3_report = run_wave3_gate(
+            args.wave3_slug,
+            out_dir,
+            args.rss_limit,
+            args.cpu_limit,
+        )
+        all_errors = [*w3_report["errors"]]
+        payload = {
+            "strip_check": str(strip_png),
+            "strip_info": strip_info,
+            **w3_report,
+            "passed": len(all_errors) == 0,
+        }
+        w3_path = out_dir / "perf_chatting_wave3.json"
+        w3_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"[WAVE 3 GATE] {json.dumps(payload, ensure_ascii=False)}")
+        if all_errors:
+            print("[FAIL]", "; ".join(all_errors))
+            return 1
+        print(f"[PASS] Toàn bộ kiểm chứng Chatting Wave 3 đạt chuẩn -> {w3_path}")
+        return 0
 
     perf_reports: dict[str, Any] = {}
     msg_mp4 = args.messenger_video
@@ -673,9 +1082,13 @@ def main() -> int:
     media_gate_report: dict[str, Any] | None = None
     if args.render_media_bubble:
         gc.collect()
-        media_gate_report = run_media_bubble_gate(out_dir, args.rss_limit, args.cpu_limit)
+        media_gate_report = run_media_bubble_gate(
+            out_dir, args.rss_limit, args.cpu_limit
+        )
         errors.extend(media_gate_report["errors"])
-        print(f"[MEDIA BUBBLE GATE] {json.dumps(media_gate_report, ensure_ascii=False)}")
+        print(
+            f"[MEDIA BUBBLE GATE] {json.dumps(media_gate_report, ensure_ascii=False)}"
+        )
 
     for name, p in perf_reports.items():
         if p["peak_rss_mb"] > args.rss_limit:

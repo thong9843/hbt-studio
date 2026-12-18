@@ -601,7 +601,7 @@ def _render_red_spotlight(
         )
 
     # 2. Tính khoảng đệm an toàn tuyệt đối giữa đáy nhãn trên & đỉnh khối Hook dưới
-    min_gap_px = max(RED_SPOTLIGHT_MIN_LABEL_GAP_PX, int(round(22 * s)))
+    min_gap_px = max(RED_SPOTLIGHT_MIN_LABEL_GAP_PX, int(round(26 * s)))
     label_bottom_y = pill_box[3] if pill_box is not None else int(round(24 * s))
     avail_top = label_bottom_y + min_gap_px
     avail_bot = text_box[1] - min_gap_px
@@ -613,7 +613,7 @@ def _render_red_spotlight(
     outer_stroke = max(3, int(round(4 * s)))
     inner_stroke = max(6, int(round(11 * s)))
     max_total_r = max(28, (avail_bot - avail_top) // 2 - 2)
-    desired_r = int(round(min(w, h) * (0.22 if is_vertical else 0.16)))
+    desired_r = int(round(min(w, h) * (0.22 if is_vertical else 0.135)))
     radius = max(18, min(desired_r, max_total_r - halo_pad - outer_stroke))
     total_r = radius + halo_pad + outer_stroke
 
@@ -623,7 +623,11 @@ def _render_red_spotlight(
         raw_cy = int(round(mapped_focus[1] * h))
     else:
         raw_cx = w // 2
-        raw_cy = (avail_top + avail_bot) // 2
+        raw_cy = (
+            (avail_top + avail_bot) // 2
+            if is_vertical
+            else int(round(avail_top + (avail_bot - avail_top) * 0.54))
+        )
 
     ring_cx = max(margin_x + total_r, min(w - margin_x - total_r, raw_cx))
     ring_cy = max(avail_top + total_r, min(avail_bot - total_r, raw_cy))
@@ -948,6 +952,7 @@ def build_presets_comparison_grid(
     series: str = "Vì Sao Lịch Sử",
     secondary_image: Path | None = None,
     brand_dir: Path | None = None,
+    banner_title: str | None = None,
 ) -> Path:
     """Xuất lưới đối chiếu 3 cột (`editorial_hook | red_spotlight | split_contrast`)
     gồm hàng trên `cover_9x16.jpg` và hàng dưới `youtube_3x2.jpg` để nghiệm thu trực quan.
@@ -966,7 +971,7 @@ def build_presets_comparison_grid(
         draw = ImageDraw.Draw(grid)
         f_title = _get_font(30)
         f_sub = _get_font(22, bold_only=True)
-        banner = "HBT CORE — THUMBNAIL HIGH-CTR PRESETS (9:16 + 3:2)"
+        banner = banner_title or "HBT CORE — THUMBNAIL HIGH-CTR PRESETS (9:16 + 3:2)"
         draw.text((pad, 24), banner, font=f_title, fill=COLOR_YELLOW)
 
         tmp_base = out_path.parent / "_tmp_presets"

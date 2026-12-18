@@ -337,4 +337,48 @@ describe('Chatting Pages (Vitest)', () => {
     fireEvent.click(removeBtn);
     expect(await screen.findByText('Tải từ máy')).toBeInTheDocument();
   });
+
+  it('ChattingHome: Story Radar gợi ý 1 chạm điền sẵn nội dung và nền tảng', async () => {
+    stubFetch({
+      'GET /api/chatting/status': {
+        gemini_configured: true,
+        model_available: true,
+        model_name: 'gemini-3.1-flash-lite',
+        stickers: { soc: 1 },
+        total_stickers: 1,
+      },
+      'GET /api/chatting/projects': [],
+      'POST /api/chatting/discover': () =>
+        json({
+          ok: true,
+          source: 'topic',
+          topic_hint: 'cong_so',
+          fallback: false,
+          ideas: [
+            {
+              title: 'Sếp nhắn giao việc lúc 11h đêm',
+              hook: 'Nhắn hỏi thăm cực ngọt rồi bẻ lái chốt slide 8h sáng',
+              premise: 'Quản lý nhắn riêng tối muộn làm nhân viên trở tay không kịp.',
+              suggested_characters: ['Linh', 'Sếp Hoàng'],
+              platform_hint: 'instagram',
+              source_url: '',
+              source_credit: '',
+            },
+          ],
+        }),
+    });
+
+    renderWithProviders(<ChattingHome />, '/chatting');
+
+    expect(await screen.findByText('Gợi ý truyện chat hôm nay')).toBeInTheDocument();
+    const chipBtn = screen.getByRole('button', { name: 'Công sở' });
+    fireEvent.click(chipBtn);
+
+    const ideaCard = await screen.findByText('Sếp nhắn giao việc lúc 11h đêm');
+    fireEvent.click(ideaCard.closest('button')!);
+
+    const textarea = screen.getByPlaceholderText('Dán link Reddit hoặc dán câu chuyện…');
+    expect((textarea as HTMLTextAreaElement).value).toContain('Sếp nhắn giao việc lúc 11h đêm');
+    expect((textarea as HTMLTextAreaElement).value).toContain('Linh, Sếp Hoàng');
+  });
 });

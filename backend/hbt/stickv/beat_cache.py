@@ -171,6 +171,7 @@ def compute_beat_cache_key(
             "w": int(w),
             "h": int(h),
             "fps": int(fps),
+            "timescale": 15360,
             "domain": domain,
             "theme": theme,
             "animation_mode": animation_mode,

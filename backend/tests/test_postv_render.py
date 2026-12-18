@@ -219,7 +219,7 @@ def test_full_render_with_outro_cover_and_cache(tmp_path):
     opts.preview, opts.fps = False, 30
     res = render_postv(pdir, opts)
     assert (res.width, res.height, res.fps) == (1080, 1920, 30)
-    assert res.duration == pytest.approx(body_len(4) + 4.0 - 0.5, abs=0.1)
+    assert res.duration == pytest.approx(body_len(4) + 4.0, abs=0.1)
     assert res.cover is not None and res.cover.is_file() and res.youtube_cover.is_file()
     assert res.lufs is not None
     # dựng lại: nền và mốc chữ dùng bản đã có

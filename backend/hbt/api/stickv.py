@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from io import BytesIO
 from pathlib import Path
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from hbt.api.deps import State
 from hbt.app_settings import resolve_online_api_key
+from hbt.config import BRAND_DIR
 from hbt.shared.image_gen.cloudflare_flux import (
     CloudflareImageError,
     derive_project_seed,
@@ -25,6 +27,8 @@ from hbt.shared.online_sources.reference_images import (
     download_reference_image_url,
     search_reference_images,
 )
+from hbt.shared.publish_kit import PublishKit
+from hbt.shared.thumbnail_pro import THUMBNAIL_PRESETS, normalize_thumbnail_preset
 from hbt.stickv.animator import list_available_animations
 from hbt.stickv.llm import (
     build_director_prompt,
@@ -39,6 +43,12 @@ from hbt.stickv.models import (
     StickvDomain,
     StickvProject,
     StickvTheme,
+)
+from hbt.stickv.packaging import (
+    build_stickv_publish_kit,
+    format_stickv_publish_text,
+    generate_stickv_thumbnails,
+    write_stickv_publish_kit,
 )
 from hbt.stickv.puppet import PuppetRig, is_puppet_ready
 from hbt.stickv.stage import list_available_poses, resolve_pose_png
@@ -86,6 +96,17 @@ class StickvGenerateBody(BaseModel):
 
 class StickvRenderBody(BaseModel):
     preview: bool = False
+    outro: bool | None = None
+    thumbnail_preset: str | None = None
+
+
+class StickvPublishKitBody(BaseModel):
+    use_llm: bool = True
+
+
+class StickvThumbnailProBody(BaseModel):
+    preset: str | None = None
+    hook_text: str | None = None
 
 
 class StickvImportJsonBody(BaseModel):
@@ -506,16 +527,182 @@ def render_stickv_endpoint(
     proj = load_stickv_project(state.settings.workspace_dir, slug)
     if not proj.beats:
         raise Unprocessable("Kịch bản StickV chưa có beat nào để dựng")
-    job = state.jobs.submit_stickv_render(slug, preview=body.preview)
+    job = state.jobs.submit_stickv_render(
+        slug,
+        preview=body.preview,
+        outro=body.outro,
+        thumbnail_preset=body.thumbnail_preset,
+    )
     return {"job_id": job.id, "slug": slug, "preview": body.preview}
+
+
+@router.get("/stickv/{slug}/publish-kit")
+def get_stickv_publish_kit(slug: str, state: State) -> dict[str, Any]:
+    """Lấy Publish Kit Pro của dự án StickV (ưu tiên file đã lưu trong `renders/`)."""
+    proj = load_stickv_project(state.settings.workspace_dir, slug)
+    renders_dir = stickv_project_dir(state.settings.workspace_dir, slug) / "renders"
+    kit_json = renders_dir / "publish_kit.json"
+    pub_txt = renders_dir / "publish.txt"
+    if kit_json.is_file():
+        try:
+            kit = PublishKit.from_dict(json.loads(kit_json.read_text(encoding="utf-8")))
+            text = (
+                pub_txt.read_text(encoding="utf-8")
+                if pub_txt.is_file()
+                else format_stickv_publish_text(proj, kit)
+            )
+            return {
+                "ok": True,
+                "slug": slug,
+                "publish_kit": kit.to_dict(),
+                "publish_text": text,
+            }
+        except Exception:
+            pass
+
+    kit = build_stickv_publish_kit(proj, use_llm=False)
+    text = format_stickv_publish_text(proj, kit)
+    return {
+        "ok": True,
+        "slug": slug,
+        "publish_kit": kit.to_dict(),
+        "publish_text": text,
+    }
+
+
+@router.post("/stickv/{slug}/publish-kit")
+def generate_stickv_publish_kit_api(
+    slug: str,
+    state: State,
+    body: StickvPublishKitBody | None = None,
+) -> dict[str, Any]:
+    """Tạo/làm mới Publish Kit Pro (`gemini-3.1-flash-lite` + fallback offline)."""
+    proj = load_stickv_project(state.settings.workspace_dir, slug)
+    req = body or StickvPublishKitBody()
+    renders_dir = stickv_project_dir(state.settings.workspace_dir, slug) / "renders"
+    kit = build_stickv_publish_kit(proj, use_llm=req.use_llm, timeout=15.0)
+    write_stickv_publish_kit(renders_dir, proj, kit)
+    pub_text = format_stickv_publish_text(proj, kit)
+
+    meta_p = renders_dir / "meta.json"
+    if meta_p.is_file():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            meta["publish_txt"] = "publish.txt"
+            meta["publish_kit"] = kit.to_dict()
+            meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "publish_kit": kit.to_dict(),
+        "publish_text": pub_text,
+    }
+
+
+@router.get("/stickv/{slug}/thumbnail-pro")
+def get_stickv_thumbnail_pro(slug: str, state: State) -> dict[str, Any]:
+    """Trả về preset đang chọn và URL cặp ảnh bìa `cover_9x16.jpg` + `youtube_3x2.jpg`."""
+    proj = load_stickv_project(state.settings.workspace_dir, slug)
+    renders_dir = stickv_project_dir(state.settings.workspace_dir, slug) / "renders"
+    c9 = renders_dir / "cover_9x16.jpg"
+    y3 = renders_dir / "youtube_3x2.jpg"
+    return {
+        "ok": True,
+        "slug": slug,
+        "title": proj.title,
+        "presets": list(THUMBNAIL_PRESETS),
+        "preset": normalize_thumbnail_preset(getattr(proj, "thumbnail_preset", None)),
+        "cover_9x16_url": f"/api/stickv/{slug}/renders/{c9.name}" if c9.is_file() else None,
+        "youtube_3x2_url": f"/api/stickv/{slug}/renders/{y3.name}" if y3.is_file() else None,
+    }
+
+
+@router.post("/stickv/{slug}/thumbnail-pro")
+def generate_stickv_thumbnail_pro_api(
+    slug: str,
+    state: State,
+    body: StickvThumbnailProBody | None = None,
+) -> dict[str, Any]:
+    """Tạo/tái sinh ảnh bìa High-CTR (`cover_9x16.jpg` + `youtube_3x2.jpg`) cho StickV."""
+    proj = load_stickv_project(state.settings.workspace_dir, slug)
+    req = body or StickvThumbnailProBody()
+    chosen_preset = (
+        normalize_thumbnail_preset(req.preset)
+        if req.preset is not None
+        else normalize_thumbnail_preset(getattr(proj, "thumbnail_preset", None))
+    )
+    if req.preset is not None and proj.thumbnail_preset != chosen_preset:
+        proj = save_stickv_project(
+            state.settings.workspace_dir,
+            proj.model_copy(update={"thumbnail_preset": chosen_preset}),
+        )
+
+    renders_dir = stickv_project_dir(state.settings.workspace_dir, slug) / "renders"
+    kit: PublishKit | None = None
+    kit_json = renders_dir / "publish_kit.json"
+    if kit_json.is_file():
+        try:
+            kit = PublishKit.from_dict(json.loads(kit_json.read_text(encoding="utf-8")))
+        except Exception:
+            kit = None
+    if kit is None:
+        kit = build_stickv_publish_kit(proj, use_llm=False)
+
+    brand_dir = getattr(state.jobs, "brand_dir", None) or BRAND_DIR
+    res = generate_stickv_thumbnails(
+        state.settings.workspace_dir,
+        slug,
+        proj,
+        brand_dir,
+        renders_dir,
+        hook_text=req.hook_text,
+        preset=chosen_preset,
+        publish_kit=kit,
+    )
+
+    meta_p = renders_dir / "meta.json"
+    if meta_p.is_file():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            meta["cover_9x16"] = res.cover_9x16.name
+            meta["youtube_3x2"] = res.youtube_3x2.name
+            meta["thumbnail_preset"] = res.preset
+            meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "preset": res.preset,
+        "hook_text": res.hook_text,
+        "cover_9x16": res.cover_9x16.name,
+        "youtube_3x2": res.youtube_3x2.name,
+        "cover_9x16_url": f"/api/stickv/{slug}/renders/{res.cover_9x16.name}",
+        "youtube_3x2_url": f"/api/stickv/{slug}/renders/{res.youtube_3x2.name}",
+        "text_bbox_9x16": list(res.text_bbox_9x16),
+        "brand_bbox_9x16": list(res.brand_bbox_9x16),
+    }
 
 
 @router.get("/stickv/{slug}/renders/{filename}")
 def serve_stickv_render(slug: str, filename: str, state: State) -> FileResponse:
-    if "/" in filename or "\\" in filename or ".." in filename:
+    if Path(filename).name != filename or "/" in filename or "\\" in filename or ".." in filename:
         raise Unprocessable("Tên tệp không hợp lệ")
     pdir = stickv_project_dir(state.settings.workspace_dir, slug)
     target = (pdir / "renders" / filename).resolve()
     if not target.is_file():
-        raise NotFound(f"Không tìm thấy video '{filename}'")
-    return FileResponse(target)
+        raise NotFound(f"Không tìm thấy tệp '{filename}'")
+    ext = target.suffix.lower()
+    media_types = {
+        ".mp4": "video/mp4",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".txt": "text/plain; charset=utf-8",
+        ".json": "application/json",
+    }
+    return FileResponse(target, media_type=media_types.get(ext))

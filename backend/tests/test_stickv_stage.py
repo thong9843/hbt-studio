@@ -304,13 +304,66 @@ def test_append_outro_both_aspects_and_dynamic_pose_discovery(tmp_path: Path) ->
     main_wav.write_bytes(b"wav")
 
     cmds: list[list[str]] = []
+    norm_calls: list[dict[str, object]] = []
+    join_calls: list[dict[str, object]] = []
+    concat_inputs: list[list[Path]] = []
 
     def fake_ff(cmd: list[str], *a, **kw):
         cmds.append(cmd)
         Path(cmd[-1]).write_bytes(b"final")
 
+    def fake_norm(src_outro: Path, out_mp4: Path, **kw):
+        norm_calls.append({"src": src_outro, "out": out_mp4, **kw})
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(b"norm")
+        return out_mp4
+
+    def fake_concat(clips, out_mp4: Path, **kw):
+        concat_inputs.append(list(clips))
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(b"joined-v")
+        return out_mp4
+
+    def fake_outro_wav(
+        outro_voice,
+        out_wav: Path,
+        workdir: Path,
+        *,
+        duration_s: float = 4.0,
+        sample_rate: int = 48000,
+    ):
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        out_wav.write_bytes(b"outro-wav")
+        return None
+
+    def fake_join_wav(
+        main_w: Path,
+        outro_w: Path,
+        out_wav: Path,
+        *,
+        crossfade_s: float = 0.5,
+        sample_rate: int = 48000,
+        normalize_lufs: bool = False,
+    ):
+        join_calls.append(
+            {
+                "main": main_w,
+                "outro": outro_w,
+                "crossfade_s": crossfade_s,
+                "sample_rate": sample_rate,
+                "normalize_lufs": normalize_lufs,
+            }
+        )
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        out_wav.write_bytes(b"joined-wav")
+        return 14.0
+
     with (
-        patch("hbt.stickv.render.build_outro_audio"),
+        patch("hbt.stickv.render.normalize_outro_clip", side_effect=fake_norm),
+        patch("hbt.stickv.render.concat_video_clips_copy", side_effect=fake_concat),
+        patch("hbt.stickv.render.build_outro_audio_48k", side_effect=fake_outro_wav),
+        patch("hbt.stickv.render.join_audio_48k", side_effect=fake_join_wav),
+        patch("hbt.stickv.render.media_duration", return_value=14.0),
         patch("hbt.stickv.render.measure_audio_duration", return_value=10.0),
         patch("hbt.stickv.render.run_ffmpeg", side_effect=fake_ff),
     ):
@@ -326,9 +379,11 @@ def test_append_outro_both_aspects_and_dynamic_pose_discovery(tmp_path: Path) ->
             library_dir=lib,
             chunks_dir=chunks,
         )
-        fc_916 = cmds[-1][cmds[-1].index("-filter_complex") + 1]
-        assert "xfade=transition=fade:duration=0.5" in fc_916
-        assert "acrossfade=d=0.5" in fc_916
+        assert norm_calls[-1]["trim_start_s"] == 0.12
+        assert norm_calls[-1]["width"] == 1080 and norm_calls[-1]["height"] == 1920
+        assert join_calls[-1]["crossfade_s"] == 0.0
+        assert join_calls[-1]["normalize_lufs"] is True
+        assert "-c:v" in cmds[-1] and "copy" in cmds[-1]
 
         _append_outro(
             main_mp4=main_mp4,
@@ -342,10 +397,12 @@ def test_append_outro_both_aspects_and_dynamic_pose_discovery(tmp_path: Path) ->
             library_dir=lib,
             chunks_dir=chunks,
         )
-        fc_169 = cmds[-1][cmds[-1].index("-filter_complex") + 1]
-        assert "#B22228" in fc_169
-        assert "xfade=transition=fade:duration=0.5" in fc_169
-        assert ",fps=60[vout]" in fc_169
+        # 16:9 tự chuẩn hóa kèm trim=start=0.120 và nền đỏ #B22228
+        cmd_norm_169 = cmds[-2]
+        vf_169 = cmd_norm_169[cmd_norm_169.index("-vf") + 1]
+        assert "#B22228" in vf_169
+        assert "trim=start=0.120" in vf_169
+        assert "15360" in cmd_norm_169
 
         (brand / "outro" / "outro_4s_60fps.mp4").write_bytes(b"outro60")
         _append_outro(
@@ -360,9 +417,8 @@ def test_append_outro_both_aspects_and_dynamic_pose_discovery(tmp_path: Path) ->
             library_dir=lib,
             chunks_dir=chunks,
         )
-        assert any("outro_4s_60fps.mp4" in arg for arg in cmds[-1])
-        fc_60 = cmds[-1][cmds[-1].index("-filter_complex") + 1]
-        assert ",fps=60[vout]" in fc_60
+        assert Path(str(norm_calls[-1]["src"])).name == "outro_4s_60fps.mp4"
+        assert len(concat_inputs[-1]) == 2
 
 
 def test_natural_speech_pauses_and_locked_karaoke(tmp_path: Path) -> None:
