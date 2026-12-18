@@ -1,0 +1,12 @@
+[
+  {
+    "pattern": "(?<![A-Za-z0-9À-ỹ])area\\s+51(?![A-Za-z0-9À-ỹ])",
+    "spoken": "khu vực năm mươi mốt"
+  },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])herodotus(?![A-Za-z0-9À-ỹ])", "spoken": "hê rô đô tút" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])nineveh(?![A-Za-z0-9À-ỹ])", "spoken": "ni nơ ve" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])babylon(?![A-Za-z0-9À-ỹ])", "spoken": "ba bi lon" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])pharaoh(?![A-Za-z0-9À-ỹ])", "spoken": "pha ra ông" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])kheops(?![A-Za-z0-9À-ỹ])", "spoken": "khê ốp" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])nevada(?![A-Za-z0-9À-ỹ])", "spoken": "nê va đa" }
+]

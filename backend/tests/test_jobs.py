@@ -250,6 +250,26 @@ def test_real_preview_job_end_to_end(env):
     m.shutdown()
 
 
+def test_post_finish_emit_and_progress_are_ignored(env):
+    fake = FakeRender()
+    m = manager(env, fake)
+    job = m.submit("demo")
+    assert fake.started.wait(5)
+    m.cancel(job.id)
+    events_before = list(job.events_since(0))
+    assert events_before[-1][0] == "end"
+    progress_before = job.progress
+    step_before = job.step
+
+    job._progress(99, "Trễ", "không được ghi sau khi kết thúc")
+    job._emit("progress", {"progress": 100, "step": "Trễ", "message": "muộn"})
+
+    assert job.events_since(0) == events_before
+    assert job.progress == progress_before
+    assert job.step == step_before
+    m.shutdown()
+
+
 @needs_ffmpeg
 @pytest.mark.slow
 def test_real_head_preview_job_reports_seconds_and_no_srt(tmp_path):

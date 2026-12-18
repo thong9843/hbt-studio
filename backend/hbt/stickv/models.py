@@ -61,6 +61,7 @@ StickvBoardType = Literal[
 StickvSfxTag = Literal["none", "whoosh", "pop", "vine_boom", "ding"]
 StickvFacing = Literal["left", "right"]
 StickvVisualMode = Literal["real_photo", "editorial_illustration"]
+StickvThumbnailPreset = Literal["editorial_hook", "red_spotlight", "split_contrast"]
 
 STICKV_ASPECT_SIZES: dict[StickvAspect, tuple[int, int]] = {
     "9:16": (1080, 1920),
@@ -175,6 +176,8 @@ class StickvProject(BaseModel):
     music_mood: str = Field(default="curious_science", max_length=60)
     pause_scale: float = Field(default=1.0, ge=0.5, le=2.0)
     outro: bool = True
+    thumbnail_preset: StickvThumbnailPreset = "editorial_hook"
+    custom_cover: str | None = None
     gemini_model: str = Field(default="", max_length=120)
     target_minutes: float = Field(default=1.0, ge=0.25, le=20.0)
     chapters: list[dict[str, Any]] = Field(default_factory=list)

@@ -18,7 +18,8 @@ import type {
 } from '../../api/types';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { ErrorNote } from '../../components/ErrorNote';
-import { SafeZoneOverlay, SafeZoneToolbar, useSafeZone } from '../../components/SafeZoneOverlay';
+import { SafeZoneOverlay, SafeZoneToolbar } from '../../components/SafeZoneOverlay';
+import { useSafeZone } from '../../hooks/useSafeZone';
 import { StudioTopBar } from '../../components/studio/StudioTopBar';
 import { CopyIcon, DownloadIcon, SparklesIcon } from '../../components/icons';
 import { Badge } from '../../components/ui/Badge';

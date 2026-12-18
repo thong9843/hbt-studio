@@ -52,6 +52,7 @@ class StoryBeatSpec:
     sfx_query: str | None
     orig_audio_mode: OrigAudioMode
     evidence_mode: EvidenceMode
+    visual_focus: str = "general"
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class StoryPlan:
     director_model_used: str
     central_subject: str = ""
     talking_head_cabin_shot_ids: tuple[str, ...] = ()
+    era_year_hint: int | None = None
 
 
 @dataclass(frozen=True)

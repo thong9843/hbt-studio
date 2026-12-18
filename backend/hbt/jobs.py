@@ -127,6 +127,8 @@ class Job:
 
     def _emit(self, kind: str, data: dict) -> None:
         with self._lock:
+            if self.status in FINISHED:
+                return
             now = time.time()
             self.last_heartbeat = now
             self.updated_at = now
@@ -134,6 +136,8 @@ class Job:
 
     def _progress(self, pct: float, step: str, message: str, **extra: Any) -> None:
         with self._lock:
+            if self.status in FINISHED:
+                return
             now = time.time()
             self.last_heartbeat = now
             self.updated_at = now
@@ -739,7 +743,14 @@ class JobManager:
         )
         return self._enqueue(job)
 
-    def submit_stickv_render(self, slug: str, *, preview: bool = False) -> Job:
+    def submit_stickv_render(
+        self,
+        slug: str,
+        *,
+        preview: bool = False,
+        outro: bool | None = None,
+        thumbnail_preset: str | None = None,
+    ) -> Job:
         if self.is_busy(slug):
             raise Conflict("Dự án StickV đang bận, hãy đợi xong hoặc huỷ")
         if self._tool_check is not None:
@@ -760,7 +771,7 @@ class JobManager:
             preview,
             None,
             None,
-            False,
+            outro,
             kind="stickv",
             mode="preview" if preview else "final",
             stage="Sinh giọng VieNeu-TTS",
@@ -770,6 +781,8 @@ class JobManager:
             title=proj_title,
             route=f"/stickv?slug={slug}",
         )
+        job.stickv_outro = outro  # type: ignore[attr-defined]
+        job.stickv_thumbnail_preset = thumbnail_preset  # type: ignore[attr-defined]
         job._progress(
             2.0,
             "Sinh giọng VieNeu-TTS",
