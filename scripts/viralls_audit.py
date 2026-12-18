@@ -39,14 +39,16 @@ from hbt.viralls.contracts import VirallsRenderResult
 from hbt.viralls.director.blueprint import (
     detect_dangling_anaphora,
     detect_early_spoiler,
-    extract_era_year_hint,
+    extract_era_year_info,
     validate_viral_blueprint,
 )
 from hbt.viralls.director.ingest import discover_sources_for_topic, ingest_source
 from hbt.viralls.director.story_director import (
+    check_pause_listen_boundaries,
     compute_tile_dhash64,
     dhash_hamming,
     generate_viralls_script,
+    validate_numeric_consistency,
 )
 from hbt.viralls.media.wikimedia_filter import (
     _era_mismatch_blocked,
@@ -419,13 +421,22 @@ def _measure_geometry_and_grid(
             bright = (
                 (band[:, :, 0] > 180) & (band[:, :, 1] > 170) & (band[:, :, 2] > 70)
             )
-            row_cxs: list[float] = []
+            row_spans: list[tuple[int, int, int]] = []
             for r in range(bright.shape[0]):
                 cols = np.flatnonzero(bright[r])
                 if len(cols) >= 8:
-                    row_cxs.append(80.0 + (int(cols[0]) + int(cols[-1])) / 2.0)
-            if row_cxs:
-                headline_cxs.append(float(np.median(row_cxs)))
+                    row_spans.append((len(cols), int(cols[0]), int(cols[-1])))
+            if row_spans:
+                max_cols = max(w for w, _, _ in row_spans)
+                # Bỏ qua các hàng dấu tiếng Việt rời rạc hẹp (< 25% bề rộng dòng chính)
+                kept = [
+                    (x0, x1)
+                    for w, x0, x1 in row_spans
+                    if w >= max(24, int(max_cols * 0.25))
+                ] or [(x0, x1) for _, x0, x1 in row_spans]
+                x_min = 80.0 + min(x0 for x0, _ in kept)
+                x_max = 80.0 + max(x1 for _, x1 in kept)
+                headline_cxs.append((x_min + x_max) / 2.0)
 
         # Đo tâm & biên phải Karaoke từ diff vs baked backdrop (headline_frame) hoặc pill region
         ky_lo = max(0, layout.karaoke_bottom_y - 120)
@@ -609,7 +620,7 @@ def _prepare_project_for_case(
             if script_res.story_blueprint
             else ""
         )
-        era_hint = extract_era_year_hint(
+        era_hint, explicit_era = extract_era_year_info(
             subj,
             src_meta.original_title,
             story_angle,
@@ -622,6 +633,7 @@ def _prepare_project_for_case(
             shots=script_res.shots or src_meta.shots,
             story_subject=subj,
             era_year_hint=era_hint,
+            explicit_model_year=explicit_era,
         )
     eff_source = src_meta.model_copy(
         update={
@@ -655,6 +667,8 @@ def _prepare_project_for_case(
             burned_in_text_banned_ids=script_res.burned_in_text_banned_ids,
             off_topic_meme_banned_ids=script_res.off_topic_meme_banned_ids,
             off_topic_brand_banned_ids=script_res.off_topic_brand_banned_ids,
+            numeric_consistency_violations=script_res.numeric_consistency_violations,
+            numeric_auto_repairs=script_res.numeric_auto_repairs,
             story_blueprint=script_res.story_blueprint,
         ),
         thumbnail=script_res.thumbnail
@@ -816,7 +830,7 @@ def run_single_audit(
             brand_dir=BRAND_DIR,
         )
 
-    era_hint = extract_era_year_hint(
+    era_hint, explicit_era = extract_era_year_info(
         proj.script_meta.central_subject,
         proj.source.original_title,
         proj.source.story_angle,
@@ -833,8 +847,42 @@ def run_single_audit(
             f"{wc.get('title', '')} {wc.get('artist', '')}",
             era_year_hint=era_hint,
             story_subject=proj.script_meta.central_subject or proj.style.headline_text,
+            explicit_model_year=explicit_era,
         )
     ]
+    bp_dict = (
+        proj.script_meta.story_blueprint.model_dump()
+        if proj.script_meta.story_blueprint is not None
+        else {}
+    )
+    _vb, num_viols, _ = validate_numeric_consistency(
+        {
+            "central_subject": proj.script_meta.central_subject,
+            "core_thesis": proj.script_meta.core_thesis,
+            **bp_dict,
+        },
+        proj.beats,
+        transcript=proj.source.transcript,
+        extra_sources=(
+            proj.source.original_title,
+            proj.source.story_angle,
+            proj.source.topic_prompt,
+            proj.source.context_notes,
+        ),
+        auto_repair=False,
+    )
+    pl_src = pdir / "build" / "source.mp4"
+    pause_check = check_pause_listen_boundaries(
+        proj.beats,
+        pl_src if pl_src.is_file() else None,
+    )
+    stat_beats = [b for b in proj.beats if b.stat_callout]
+    stat_callout_ok = len(stat_beats) <= 2 and all(
+        len((b.stat_callout or "").strip()) <= 16
+        and b.slot_type in ("tension_clue", "twist_reveal")
+        and b.orig_audio_mode != "pause_listen"
+        for b in stat_beats
+    )
 
     raw_dict = proj.model_dump()
     raw_dict["story_blueprint"] = (raw_dict.get("script_meta") or {}).get(
@@ -878,6 +926,8 @@ def run_single_audit(
                     "src_start": b.src_start,
                     "src_end": b.src_end,
                     "voice": b.voice,
+                    "stat_callout": b.stat_callout,
+                    "visual_intent": b.visual_intent,
                     "broll_query": b.broll_query,
                     "broll_credit": b.broll_credit,
                 }
@@ -945,7 +995,15 @@ def run_single_audit(
             "youtube_3x2_size": y3_size,
             "meta_json": meta_obj,
             "era_year_hint": era_hint,
+            "explicit_model_year": explicit_era,
             "era_wiki_violations": era_wiki_violations,
+            "numeric_consistency_violations": num_viols,
+            "numeric_auto_repairs": proj.script_meta.numeric_auto_repairs,
+            "pause_listen_boundary_check": pause_check,
+            "stat_callouts": [
+                {"beat_id": b.id, "slot": b.slot_type, "stat_callout": b.stat_callout}
+                for b in stat_beats
+            ],
             "render_peak_cpu": res.render_peak_cpu if res else 0.0,
             "render_peak_rss": res.render_peak_rss if res else 0.0,
             "render_wall_s": res.render_wall_s if res else 0.0,
@@ -1024,6 +1082,9 @@ def run_single_audit(
         "wave5_outro_no_black": outro_ok,
         "wave5_packaging_complete": packaging_ok,
         "wave5_era_matched_wiki": len(era_wiki_violations) == 0,
+        "q1_numeric_consistency": len(num_viols) == 0,
+        "q1_pause_listen_clean_boundary": bool(pause_check["clean"]),
+        "q1_stat_callout_safe": stat_callout_ok,
     }
     report["checks"] = checks
     report["all_pass"] = all(checks.values())

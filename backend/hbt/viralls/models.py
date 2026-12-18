@@ -302,6 +302,7 @@ class VirallsBeat(BaseModel):
     impact_offset_ratio: float = Field(default=0.65, ge=0.0, le=1.0)
     focus_xy: tuple[float, float] = (0.5, 0.5)
     callout_text: str | None = None
+    stat_callout: str | None = None
     sfx_query: str | None = None
     shot_ids: list[str] = Field(default_factory=list)
     focus_shot_id: str | None = None
@@ -377,6 +378,8 @@ class ScriptMeta(BaseModel):
     burned_in_text_banned_ids: list[str] = Field(default_factory=list)
     off_topic_meme_banned_ids: list[str] = Field(default_factory=list)
     off_topic_brand_banned_ids: list[str] = Field(default_factory=list)
+    numeric_consistency_violations: list[dict[str, Any]] = Field(default_factory=list)
+    numeric_auto_repairs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class VirallsProject(BaseModel):
@@ -456,6 +459,8 @@ class VirallsScriptResult(BaseModel):
     burned_in_text_banned_ids: list[str] = Field(default_factory=list)
     off_topic_meme_banned_ids: list[str] = Field(default_factory=list)
     off_topic_brand_banned_ids: list[str] = Field(default_factory=list)
+    numeric_consistency_violations: list[dict[str, Any]] = Field(default_factory=list)
+    numeric_auto_repairs: list[dict[str, Any]] = Field(default_factory=list)
     talking_head_cabin_shot_ids: list[str] = Field(default_factory=list)
     story_blueprint: StoryBlueprint | None = None
     central_subject: str = ""
@@ -464,5 +469,7 @@ class VirallsScriptResult(BaseModel):
     model: str = VIRALLS_AI_MODEL
     director_model_used: str = ""
     wikimedia_credits: list[WikimediaCredit] = Field(default_factory=list)
+    numeric_consistency_violations: list[dict[str, Any]] = Field(default_factory=list)
+    numeric_auto_repairs: list[dict[str, Any]] = Field(default_factory=list)
     used_fallback: bool = False
     fallback_reason: str = ""
