@@ -47,6 +47,7 @@ class LayoutSpec:
     karaoke_center_x: int
     karaoke_bottom_y: int
     wikimedia_badge_margin: int
+    stat_callout_rect: tuple[int, int, int, int]
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -59,6 +60,7 @@ class LayoutSpec:
             "is_full_bleed": self.is_full_bleed,
             "has_headline": self.has_headline,
             "stage_rect": list(self.stage_rect),
+            "stat_callout_rect": list(self.stat_callout_rect),
             "karaoke_center_x": self.karaoke_center_x,
             "headline_center_x": self.headline_center_x,
         }
@@ -95,6 +97,9 @@ def compute_layout_spec(
         headline_y = safe_top
         credit_y = safe_top + max(6, int(round(10 * sy)))
         karaoke_bottom_y = safe_bottom - max(18, int(round(28 * sy)))
+        sc_w = min(int(round(440 * sx)), text_max_w)
+        sc_h = max(36, int(round(64 * sy)))
+        stat_callout_rect = (text_left, karaoke_bottom_y - int(round(210 * sy)), sc_w, sc_h)
     else:
         # Khóa cứng khung 16:9 đối xứng quanh 540px cho mọi beat (cả nguồn lẫn Wikimedia)
         card_w = min(width - max(16, int(round(76 * sx))), int(round(1004 * sx)))
@@ -111,6 +116,13 @@ def compute_layout_spec(
         karaoke_bottom_y = min(
             safe_bottom - max(12, int(round(18 * sy))),
             card_y + card_h + int(round(215 * sy)),
+        )
+        sc_margin = max(14, int(round(20 * sx)))
+        stat_callout_rect = (
+            card_x + sc_margin,
+            card_y + sc_margin,
+            min(int(round(420 * sx)), max(120, card_w // 2)),
+            max(36, int(round(64 * sy))),
         )
 
     return LayoutSpec(
@@ -136,4 +148,5 @@ def compute_layout_spec(
         karaoke_center_x=center_x,
         karaoke_bottom_y=karaoke_bottom_y,
         wikimedia_badge_margin=max(8, int(round(14 * sx))),
+        stat_callout_rect=stat_callout_rect,
     )

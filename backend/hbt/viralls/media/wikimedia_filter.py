@@ -21,7 +21,10 @@ from hbt.shared.online_sources.reference_images import (
     score_candidate_relevance,
     search_wikimedia_images,
 )
-from hbt.viralls.director.blueprint import extract_era_year_hint, fold_plain_vi
+from hbt.viralls.director.blueprint import (
+    extract_era_year_info,
+    fold_plain_vi,
+)
 from hbt.viralls.director.story_director import (
     compute_tile_dhash64,
     dhash_hamming,
@@ -66,7 +69,7 @@ _NON_PHOTO_RE = re.compile(
 )
 _VINTAGE_RE = re.compile(
     r"(?i)\b(?:19[5-8]\d|512\s*bb|250\s*gto|275\s*gtb|308\s*gtb|328\s*gtb|"
-    r"testarossa|dino\s*246|daytona\s*365|countach|miura|museum|vintage|classic|antique|oldtimer)\b"
+    r"testarossa|dino\s*246|daytona\s*365|countach|miura|museum|vintage|classic|classical|antique|oldtimer)\b"
 )
 _JUNK_VEHICLE_RE = re.compile(
     r"(?i)\b(?:convertible|roadster|cabriolet|pickup\s+truck|old\s+truck|"
@@ -84,19 +87,23 @@ _MODERN_HINT_RE = re.compile(
 _EXIF_DATE_RE = re.compile(r"\b(?:\d{4}[-_]\d{2}[-_]\d{2}|\d{2}[-_]\d{2}[-_]\d{4})\b")
 _ERA_CAND_YEAR_RE = re.compile(r"\b(19[5-9]\d|20[0-2]\d)\b")
 _CRV_OLD_GEN_RE = re.compile(
-    r"(?i)\b(?:rd[1-8]|1st\s+gen(?:eration)?|first\s+generation|"
+    r"(?i)\b(?:rd[1-9]|1st\s+gen(?:eration)?|first\s+generation|"
     r"2nd\s+gen(?:eration)?|second\s+generation|mark\s*[i12]|mk\s*[12]|"
     r"spare\s+tire|spare\s+wheel|tailgate\s+spare|rear\s+spare)\b"
 )
 _CAMRY_OLD_GEN_RE = re.compile(
-    r"(?i)\b(?:xv[1-4]0|v[1-4]0|[1-6](?:st|nd|rd|th)\s+gen(?:eration)?|"
-    r"first\s+generation|second\s+generation|third\s+generation|fourth\s+generation)\b"
+    r"(?i)\b(?:xv[1-5]0|v[1-4]0|acv[34]0|gsv40|ahv40|asv50|avv50|classical|"
+    r"[1-7](?:st|nd|rd|th)\s+gen(?:eration)?|"
+    r"first\s+generation|second\s+generation|third\s+generation|"
+    r"fourth\s+generation|fifth\s+generation|sixth\s+generation|seventh\s+generation)\b"
 )
+_OLD_CHASSIS_ANY_RE = re.compile(r"(?i)\b(?:xv[1-4]0|rd[1-8]|acv40|gsv40)\b")
 _VINTAGE_REQUEST_TOKENS: tuple[str, ...] = (
     "doi cu",
     "doi dau",
     "ngay xua",
     "the he dau",
+    "the he truoc",
     "co dien",
     "vintage",
     "classic",
@@ -202,36 +209,51 @@ def _era_mismatch_blocked(
     story_subject: str,
     voice: str = "",
     query: str = "",
+    explicit_model_year: bool | None = None,
 ) -> bool:
-    """Chặn ảnh Wikimedia lệch thế hệ/niên đại quá xa so với `era_year_hint`."""
+    """Chặn ảnh Wikimedia lệch thế hệ/niên đại (`[y-4, y+3]` đời cụ thể; `[y-3, y+4]` theo tuổi)."""
     if era_year_hint is None or _narration_requests_vintage(voice, query):
         return False
+    is_explicit = (
+        explicit_model_year
+        if explicit_model_year is not None
+        else bool(re.search(r"\b20(?:0[7-9]|[12]\d)\b", story_subject or ""))
+    )
     cand_years = _extract_model_years(haystack)
     if cand_years:
-        if max(cand_years) < era_year_hint - 6 or min(cand_years) < era_year_hint - 8:
+        lo_tol, hi_tol = (4, 3) if is_explicit else (3, 4)
+        if min(cand_years) < era_year_hint - lo_tol or max(cand_years) < era_year_hint - lo_tol:
             return True
-        if min(cand_years) > era_year_hint + 6:
+        if min(cand_years) > era_year_hint + hi_tol:
             return True
+    hay_str = haystack or ""
+    if era_year_hint >= 2012 and _OLD_CHASSIS_ANY_RE.search(hay_str):
+        return True
     subj_low = (story_subject or "").lower()
     if era_year_hint >= 2012 and ("cr-v" in subj_low or "crv" in subj_low):
-        if _CRV_OLD_GEN_RE.search(haystack or ""):
+        if _CRV_OLD_GEN_RE.search(hay_str):
             return True
     if era_year_hint >= 2018 and "camry" in subj_low:
-        if _CAMRY_OLD_GEN_RE.search(haystack or ""):
+        if _CAMRY_OLD_GEN_RE.search(hay_str):
             return True
     return False
 
 
-def _era_score_adjustment(cand: dict[str, Any], era_year_hint: int | None) -> float:
+def _era_score_adjustment(
+    cand: dict[str, Any],
+    era_year_hint: int | None,
+    *,
+    explicit_model_year: bool = False,
+) -> float:
     if era_year_hint is None:
         return 0.0
     hay = f"{cand.get('title', '')} {cand.get('description', '')}"
     cand_years = _extract_model_years(hay)
     if not cand_years:
-        return -0.10
+        return -0.20 if explicit_model_year else -0.10
     best_dist = min(abs(y - era_year_hint) for y in cand_years)
     if best_dist <= 3:
-        return 0.25
+        return 0.35 if explicit_model_year else 0.25
     return 0.0
 
 
@@ -245,6 +267,7 @@ def _passes_positive_gate(
     allow_vintage: bool,
     era_year_hint: int | None = None,
     voice: str = "",
+    explicit_model_year: bool | None = None,
 ) -> bool:
     title = str(cand.get("title") or "")
     desc = str(cand.get("description") or "")
@@ -276,6 +299,7 @@ def _passes_positive_gate(
         story_subject=story_subject or entity,
         voice=voice,
         query=query,
+        explicit_model_year=explicit_model_year,
     ):
         return False
     # Chặn ảnh đồng hồ/vô-lăng/khoang máy chung chung trừ khi tiêu đề file ghi đích danh mẫu xe
@@ -339,16 +363,19 @@ def resolve_wikimedia_for_beat(
     used_series: set[tuple[str, str]],
     transport: httpx.BaseTransport | None = None,
     era_year_hint: int | None = None,
+    explicit_model_year: bool | None = None,
 ) -> tuple[Path, WikimediaCredit] | None:
     """Tìm đúng 1 ảnh Wikimedia chụp thật khớp dương tính thực thể cho 1 beat."""
     raw_q = (query or entity or story_subject).strip()
     if not raw_q:
         return None
     subj_clean = (story_subject or "").strip()
-    eff_era = (
-        era_year_hint
-        if era_year_hint is not None
-        else extract_era_year_hint(subj_clean, raw_q, voice)
+    inf_era, inf_explicit = extract_era_year_info(subj_clean, raw_q, voice)
+    eff_era = era_year_hint if era_year_hint is not None else inf_era
+    eff_explicit = (
+        explicit_model_year
+        if explicit_model_year is not None
+        else (inf_explicit or bool(re.search(r"\b20(?:0[7-9]|[12]\d)\b", subj_clean)))
     )
     if subj_clean and not subject_matches_candidate(subj_clean, raw_q):
         q = f"{subj_clean} {raw_q}".strip()
@@ -362,7 +389,11 @@ def resolve_wikimedia_for_beat(
 
     http = httpx.Client(timeout=8.0, follow_redirects=True, transport=transport)
     try:
-        cands = search_wikimedia_images(q, limit=12, client=http)
+        cands: list[dict[str, Any]] = []
+        if eff_explicit and eff_era is not None and str(eff_era) not in q:
+            cands = search_wikimedia_images(f"{q} {eff_era}", limit=12, client=http)
+        if not cands:
+            cands = search_wikimedia_images(q, limit=12, client=http)
         if not cands and subj_clean and subj_clean.lower() != q.lower():
             cands = search_wikimedia_images(subj_clean, limit=12, client=http)
         if not cands and entity and entity != q:
@@ -383,11 +414,12 @@ def resolve_wikimedia_for_beat(
                 allow_vintage=allow_vintage,
                 era_year_hint=eff_era,
                 voice=voice,
+                explicit_model_year=eff_explicit,
             )
         ),
         key=lambda c: (
             score_candidate_relevance(c, q, entity or subj_clean)
-            + _era_score_adjustment(c, eff_era)
+            + _era_score_adjustment(c, eff_era, explicit_model_year=eff_explicit)
         ),
         reverse=True,
     )
@@ -432,6 +464,7 @@ def resolve_wikimedia_for_beats(
     shots: Sequence[ShotInfo] = (),
     story_subject: str = "",
     era_year_hint: int | None = None,
+    explicit_model_year: bool | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[list[VirallsBeat], list[WikimediaCredit]]:
     """Cấp ảnh Wikimedia dương tính cho các `VirallsBeat(visual_source='wikimedia_photo')`."""
@@ -468,6 +501,7 @@ def resolve_wikimedia_for_beats(
             used_series=used_series,
             transport=transport,
             era_year_hint=era_year_hint,
+            explicit_model_year=explicit_model_year,
         )
         if res is not None:
             dest, cred = res

@@ -354,14 +354,14 @@ def infer_visual_focus(text: str, *, is_talking_head_cabin: bool = False) -> str
     return "general"
 
 
-def extract_era_year_hint(*texts: str, reference_year: int = 2025) -> int | None:
-    """Suy ra năm đời sản phẩm mục tiêu từ tên thực thể hoặc tuổi xe (vd `10 năm tuổi` -> 2015)."""
+def extract_era_year_info(*texts: str, reference_year: int = 2025) -> tuple[int | None, bool]:
+    """Trả về `(era_year_hint, is_explicit_model_year)` từ năm đời xe hoặc tuổi xe."""
     for txt in texts:
         m = _EXPLICIT_ERA_YEAR_RE.search(txt or "")
         if m:
             yr = int(m.group(1))
             if 2007 <= yr <= reference_year + 2:
-                return yr
+                return yr, True
     for txt in texts:
         folded = fold_plain_vi(txt or "")
         m_age = _AGE_YEARS_RE.search(folded)
@@ -369,8 +369,14 @@ def extract_era_year_hint(*texts: str, reference_year: int = 2025) -> int | None
             raw_age = m_age.group(1) or m_age.group(2)
             age = int(raw_age)
             if 1 <= age <= 25:
-                return reference_year - age
-    return None
+                return reference_year - age, False
+    return None, False
+
+
+def extract_era_year_hint(*texts: str, reference_year: int = 2025) -> int | None:
+    """Suy ra năm đời sản phẩm mục tiêu từ tên thực thể hoặc tuổi xe (vd `10 năm tuổi` -> 2015)."""
+    yr, _is_explicit = extract_era_year_info(*texts, reference_year=reference_year)
+    return yr
 
 
 def resolve_viralls_director_model(requested: str | None = None) -> list[str]:
