@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
@@ -14,6 +15,14 @@ from pydantic import BaseModel, Field
 from hbt.api.deps import State
 from hbt.chatting.llm import DEFAULT_MODEL, GeminiChatClient, sanitize_chat_raw
 from hbt.chatting.models import ChatDoc, Message
+from hbt.chatting.packaging import (
+    THUMBNAIL_PRESETS,
+    build_chatting_publish_kit,
+    format_chatting_publish_text,
+    generate_chatting_thumbnails,
+    write_chatting_publish_kit,
+)
+from hbt.chatting.radar import discover_chat_ideas
 from hbt.chatting.service import (
     detect_chat_media_type,
     download_and_attach_chat_media,
@@ -32,6 +41,9 @@ from hbt.chatting.store import (
     save_job,
     save_source,
 )
+from hbt.config import BRAND_DIR
+from hbt.shared.publish_kit import PublishKit
+from hbt.shared.thumbnail_pro import ThumbnailPreset, normalize_thumbnail_preset
 
 router = APIRouter(tags=["chatting"])
 
@@ -58,11 +70,39 @@ class RerollAssetBody(BaseModel):
 class RenderChatBody(BaseModel):
     preview: bool = False
     aspect_mode: Literal["fill", "fit"] | None = None
+    outro: bool | None = None
+    thumbnail_preset: ThumbnailPreset | None = None
+
+
+class DiscoverChatBody(BaseModel):
+    source: Literal["reddit", "topic"] = "reddit"
+    topic_hint: str = Field(default="", max_length=200)
+    limit: int = Field(default=5, ge=1, le=8)
+
+
+class ChattingPublishKitBody(BaseModel):
+    use_llm: bool = True
+
+
+class ChattingThumbnailProBody(BaseModel):
+    preset: ThumbnailPreset | None = None
+    hook_text: str | None = None
 
 
 class MediaAttachBody(BaseModel):
     download_url: str = Field(min_length=8, max_length=2000)
     media_type: Literal["image", "video"] | None = None
+
+
+@router.post("/chatting/discover")
+def discover_chatting_ideas_api(body: DiscoverChatBody | None = None) -> dict[str, Any]:
+    """Story Radar & gợi ý truyện chat 1 chạm (Reddit JSON công khai hoặc từ khóa ngắn)."""
+    req = body or DiscoverChatBody()
+    return discover_chat_ideas(
+        source=req.source,
+        topic_hint=req.topic_hint,
+        limit=req.limit,
+    )
 
 
 @router.get("/chatting/status")
@@ -481,7 +521,11 @@ def render_chatting_project_api(slug: str, body: RenderChatBody, state: State) -
 
     try:
         job = state.jobs.submit_chatting_render(
-            slug=slug, preview=body.preview, aspect_mode=body.aspect_mode
+            slug=slug,
+            preview=body.preview,
+            aspect_mode=body.aspect_mode,
+            outro=body.outro,
+            thumbnail_preset=body.thumbnail_preset,
         )
     except Exception as e:
         raise HTTPException(status_code=409, detail=f"Không thể bắt đầu dựng: {e}") from e
@@ -490,6 +534,177 @@ def render_chatting_project_api(slug: str, body: RenderChatBody, state: State) -
         "job_id": job.id,
         "slug": slug,
         "preview": body.preview,
+    }
+
+
+@router.get("/chatting/{slug}/publish-kit")
+def get_chatting_publish_kit(slug: str, state: State) -> dict[str, Any]:
+    """Trả về gói Publish Kit Pro của dự án Chatting (ưu tiên file đã xuất)."""
+    try:
+        doc = load_chat(state.settings.workspace_dir, slug)
+    except FileNotFoundError as err:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}") from err
+
+    renders_dir = get_project_dir(state.settings.workspace_dir, slug) / "renders"
+    source_data = load_source(state.settings.workspace_dir, slug)
+    kit_json = renders_dir / "publish_kit.json"
+    pub_txt = renders_dir / "publish.txt"
+
+    if kit_json.is_file():
+        try:
+            kit = PublishKit.from_dict(json.loads(kit_json.read_text(encoding="utf-8")))
+            text = (
+                pub_txt.read_text(encoding="utf-8")
+                if pub_txt.is_file()
+                else format_chatting_publish_text(doc, kit, source_data)
+            )
+            return {
+                "ok": True,
+                "slug": slug,
+                "publish_kit": kit.to_dict(),
+                "publish_text": text,
+            }
+        except Exception:
+            pass
+
+    kit = build_chatting_publish_kit(doc, source_data, use_llm=False)
+    text = format_chatting_publish_text(doc, kit, source_data)
+    return {
+        "ok": True,
+        "slug": slug,
+        "publish_kit": kit.to_dict(),
+        "publish_text": text,
+    }
+
+
+@router.post("/chatting/{slug}/publish-kit")
+def generate_chatting_publish_kit_api(
+    slug: str,
+    state: State,
+    body: ChattingPublishKitBody | None = None,
+) -> dict[str, Any]:
+    """Tạo/làm mới Publish Kit Pro (`gemini-3.1-flash-lite` + fallback offline)."""
+    try:
+        doc = load_chat(state.settings.workspace_dir, slug)
+    except FileNotFoundError as err:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}") from err
+
+    req = body or ChattingPublishKitBody()
+    renders_dir = get_project_dir(state.settings.workspace_dir, slug) / "renders"
+    source_data = load_source(state.settings.workspace_dir, slug)
+    kit = build_chatting_publish_kit(doc, source_data, use_llm=req.use_llm, timeout=15.0)
+    write_chatting_publish_kit(renders_dir, doc, kit, source_data)
+    pub_text = format_chatting_publish_text(doc, kit, source_data)
+
+    meta_p = renders_dir / "meta.json"
+    if meta_p.is_file():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            meta["publish_txt"] = "publish.txt"
+            meta["publish_kit"] = kit.to_dict()
+            meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "publish_kit": kit.to_dict(),
+        "publish_text": pub_text,
+    }
+
+
+@router.get("/chatting/{slug}/thumbnail-pro")
+def get_chatting_thumbnail_pro(slug: str, state: State) -> dict[str, Any]:
+    """Trả về preset đang chọn và URL cặp ảnh bìa `cover_9x16.jpg` + `youtube_3x2.jpg`."""
+    try:
+        doc = load_chat(state.settings.workspace_dir, slug)
+    except FileNotFoundError as err:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}") from err
+
+    renders_dir = get_project_dir(state.settings.workspace_dir, slug) / "renders"
+    c9 = renders_dir / "cover_9x16.jpg"
+    y3 = renders_dir / "youtube_3x2.jpg"
+    return {
+        "ok": True,
+        "slug": slug,
+        "title": doc.title,
+        "presets": list(THUMBNAIL_PRESETS),
+        "preset": normalize_thumbnail_preset(getattr(doc, "thumbnail_preset", None)),
+        "cover_9x16_url": f"/api/chatting/{slug}/renders/{c9.name}" if c9.is_file() else None,
+        "youtube_3x2_url": f"/api/chatting/{slug}/renders/{y3.name}" if y3.is_file() else None,
+    }
+
+
+@router.post("/chatting/{slug}/thumbnail-pro")
+def generate_chatting_thumbnail_pro_api(
+    slug: str,
+    state: State,
+    body: ChattingThumbnailProBody | None = None,
+) -> dict[str, Any]:
+    """Tạo/tái sinh ảnh bìa High-CTR (`cover_9x16.jpg` + `youtube_3x2.jpg`) cho Chatting."""
+    try:
+        doc = load_chat(state.settings.workspace_dir, slug)
+    except FileNotFoundError as err:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dự án {slug}") from err
+
+    req = body or ChattingThumbnailProBody()
+    chosen_preset = (
+        normalize_thumbnail_preset(req.preset)
+        if req.preset is not None
+        else normalize_thumbnail_preset(getattr(doc, "thumbnail_preset", None))
+    )
+    if req.preset is not None and doc.thumbnail_preset != chosen_preset:
+        doc.thumbnail_preset = chosen_preset
+        save_chat(state.settings.workspace_dir, slug, doc)
+
+    renders_dir = get_project_dir(state.settings.workspace_dir, slug) / "renders"
+    source_data = load_source(state.settings.workspace_dir, slug)
+    kit: PublishKit | None = None
+    kit_json = renders_dir / "publish_kit.json"
+    if kit_json.is_file():
+        try:
+            kit = PublishKit.from_dict(json.loads(kit_json.read_text(encoding="utf-8")))
+        except Exception:
+            kit = None
+    if kit is None:
+        kit = build_chatting_publish_kit(doc, source_data, use_llm=False)
+
+    brand_dir = getattr(state.jobs, "brand_dir", None) or BRAND_DIR
+    res = generate_chatting_thumbnails(
+        state.settings.workspace_dir,
+        slug,
+        doc,
+        state.settings.library_dir,
+        brand_dir,
+        renders_dir,
+        hook_text=req.hook_text,
+        preset=chosen_preset,
+        publish_kit=kit,
+    )
+
+    meta_p = renders_dir / "meta.json"
+    if meta_p.is_file():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            meta["cover_9x16"] = res.cover_9x16.name
+            meta["youtube_3x2"] = res.youtube_3x2.name
+            meta["thumbnail_preset"] = res.preset
+            meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "preset": res.preset,
+        "hook_text": res.hook_text,
+        "cover_9x16": res.cover_9x16.name,
+        "youtube_3x2": res.youtube_3x2.name,
+        "cover_9x16_url": f"/api/chatting/{slug}/renders/{res.cover_9x16.name}",
+        "youtube_3x2_url": f"/api/chatting/{slug}/renders/{res.youtube_3x2.name}",
+        "text_bbox_9x16": list(res.text_bbox_9x16),
+        "brand_bbox_9x16": list(res.brand_bbox_9x16),
     }
 
 
@@ -506,11 +721,22 @@ def delete_chatting_project_api(slug: str, state: State) -> dict[str, Any]:
 
 @router.get("/chatting/{slug}/renders/{filename}")
 def serve_chatting_render(slug: str, filename: str, state: State):
-    """Phục vụ file video đã dựng."""
-    video_path = get_project_dir(state.settings.workspace_dir, slug) / "renders" / filename
-    if not video_path.is_file():
-        raise HTTPException(status_code=404, detail="File video không tồn tại")
-    return FileResponse(str(video_path), media_type="video/mp4")
+    """Phục vụ file video / ảnh bìa / publish.txt đã dựng."""
+    if Path(filename).name != filename:
+        raise HTTPException(status_code=400, detail="Tên tệp không hợp lệ")
+    render_path = get_project_dir(state.settings.workspace_dir, slug) / "renders" / filename
+    if not render_path.is_file():
+        raise HTTPException(status_code=404, detail="File dựng không tồn tại")
+    ext = render_path.suffix.lower()
+    media_types = {
+        ".mp4": "video/mp4",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".txt": "text/plain; charset=utf-8",
+        ".json": "application/json",
+    }
+    return FileResponse(str(render_path), media_type=media_types.get(ext))
 
 
 @router.get("/chatting/{slug}/avatars/{filename}")

@@ -14,8 +14,14 @@ from pydantic import BaseModel, Field
 
 from hbt.api.deps import State
 from hbt.config import BRAND_DIR
-from hbt.shared.thumbnail_pro import VIRALLS_3X2_SIZE, generate_thumbnail_pro
+from hbt.shared.publish_kit import PublishKit, format_publish_txt
+from hbt.shared.thumbnail_pro import (
+    THUMBNAIL_PRESETS,
+    VIRALLS_3X2_SIZE,
+    generate_thumbnail_pro,
+)
 from hbt.storage import BadRequest, Conflict, NotFound, Unprocessable
+from hbt.viralls.director.blueprint import extract_era_year_hint
 from hbt.viralls.director.ingest import (
     _count_transcript_words,
     analyze_shot_audio_highlights,
@@ -122,6 +128,17 @@ class VirallsPackagingBody(BaseModel):
     regen_publish_kit: bool = True
     regen_thumbnails: bool = True
     use_llm: bool = True
+
+
+class VirallsPublishKitBody(BaseModel):
+    use_llm: bool = True
+
+
+class VirallsThumbnailProBody(BaseModel):
+    preset: ThumbnailPreset | None = None
+    hook_text: str | None = Field(default=None, max_length=120)
+    hero_beat_id: str | None = None
+    focus_xy: tuple[float, float] | None = None
 
 
 def _find_source_video(pdir: Path) -> Path | None:
@@ -425,12 +442,19 @@ def regenerate_viralls_script(
             subj = script_res.central_subject or (
                 script_res.story_blueprint.central_subject if script_res.story_blueprint else ""
             )
+            era_hint = extract_era_year_hint(
+                subj,
+                next_source.original_title,
+                next_source.story_angle,
+                next_source.topic_prompt,
+            )
             final_beats, final_wiki_credits = resolve_wikimedia_for_beats(
                 final_beats,
                 state.settings.library_dir,
                 source_path=src_video,
                 shots=script_res.shots or next_source.shots,
                 story_subject=subj,
+                era_year_hint=era_hint,
             )
         except Exception:
             pass
@@ -591,7 +615,211 @@ def regenerate_viralls_packaging(
             raise Unprocessable("Chưa có video hoặc khung hero để tạo lại ảnh bìa")
 
     saved = save_viralls_project(ws, proj)
+    meta_p = renders_dir / "meta.json"
+    if meta_p.is_file():
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            if body.regen_publish_kit and isinstance(proj.publish_draft, dict):
+                meta["publish_txt"] = "publish.txt"
+                meta["publish_kit"] = proj.publish_draft
+            if body.regen_thumbnails:
+                meta["cover_9x16"] = "cover_9x16.jpg"
+                meta["youtube_3x2"] = "youtube_3x2.jpg"
+                meta["thumbnail_preset"] = proj.thumbnail.preset
+            meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
     return _project_detail_payload(ws, saved)
+
+
+def _update_renders_meta(renders_dir: Path, updates: dict[str, Any]) -> None:
+    meta_p = renders_dir / "meta.json"
+    if not meta_p.is_file():
+        return
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if isinstance(meta, dict):
+            meta.update(updates)
+            meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+@router.get("/projects/{slug}/publish-kit")
+def get_viralls_publish_kit_api(slug: str, state: State) -> dict[str, Any]:
+    """Trả về gói Publish Kit Pro hiện tại của dự án Viralls (lấy từ đĩa hoặc dựng offline)."""
+    ws = state.settings.workspace_dir
+    proj = load_viralls_project(ws, slug)
+    pdir = viralls_project_dir(ws, slug)
+    renders_dir = pdir / "renders"
+    pkg = _packaging_payload(pdir, slug, proj)
+    pub_kit = pkg.get("publish_kit")
+    pub_txt = pkg.get("publish_txt") or ""
+
+    if pub_kit is None:
+        kit_res = generate_viralls_publish_kit(proj, renders_dir, use_llm=False)
+        pub_kit = kit_res.get("publish_kit") or {}
+        txt_path = kit_res.get("publish_txt")
+        if txt_path and Path(txt_path).is_file():
+            pub_txt = Path(txt_path).read_text(encoding="utf-8", errors="ignore").strip()
+    elif not pub_txt:
+        kit_obj = PublishKit.from_dict(pub_kit)
+        title = (
+            proj.style.headline_text or proj.source.original_title or proj.slug or "Video Viralls"
+        ).strip()
+        hook_lines = [proj.thumbnail.hook_text] if proj.thumbnail.hook_text.strip() else None
+        pub_txt = format_publish_txt(
+            kit_obj,
+            title=title,
+            series="Hay Biết Tuốt Viralls",
+            thumbnail_lines=hook_lines,
+        ).strip()
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "title": proj.style.headline_text or proj.source.original_title or slug,
+        "publish_kit": pub_kit,
+        "publish_text": pub_txt,
+    }
+
+
+@router.post("/projects/{slug}/publish-kit")
+def regenerate_viralls_publish_kit_api(
+    slug: str,
+    state: State,
+    body: VirallsPublishKitBody | None = None,
+) -> dict[str, Any]:
+    """Tạo/làm mới Publish Kit Pro (`gemini-3.1-flash-lite` 15s + fallback offline)."""
+    ws = state.settings.workspace_dir
+    proj = load_viralls_project(ws, slug)
+    req = body or VirallsPublishKitBody()
+    pdir = viralls_project_dir(ws, slug)
+    renders_dir = pdir / "renders"
+    kit_res = generate_viralls_publish_kit(proj, renders_dir, use_llm=req.use_llm, timeout=15.0)
+    kit_dict = kit_res.get("publish_kit") or {}
+    txt_p = kit_res.get("publish_txt")
+    pub_txt = (
+        Path(txt_p).read_text(encoding="utf-8", errors="ignore").strip()
+        if txt_p and Path(txt_p).is_file()
+        else ""
+    )
+    save_viralls_project(ws, proj.model_copy(update={"publish_draft": kit_dict}))
+    _update_renders_meta(renders_dir, {"publish_txt": "publish.txt", "publish_kit": kit_dict})
+    return {
+        "ok": True,
+        "slug": slug,
+        "publish_kit": kit_dict,
+        "publish_text": pub_txt,
+    }
+
+
+@router.get("/projects/{slug}/thumbnail-pro")
+def get_viralls_thumbnail_pro_api(slug: str, state: State) -> dict[str, Any]:
+    """Trả về preset đang chọn và URL cặp ảnh bìa `cover_9x16.jpg` + `youtube_3x2.jpg`."""
+    ws = state.settings.workspace_dir
+    proj = load_viralls_project(ws, slug)
+    renders_dir = viralls_project_dir(ws, slug) / "renders"
+    c9 = renders_dir / "cover_9x16.jpg"
+    y3 = renders_dir / "youtube_3x2.jpg"
+    return {
+        "ok": True,
+        "slug": slug,
+        "title": proj.style.headline_text or proj.source.original_title or slug,
+        "presets": list(THUMBNAIL_PRESETS),
+        "preset": proj.thumbnail.preset,
+        "cover_9x16_url": (
+            f"/api/viralls/projects/{slug}/file/renders/{c9.name}" if c9.is_file() else None
+        ),
+        "youtube_3x2_url": (
+            f"/api/viralls/projects/{slug}/file/renders/{y3.name}" if y3.is_file() else None
+        ),
+    }
+
+
+@router.post("/projects/{slug}/thumbnail-pro")
+def regenerate_viralls_thumbnail_pro_api(
+    slug: str,
+    state: State,
+    body: VirallsThumbnailProBody | None = None,
+) -> dict[str, Any]:
+    """Tạo/tái sinh ảnh bìa High-CTR (`cover_9x16.jpg` + `youtube_3x2.jpg`) cho Viralls."""
+    ws = state.settings.workspace_dir
+    proj = load_viralls_project(ws, slug)
+    req = body or VirallsThumbnailProBody()
+    thumb_updates: dict[str, Any] = {}
+    if req.preset is not None:
+        thumb_updates["preset"] = req.preset
+    if req.hook_text is not None:
+        thumb_updates["hook_text"] = req.hook_text.strip()
+    if req.hero_beat_id is not None:
+        thumb_updates["hero_beat_id"] = req.hero_beat_id.strip()
+    if req.focus_xy is not None:
+        thumb_updates["focus_xy"] = req.focus_xy
+    if thumb_updates:
+        proj = proj.model_copy(
+            update={"thumbnail": proj.thumbnail.model_copy(update=thumb_updates)}
+        )
+
+    pdir = viralls_project_dir(ws, slug)
+    renders_dir = pdir / "renders"
+    build_dir = pdir / "build"
+    renders_dir.mkdir(parents=True, exist_ok=True)
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    video_cand = next(
+        (
+            p
+            for p in (
+                _find_source_video(pdir),
+                renders_dir / "final.mp4",
+                renders_dir / "preview_10s.mp4",
+            )
+            if p is not None and p.is_file()
+        ),
+        None,
+    )
+    hero_cache = build_dir / "hero_frame.jpg"
+    hook_resolved = _normalize_viralls_hook_text(proj)
+    if video_cand is not None:
+        generate_viralls_thumbnails(
+            proj, video_cand, renders_dir, build_dir=build_dir, brand_dir=BRAND_DIR
+        )
+    elif hero_cache.is_file():
+        sec_cache = build_dir / "hero_secondary.jpg"
+        generate_thumbnail_pro(
+            hero_cache,
+            renders_dir,
+            hook_text=hook_resolved,
+            preset=proj.thumbnail.preset,
+            series="HAY BIẾT TUỐT",
+            secondary_image=sec_cache if sec_cache.is_file() else None,
+            brand_dir=BRAND_DIR,
+            focus_xy=proj.thumbnail.focus_xy,
+            size_3x2=VIRALLS_3X2_SIZE,
+        )
+    else:
+        raise Unprocessable("Chưa có video hoặc khung hero để tạo lại ảnh bìa")
+
+    saved = save_viralls_project(ws, proj)
+    _update_renders_meta(
+        renders_dir,
+        {
+            "cover_9x16": "cover_9x16.jpg",
+            "youtube_3x2": "youtube_3x2.jpg",
+            "thumbnail_preset": saved.thumbnail.preset,
+        },
+    )
+    return {
+        "ok": True,
+        "slug": slug,
+        "preset": saved.thumbnail.preset,
+        "hook_text": hook_resolved,
+        "cover_9x16": "cover_9x16.jpg",
+        "youtube_3x2": "youtube_3x2.jpg",
+        "cover_9x16_url": f"/api/viralls/projects/{slug}/file/renders/cover_9x16.jpg",
+        "youtube_3x2_url": f"/api/viralls/projects/{slug}/file/renders/youtube_3x2.jpg",
+    }
 
 
 @router.get("/projects/{slug}/beats/{beat_id}/frame.jpg")

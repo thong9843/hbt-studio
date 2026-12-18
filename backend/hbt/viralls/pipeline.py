@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
 from hbt.config import BRAND_DIR, load_settings
-from hbt.shared.audio_mix import build_outro_audio_48k
+from hbt.shared.audio_mix import build_outro_audio_48k, join_audio_48k
 from hbt.shared.ffmpeg_utils import (
-    FFMPEG_ENCODE_CLAMP,
     FFMPEG_RESOURCE_CLAMP,
+    concat_video_clips_copy,
+    normalize_outro_clip,
     probe_media_info,
+    resolve_outro_clip,
     run_ffmpeg_low_prio,
 )
 from hbt.viralls.audio import (
@@ -79,102 +83,65 @@ def _mux_video_audio(raw_video: Path, master_wav: Path, out_mp4: Path, duration_
     return out_mp4
 
 
-def _append_outro_if_enabled(
-    main_mp4: Path,
+def _mux_with_clean_outro(
+    raw_video: Path,
+    body_master_wav: Path,
+    out_mp4: Path,
     *,
+    body_duration_sec: float,
     brand_dir: Path,
     library_dir: Path,
     width: int,
     height: int,
     fps: int,
     build_dir: Path,
-) -> Path:
-    outro_clip = next(
-        (
-            p
-            for p in (
-                brand_dir / "outro" / f"outro_4s_{fps}fps.mp4",
-                brand_dir / "outro" / "outro_4s_60fps.mp4",
-                brand_dir / "outro" / "outro_4s_50fps.mp4",
-                brand_dir / "outro.mp4",
-                brand_dir / "outro_hbt.mp4",
-            )
-            if p.is_file()
-        ),
-        None,
-    )
+) -> bool:
+    """Nối body + outro sạch frame đen (`trim_start_s=0.12`, 48kHz `-14 LUFS`, 0ms drift)."""
+    outro_clip = resolve_outro_clip(brand_dir, fps=fps)
     if outro_clip is None:
-        return main_mp4
+        return False
     outro_wav = library_dir / "outro" / "voice.wav"
     norm_outro = build_dir / "outro_norm.mp4"
-    concat_txt = build_dir / "final_concat.txt"
-    tmp_out = main_mp4.with_name(f"{main_mp4.stem}.outro.tmp.mp4")
+    combined_video = build_dir / "viralls_with_outro.mp4"
     built_outro_wav = build_dir / "outro_audio_48k.wav"
+    joined_audio_wav = build_dir / "viralls_master_with_outro_48k.wav"
     try:
+        normalize_outro_clip(
+            outro_clip,
+            norm_outro,
+            width=width,
+            height=height,
+            fps=fps,
+            duration_s=4.0,
+            trim_start_s=0.12,
+        )
+        concat_video_clips_copy([raw_video, norm_outro], combined_video, workdir=build_dir)
         build_outro_audio_48k(
             outro_wav if outro_wav.is_file() else None,
             built_outro_wav,
             build_dir,
+            duration_s=4.0,
+            sample_rate=48000,
         )
-        run_ffmpeg_low_prio(
-            [
-                *FFMPEG_RESOURCE_CLAMP,
-                "-i",
-                str(outro_clip),
-                "-i",
-                str(built_outro_wav),
-                "-vf",
-                (
-                    f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-                    f"crop={width}:{height},fps={fps},format=yuv420p"
-                ),
-                "-af",
-                "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:4.0",
-                *FFMPEG_ENCODE_CLAMP,
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-t",
-                "4.0",
-                str(norm_outro),
-            ],
-            timeout=60.0,
+        joined_dur = join_audio_48k(
+            body_master_wav,
+            built_outro_wav,
+            joined_audio_wav,
+            crossfade_s=0.0,
+            sample_rate=48000,
+            normalize_lufs=True,
         )
-        concat_txt.write_text(
-            f"file '{main_mp4.resolve().as_posix()}'\nfile '{norm_outro.resolve().as_posix()}'\n",
-            encoding="utf-8",
-        )
-        run_ffmpeg_low_prio(
-            [
-                *FFMPEG_RESOURCE_CLAMP,
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_txt),
-                "-c",
-                "copy",
-                "-movflags",
-                "+faststart",
-                str(tmp_out),
-            ],
-            timeout=90.0,
-        )
-        os.replace(tmp_out, main_mp4)
+        target_dur = joined_dur if joined_dur > 0.5 else (body_duration_sec + 4.0)
+        _mux_video_audio(combined_video, joined_audio_wav, out_mp4, target_dur)
+        return out_mp4.is_file()
     except Exception as exc:
         logger.warning("Bỏ qua ghép outro (%s)", exc)
+        return False
     finally:
-        tmp_out.unlink(missing_ok=True)
         norm_outro.unlink(missing_ok=True)
-        concat_txt.unlink(missing_ok=True)
+        combined_video.unlink(missing_ok=True)
         built_outro_wav.unlink(missing_ok=True)
-    return main_mp4
+        joined_audio_wav.unlink(missing_ok=True)
 
 
 def render_viralls(
@@ -326,12 +293,13 @@ def render_viralls(
         backdrop.callout_reticle.close()
 
     _emit(88.0, "Mux", "Đang ghép luồng Video + Audio 48kHz...")
-    _mux_video_audio(raw_mp4, audio_track.master_wav, out_mp4, media_plan.total_duration_sec)
-    raw_mp4.unlink(missing_ok=True)
-
+    outro_applied = False
     if mode == "final" and project.style.include_outro:
-        _append_outro_if_enabled(
+        outro_applied = _mux_with_clean_outro(
+            raw_mp4,
+            audio_track.master_wav,
             out_mp4,
+            body_duration_sec=media_plan.total_duration_sec,
             brand_dir=bdir,
             library_dir=lib,
             width=width,
@@ -339,11 +307,15 @@ def render_viralls(
             fps=fps,
             build_dir=build_dir,
         )
+    if not outro_applied:
+        _mux_video_audio(raw_mp4, audio_track.master_wav, out_mp4, media_plan.total_duration_sec)
+    raw_mp4.unlink(missing_ok=True)
 
     cover_9x16: Path | None = None
     yt_3x2: Path | None = None
     pub_txt: Path | None = None
     pub_kit: Path | None = None
+    pub_kit_dict: dict[str, Any] | None = None
     if generate_packaging and mode == "final":
         _emit(93.0, "Packaging", "Đang xuất Thumbnail Pro & Publish Kit...")
         pkg_proj = project.model_copy(
@@ -352,15 +324,15 @@ def render_viralls(
         kit_res = generate_viralls_publish_kit(pkg_proj, renders_dir, use_llm=use_llm_packaging)
         pub_txt = kit_res["publish_txt"]
         pub_kit = kit_res["publish_kit_json"]
+        pub_kit_dict = kit_res.get("publish_kit") or {}
+        thumb_src = src_path if src_path.is_file() else out_mp4
         thumb_res = generate_viralls_thumbnails(
-            pkg_proj, out_mp4, renders_dir, plan=media_plan, build_dir=build_dir, brand_dir=bdir
+            pkg_proj, thumb_src, renders_dir, plan=media_plan, build_dir=build_dir, brand_dir=bdir
         )
         cover_9x16 = thumb_res["cover_9x16"]
         yt_3x2 = thumb_res["youtube_3x2"]
         try:
-            save_viralls_project(
-                ws, pkg_proj.model_copy(update={"publish_draft": kit_res.get("publish_kit") or {}})
-            )
+            save_viralls_project(ws, pkg_proj.model_copy(update={"publish_draft": pub_kit_dict}))
         except Exception:
             pass
 
@@ -374,6 +346,40 @@ def render_viralls(
             logger.warning("Không thể auto_cleanup source (%s)", exc)
 
     final_dur = probe_media_info(out_mp4).duration_s or media_plan.total_duration_sec
+    safe_lufs = (
+        round(float(audio_track.integrated_lufs), 2)
+        if isinstance(audio_track.integrated_lufs, (int, float))
+        and math.isfinite(float(audio_track.integrated_lufs))
+        else None
+    )
+    if mode == "final":
+        meta_path = renders_dir / "meta.json"
+        meta_tmp = renders_dir / "meta.json.tmp"
+        meta_payload = {
+            "slug": project.slug,
+            "engine": "viralls",
+            "title": (project.style.headline_text or project.source.original_title or project.slug),
+            "video": out_mp4.name,
+            "duration_sec": round(float(final_dur), 3),
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "lufs": safe_lufs,
+            "aligner": timings.alignment_source,
+            "cover_9x16": cover_9x16.name if cover_9x16 is not None else None,
+            "youtube_3x2": yt_3x2.name if yt_3x2 is not None else None,
+            "thumbnail_preset": project.thumbnail.preset,
+            "publish_txt": pub_txt.name if pub_txt is not None else None,
+            "publish_kit": pub_kit_dict,
+            "include_outro": bool(outro_applied),
+        }
+        try:
+            meta_tmp.write_text(
+                json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            os.replace(meta_tmp, meta_path)
+        finally:
+            meta_tmp.unlink(missing_ok=True)
     wiki_beats = sum(1 for mb in media_plan.beats if mb.visual_source == "wikimedia_photo")
     wiki_motions = [
         sc.motion_style

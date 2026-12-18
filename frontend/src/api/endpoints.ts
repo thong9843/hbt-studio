@@ -29,10 +29,8 @@ import type {
   RenderOptions,
   RenderRecord,
   Scene,
-  DraftCheck,
   DraftDoc,
   HbtVoiceInfo,
-  DraftCreated,
   MemeEntry,
   ScriptApplied,
   ScriptCheck,
@@ -41,6 +39,7 @@ import type {
   SensitiveWords,
   Theme,
   ChatDoc,
+  ChatDiscoverResponse,
   ChatMediaSearchItem,
   ChatMessage,
   ChatProjectDetail,
@@ -53,10 +52,6 @@ import type {
   HbtCoreScript,
   AssetHubCategory,
   AssetHubItem,
-  OnlineGiphyItem,
-  OnlineGreenMemeItem,
-  OnlinePixabayItem,
-  OnlineTunaItem,
   PuppetSlotKey,
   PuppetStatusResponse,
   VirallsCalloutRevealMode,
@@ -155,6 +150,11 @@ export const api = {
         json: { preview, ...(aspect_mode ? { aspect_mode } : {}) },
       },
     ),
+  discoverChattingIdeas: (body: {
+    source: 'reddit' | 'topic';
+    topic_hint?: string;
+    limit?: number;
+  }) => apiRequest<ChatDiscoverResponse>('POST', '/chatting/discover', { json: body }),
   deleteChattingProject: (slug: string) =>
     apiRequest<{ ok: boolean }>('DELETE', `/chatting/${enc(slug)}`),
   createProject: (input: ProjectCreate) =>
@@ -188,7 +188,6 @@ export const api = {
     source?: string;
     license?: string;
   }) => apiRequest<MemeEntry>('POST', '/memes/download', { json: body }),
-  deleteMeme: (memeId: string) => apiRequest<{ status: string }>('DELETE', `/memes/${enc(memeId)}`),
   postvCheck: (slug: string) =>
     apiRequest<PostvCheck>('POST', `/projects/${enc(slug)}/postv/script/check`, { json: {} }),
   saveProject: (slug: string, project: Project) =>
@@ -238,14 +237,6 @@ export const api = {
     );
   },
 
-  /** Kiểm JSON nháp `hbt_draft` (chuỗi người dùng dán). Không ghi gì. */
-  checkDraft: (draft: string) =>
-    apiRequest<DraftCheck>('POST', '/gd2/draft/check', { json: { draft } }),
-  /** Tạo dự án từ JSON nháp. 422 = còn lỗi (`body.errors`). */
-  createDraft: (draft: string, title?: string) =>
-    apiRequest<DraftCreated>('POST', '/gd2/draft/create', {
-      json: { draft, title: title ?? null },
-    }),
   /** Dự án có bản nháp GĐ2 không? Luôn 200 (không sinh 404 khi không có). */
   draftExists: (slug: string) => apiGet<{ exists: boolean }>(`/projects/${enc(slug)}/draft/exists`),
   getDraft: (slug: string) => apiGet<DraftDoc>(`/projects/${enc(slug)}/draft`),
@@ -320,7 +311,6 @@ export const api = {
       `/projects/${enc(slug)}/postv/backups/${enc(backupId)}/restore`,
     ),
   backgroundThumbUrl: (id: string) => `/api/backgrounds/${enc(id)}/thumb`,
-  backgroundVideoUrl: (id: string) => `/api/backgrounds/${enc(id)}/video`,
   /** Ảnh thẻ PostV vẽ ở máy chủ từ dữ liệu đã lưu; `version` đổi sau mỗi lần lưu để tải lại ảnh. */
   postvCardUrl: (
     slug: string,
@@ -411,7 +401,6 @@ export const api = {
   getPostvSettings: () => apiGet<{ voice_id: string | null }>('/postv/settings'),
   savePostvSettings: (body: { voice_id: string }) =>
     apiRequest<{ ok: boolean; voice_id: string }>('POST', '/postv/settings', { json: body }),
-  deletePostvProject: (slug: string) => apiRequest<void>('DELETE', `/postv/${enc(slug)}`),
   voiceSampleUrl: (voiceId: string) => `/api/voices/${encodeURIComponent(voiceId)}/sample`,
   deleteRender: (slug: string, jobId: string) =>
     apiRequest<void>('DELETE', `/projects/${enc(slug)}/renders/${enc(jobId)}`),
@@ -430,12 +419,6 @@ export const api = {
     apiGet<HbtCoreAssetsInfo>(`/hbt-core/assets${slug ? `?slug=${enc(slug)}` : ''}`),
   getProjectCoreScript: (slug: string) =>
     apiGet<{ slug: string; script: HbtCoreScript }>(`/projects/${enc(slug)}/core-script`),
-  checkHbtCoreV1: (script: string | HbtCoreScript) =>
-    apiRequest<{ ok: boolean; script: HbtCoreScript; segments_count: number }>(
-      'POST',
-      '/hbt-core/v1/check',
-      { json: { script } },
-    ),
   renderHbtCoreV1: (body: {
     script: string | HbtCoreScript;
     slug?: string | null;
@@ -444,27 +427,6 @@ export const api = {
     preview?: boolean;
     aspect_mode?: 'fill' | 'fit';
   }) => apiRequest<HbtCoreRenderResponse>('POST', '/hbt-core/v1/render', { json: body }),
-  promptHbtCoreV2: (body: {
-    prompt: string;
-    topic?: string | null;
-    selectedModel?: string | null;
-    model_name?: string | null;
-    slug?: string | null;
-    voice_id?: string | null;
-    fps?: number;
-    preview?: boolean;
-    aspect_mode?: 'fill' | 'fit';
-    auto_render?: boolean;
-  }) => apiRequest<HbtCoreRenderResponse>('POST', '/hbt-core/v2/prompt', { json: body }),
-  generateHbtCoreImages: (
-    slug: string,
-    body?: { overwrite?: boolean; economy_mode?: boolean; script?: HbtCoreScript },
-  ) =>
-    apiRequest<{ ok: boolean; slug: string; job_id: string; total?: number }>(
-      'POST',
-      `/hbt-core/${enc(slug)}/generate-images`,
-      { json: body ?? {} },
-    ),
   prepareHbtCore: (
     slug: string,
     body: {
@@ -535,14 +497,6 @@ export const api = {
         source ? `&source=${enc(source)}` : ''
       }`,
     ),
-  searchPixabayOnline: (q: string, kind: 'music' | 'sfx' = 'music') =>
-    apiGet<{ items: OnlinePixabayItem[]; missing_key?: boolean }>(
-      `/asset-hub/online/pixabay?q=${enc(q)}&kind=${enc(kind)}`,
-    ),
-  searchTunaSfxOnline: (q: string) =>
-    apiGet<{ items: OnlineTunaItem[]; missing_key?: boolean; source: string }>(
-      `/asset-hub/online/pixabay?q=${enc(q)}&kind=sfx&source=tuna`,
-    ),
   importTunaSfxOnline: (body: {
     item_id: string;
     title: string;
@@ -567,8 +521,6 @@ export const api = {
     license_url?: string;
   }) => apiRequest<{ ok: boolean }>('POST', '/asset-hub/online/freesound/import', { json: body }),
 
-  searchGreenMemeOnline: (q: string) =>
-    apiGet<{ items: OnlineGreenMemeItem[] }>(`/asset-hub/online/greenmeme?q=${enc(q)}`),
   importGreenMemeOnline: (body: {
     meme_id: string;
     title: string;
@@ -576,10 +528,6 @@ export const api = {
     poster_url?: string;
   }) => apiRequest<{ ok: boolean }>('POST', '/asset-hub/online/greenmeme/import', { json: body }),
 
-  searchGiphyOnline: (q: string) =>
-    apiGet<{ items: OnlineGiphyItem[]; missing_key?: boolean }>(
-      `/asset-hub/online/giphy?q=${enc(q)}`,
-    ),
   importGiphyOnline: (body: { sticker_id: string; title: string; download_url: string }) =>
     apiRequest<{ ok: boolean }>('POST', '/asset-hub/online/giphy/import', { json: body }),
 
@@ -595,8 +543,6 @@ export const api = {
       'POST',
       '/asset-hub/memes/auto-tag',
     ),
-  patchMemeMetadata: (memeId: string, body: { tags?: string[]; topic?: string; title?: string }) =>
-    apiRequest<{ ok: boolean }>('PATCH', `/asset-hub/memes/${enc(memeId)}`, { json: body }),
 
   removeStickmanBg: (filename: string, source?: string) =>
     apiRequest<{ ok: boolean; removed: boolean; item: AssetHubItem }>(
@@ -702,8 +648,6 @@ export const api = {
     apiRequest<VirallsProjectDetail>('POST', `/viralls/projects/${enc(slug)}/packaging`, {
       json: body,
     }),
-  virallsFileUrl: (slug: string, relpath: string) =>
-    `/api/viralls/projects/${enc(slug)}/file/${relpath.replace(/^\/+/, '')}`,
   virallsBeatFrameUrl: (slug: string, beatId: string, version?: string | number) =>
     `/api/viralls/projects/${enc(slug)}/beats/${enc(beatId)}/frame.jpg${
       version !== undefined ? `?v=${enc(String(version))}` : ''

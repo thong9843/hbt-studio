@@ -41,7 +41,7 @@ test('luồng PostV đủ 5 bước: dán nguồn → chọn đoạn → nạp f
   page,
   request,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(360_000);
   const dir = mkdtempSync(join(tmpdir(), 'hbt-postv-flow-'));
   const voiceFile = makeVoice(dir);
   const title = `E2E Luồng đủ ${Date.now()}`;

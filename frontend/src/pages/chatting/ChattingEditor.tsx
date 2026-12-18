@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { api } from '../../api/endpoints';
-import { useSafeZone } from '../../components/SafeZoneOverlay';
+import { useSafeZone } from '../../hooks/useSafeZone';
 import { PhonePreviewStage } from '../../components/studio/PhonePreviewStage';
 import { SceneTimelineStrip } from '../../components/studio/SceneTimelineStrip';
 import { StudioTopBar } from '../../components/studio/StudioTopBar';

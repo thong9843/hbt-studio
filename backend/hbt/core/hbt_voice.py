@@ -181,19 +181,3 @@ def from_vieneu(project: Project, folder: Path) -> dict | None:
     if not path.is_file() or meta.get("sha256") != _sha256(path):
         return None
     return meta
-
-
-def is_stale(project: Project, folder: Path) -> bool | None:
-    """Lời đã đổi sau lần sinh giọng VieNeu chưa? None = không rõ (không có `hbt_voice.json`,
-    hoặc giọng hiện tại không phải file VieNeu đã sinh, vd thả file Vbee)."""
-    meta = from_vieneu(project, folder)
-    if meta is None:
-        return None
-    voice_id = meta.get("voice_id")
-    if not isinstance(voice_id, str):
-        return None
-    try:
-        plan = build_hbt_plan(project, voice_id)
-    except VoiceError:
-        return True  # đã sinh nhưng giờ không còn lời nào
-    return meta["signature"] != plan_signature(plan)

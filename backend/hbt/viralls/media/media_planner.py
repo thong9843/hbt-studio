@@ -20,7 +20,10 @@ from hbt.viralls.contracts import (
     StoryPlan,
 )
 from hbt.viralls.director.blueprint import (
+    DETAIL_VISUAL_FOCUSES,
     compute_forward_slot_windows,
+    extract_era_year_hint,
+    infer_visual_focus,
     should_lock_source_video_only,
 )
 from hbt.viralls.director.story_director import compute_tile_dhash64, dhash_hamming
@@ -364,8 +367,9 @@ def _pick_forward_shot(
     prev_was_talking_head: bool = False,
     subclip_dur: float = 0.0,
     allow_soft: bool = False,
+    desired_visual_focus: str = "general",
 ) -> ShotInfo | None:
-    """Chọn shot 1 chiều xuôi (`start >= src_cursor - 0.05`), khóa cụm & trần cabin."""
+    """Chọn shot 1 chiều xuôi (`start >= src_cursor - 0.05`), khóa cụm & ưu tiên cận chi tiết."""
     candidates: list[ShotInfo] = []
     for sh in shots:
         su = sh.shot_id.upper()
@@ -389,11 +393,27 @@ def _pick_forward_shot(
     if not candidates:
         return None
 
+    want_detail = desired_visual_focus in DETAIL_VISUAL_FOCUSES
+    max_jump = max(12.0, src_dur * 0.28) if (src_dur > 0.0 and remaining_subs_needed >= 2) else 1e9
+    min_needed = max(0, remaining_subs_needed)
+
+    def _find_detail_candidate(jump_limit: float) -> ShotInfo | None:
+        if not want_detail or allow_soft:
+            return None
+        for idx, sh in enumerate(candidates):
+            if sh.visual_focus != desired_visual_focus:
+                continue
+            if (sh.start - src_cursor) > jump_limit:
+                break
+            rem_clusters = len(
+                {(c.visual_cluster_id or c.shot_id.upper()) for c in candidates[idx + 1 :]}
+            )
+            if rem_clusters >= min_needed:
+                return sh
+        return None
+
     if preferred_id and not allow_soft:
         pref_u = preferred_id.upper()
-        max_jump = (
-            max(12.0, src_dur * 0.28) if (src_dur > 0.0 and remaining_subs_needed >= 2) else 1e9
-        )
         for idx, sh in enumerate(candidates):
             if sh.shot_id.upper() != pref_u:
                 continue
@@ -402,10 +422,21 @@ def _pick_forward_shot(
             rem_clusters = len(
                 {(c.visual_cluster_id or c.shot_id.upper()) for c in candidates[idx + 1 :]}
             )
-            min_needed = max(0, remaining_subs_needed)
             if rem_clusters >= min_needed:
+                if want_detail and sh.visual_focus != desired_visual_focus:
+                    detail_sh = _find_detail_candidate(max_jump)
+                    if detail_sh is not None:
+                        return detail_sh
                 return sh
             break
+
+    if want_detail:
+        detail_jump = (
+            max(20.0, src_dur * 0.40) if (src_dur > 0.0 and remaining_subs_needed >= 2) else 1e9
+        )
+        detail_sh = _find_detail_candidate(detail_jump)
+        if detail_sh is not None:
+            return detail_sh
 
     return candidates[0]
 
@@ -417,6 +448,7 @@ def _build_wiki_query_candidates(
     voice: str,
     story_subject: str,
     part_index: int = 0,
+    era_year_hint: int | None = None,
 ) -> list[tuple[str, str]]:
     """Tạo danh sách `(entity, query)` Wikimedia ưu tiên model nêu trong lời thoại."""
     hay = f"{voice} {entity} {query} {story_subject}"
@@ -444,6 +476,12 @@ def _build_wiki_query_candidates(
         model_cands = model_cands[shift:] + model_cands[:shift]
 
     cands: list[tuple[str, str]] = list(model_cands)
+    if (
+        era_year_hint is not None
+        and story_subject.strip()
+        and str(era_year_hint) not in story_subject
+    ):
+        cands.insert(0, (story_subject.strip(), f"{story_subject.strip()} {era_year_hint}"))
     raw_q = (query or entity or story_subject).strip()
     raw_e = (entity or primary_brand or raw_q).strip()
     if raw_q:
@@ -493,6 +531,7 @@ def _resolve_wiki_fallback(
     used_wiki_series: set[tuple[str, str]],
     transport: httpx.BaseTransport | None,
     part_index: int = 0,
+    era_year_hint: int | None = None,
 ) -> tuple[Path, WikimediaCredit] | None:
     for cand_ent, cand_q in _build_wiki_query_candidates(
         entity=entity,
@@ -500,6 +539,7 @@ def _resolve_wiki_fallback(
         voice=voice,
         story_subject=story_subject,
         part_index=part_index,
+        era_year_hint=era_year_hint,
     ):
         res = resolve_wikimedia_for_beat(
             beat_id=beat_id,
@@ -512,6 +552,7 @@ def _resolve_wiki_fallback(
             used_urls=used_wiki_urls,
             used_series=used_wiki_series,
             transport=transport,
+            era_year_hint=era_year_hint,
         )
         if res is not None:
             return res
@@ -556,7 +597,17 @@ def build_media_plan(
     cluster_map, static_map = _analyze_source_shots(src, raw_shots, src_dur)
     shots = [
         sh.model_copy(
-            update={"visual_cluster_id": cluster_map.get(sh.shot_id.upper(), sh.visual_cluster_id)}
+            update={
+                "visual_cluster_id": cluster_map.get(sh.shot_id.upper(), sh.visual_cluster_id),
+                "visual_focus": (
+                    sh.visual_focus
+                    if sh.visual_focus != "general"
+                    else infer_visual_focus(
+                        sh.source_transcript,
+                        is_talking_head_cabin=sh.is_talking_head_cabin,
+                    )
+                ),
+            }
         )
         for sh in raw_shots
     ]
@@ -599,6 +650,16 @@ def build_media_plan(
         or (story_plan.blueprint.central_subject if story_plan.blueprint else "")
         or story_plan.headline_text
     ).strip()
+    era_hint = (
+        story_plan.era_year_hint
+        if story_plan.era_year_hint is not None
+        else extract_era_year_hint(
+            story_subject,
+            project.source.original_title,
+            project.source.story_angle,
+            project.source.topic_prompt,
+        )
+    )
     existing_beats = {b.id: b for b in project.beats}
 
     talking_head_ids: set[str] = {
@@ -868,6 +929,68 @@ def build_media_plan(
                 )
                 continue
 
+            if (
+                want_wiki
+                and p_i == 0
+                and pre_wiki_path is None
+                and sb.visual_focus in DETAIL_VISUAL_FOCUSES
+            ):
+                detail_sh = _pick_forward_shot(
+                    shots,
+                    src_cursor=src_cursor,
+                    src_dur=src_dur,
+                    preferred_id=sb.preferred_shot_id,
+                    remaining_subs_needed=remaining_subs,
+                    allow_online_assets=allow_online_assets,
+                    used_shot_ids=used_shot_ids,
+                    used_clusters=used_clusters,
+                    prev_cluster_id=prev_cluster_id,
+                    hard_banned=hard_banned,
+                    soft_banned=soft_banned,
+                    spoiler_banned=spoiler_for_beat,
+                    reserved_shots=res_sids,
+                    reserved_clusters=res_cids,
+                    max_start_before=next_pause_st,
+                    talking_head_ids=talking_head_ids,
+                    talking_head_dur=talking_head_dur,
+                    max_talking_head_dur=max_talking_head_dur,
+                    prev_was_talking_head=prev_was_talking_head,
+                    subclip_dur=p_dur,
+                    allow_soft=False,
+                    desired_visual_focus=sb.visual_focus,
+                )
+                if detail_sh is not None and detail_sh.visual_focus == sb.visual_focus:
+                    su = detail_sh.shot_id.upper()
+                    cid = detail_sh.visual_cluster_id or su
+                    used_shot_ids.add(su)
+                    used_clusters.add(cid)
+                    prev_cluster_id = cid
+                    is_th = su in talking_head_ids
+                    if is_th:
+                        talking_head_dur += p_dur
+                    prev_was_talking_head = is_th
+                    eff_s = max(src_cursor, detail_sh.start)
+                    span = max(0.3, detail_sh.end - eff_s)
+                    take, spd = _fit_shot_speed(span, p_dur)
+                    eff_e = round(min(src_dur, eff_s + take), 3)
+                    src_cursor = max(src_cursor, detail_sh.end)
+                    subclips.append(
+                        MediaSubClip(
+                            visual_source="source_video",
+                            shot_id=detail_sh.shot_id,
+                            src_start=round(eff_s, 3),
+                            src_end=eff_e,
+                            speed_factor=spd,
+                            image_path=None,
+                            timeline_dur=p_dur,
+                            motion_style=motion,
+                            visual_cluster_id=cid,
+                            is_static_clip=static_map.get(su, span < 1.2),
+                            is_talking_head_cabin=is_th,
+                        )
+                    )
+                    continue
+
             if want_wiki and p_i == 0 and pre_wiki_path is not None:
                 wiki_key = f"WIKI_{Path(pre_wiki_path).stem}"
                 if wiki_key not in used_clusters and wiki_key != prev_cluster_id:
@@ -916,6 +1039,7 @@ def build_media_plan(
                     used_wiki_series=used_wiki_series,
                     transport=transport,
                     part_index=p_i,
+                    era_year_hint=era_hint,
                 )
                 if wiki_res is not None:
                     dest_p, cred = wiki_res
@@ -972,6 +1096,7 @@ def build_media_plan(
                 prev_was_talking_head=prev_was_talking_head,
                 subclip_dur=p_dur,
                 allow_soft=False,
+                desired_visual_focus=sb.visual_focus,
             )
             # Nếu lời beat nêu đích danh model xe (vd SF90 Stradale / 296 GTB) mà shot xuôi
             # chỉ là fallback không khớp preferred_shot_id -> lấy ảnh Wikimedia đúng model
@@ -999,6 +1124,7 @@ def build_media_plan(
                     used_wiki_series=used_wiki_series,
                     transport=transport,
                     part_index=p_i,
+                    era_year_hint=era_hint,
                 )
                 if wiki_res is not None:
                     dest_p, cred = wiki_res
@@ -1079,6 +1205,7 @@ def build_media_plan(
                     used_wiki_series=used_wiki_series,
                     transport=transport,
                     part_index=p_i,
+                    era_year_hint=era_hint,
                 )
                 if wiki_res is not None:
                     dest_p, cred = wiki_res
