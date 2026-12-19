@@ -22,8 +22,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 from hbt.config import BRAND_DIR, load_settings
 from hbt.core.models import HbtCoreScript, HbtCoreSegment, infer_music_topic
-from hbt.core.render import render_hbt_core_auto
-from hbt.core.voice import synthesize_core_segments
+from hbt.core.render import (
+    build_episode_style_directive,
+    layout_cream_card_lines,
+    render_hbt_core_auto,
+)
+from hbt.core.voice import spoken_text_for_segment, synthesize_core_segments
 from hbt.shared.audio_mix import measure_loudness_lufs
 from hbt.shared.ffmpeg_utils import (
     ProcessTreeProfiler,
@@ -31,6 +35,7 @@ from hbt.shared.ffmpeg_utils import (
     ffmpeg_exe,
     probe,
 )
+from hbt.shared.image_gen.cloudflare_flux import build_styled_prompt
 from hbt.shared.tts import VieNeuProvider
 
 CASES: tuple[dict[str, Any], ...] = (
@@ -80,7 +85,7 @@ def _load_real_script(
                 text=str(sc.get("voice") or "").strip(),
                 image=str(sc.get("image") or "").strip(),
                 punch=bool(sc.get("punch", False)),
-                sfx="impact" if sc.get("punch") else "whoosh",
+                sfx="impact" if sc.get("punch") else "none",
             )
         )
     title = str(pj.get("title") or work_dir.name).strip()
@@ -385,6 +390,67 @@ def _run_case(
     seq_motion = _measure_seq_frame_l1_diffs(res.video, start_frame=60, count=12)
     outro_first_frame = _measure_outro_first_frame(res.video, seg_durs)
 
+    # Kiểm chứng Q2: Phát âm tên riêng + giữ nguyên Karaoke chữ gốc, thẻ kem 146 m, mẫu prompt Flux & soft transition
+    srt_text = (
+        (res.job_dir / "captions.srt").read_text(encoding="utf-8")
+        if (res.job_dir / "captions.srt").is_file()
+        else ""
+    )
+    spoken_joined = " ".join(spoken_text_for_segment(s.text) for s in script.segments)
+    if cfg["case_id"] == "p4_1":
+        pron_ok = (
+            "hê rô đô tút" in spoken_joined
+            and "ni nơ ve" in spoken_joined
+            and "Herodotus" in srt_text
+            and "Nineveh" in srt_text
+            and "hê rô đô tút" not in srt_text
+            and "ni nơ ve" not in srt_text
+        )
+    else:
+        pron_ok = (
+            "khê ốp" in spoken_joined
+            and "bốn nghìn năm trăm" in spoken_joined
+            and "Kheops" in srt_text
+            and "4.500" in srt_text
+            and "khê ốp" not in srt_text
+        )
+
+    card_unit_ok = True
+    card_unit_img_path = ""
+    if cfg["case_id"] == "p4_2" and len(script.segments) >= 2:
+        s2_lines, _s2_sz = layout_cream_card_lines(
+            script.segments[1].card_text or script.segments[1].title
+        )
+        card_unit_ok = any("146 m" in ln for ln in s2_lines) and not any(
+            ln.rstrip().endswith("146") for ln in s2_lines
+        )
+        card2_png = work_dir / "build" / "core" / "card_02.png"
+        if card2_png.is_file():
+            with Image.open(card2_png) as c_im:
+                crop = c_im.crop((30, 80, 1050, 470)).convert("RGB")
+                try:
+                    crop_out = checks_root / "cream_card_unit_check.png"
+                    crop.save(crop_out, format="PNG")
+                    card_unit_img_path = str(crop_out)
+                finally:
+                    crop.close()
+
+    ep_style = build_episode_style_directive(script.topic, script.title)
+    flux_prompt_samples = {
+        f"scene_{i}": build_styled_prompt(
+            f"Editorial scene {i}: {script.title} — {script.segments[(i - 1) % len(script.segments)].title}",
+            style_directive=ep_style,
+        )
+        for i in (1, 5, 10)
+    }
+    soft_cues = list(meta.get("soft_transition_cues") or [])
+    punch_orders = {s.order for s in script.segments if s.punch or s.sfx == "impact"}
+    soft_cues_ok = (
+        len(soft_cues) >= 1
+        and all(0.10 <= float(c.get("volume", 0.0)) <= 0.12 for c in soft_cues)
+        and all(int(c.get("scene_order", 0)) not in punch_orders for c in soft_cues)
+    )
+
     cover_9x16 = res.job_dir / "cover_9x16.jpg"
     youtube_3x2 = res.job_dir / "youtube_3x2.jpg"
     publish_txt = res.job_dir / "publish.txt"
@@ -422,6 +488,9 @@ def _run_case(
             meta.get("aligner") not in (None, "", "vieneu_microsecond")
             and meta.get("alignment_source") == meta.get("aligner")
         ),
+        "q2_pronunciation_and_karaoke": pron_ok,
+        "q2_cream_card_unit_kept": card_unit_ok,
+        "q2_soft_transitions_clean": soft_cues_ok,
         "artifacts_complete": all(
             p.is_file() and p.stat().st_size > 0
             for p in (
@@ -467,6 +536,9 @@ def _run_case(
         "aligner": meta.get("aligner"),
         "bgm_tracks": res.bgm_tracks,
         "sfx_used": res.sfx_used,
+        "soft_transition_cues": soft_cues,
+        "cream_card_unit_check_path": card_unit_img_path or None,
+        "flux_prompt_samples": flux_prompt_samples,
         "thumbnail_preset": res.thumbnail_preset,
         "artifacts": {
             "video": str(res.video),
