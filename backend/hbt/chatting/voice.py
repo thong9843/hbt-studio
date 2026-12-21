@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import unicodedata
 import wave
 from pathlib import Path
 
@@ -12,9 +13,11 @@ from hbt.chatting.models import ChatDoc
 from hbt.chatting.sources import is_scene_transition
 from hbt.shared.ffmpeg_utils import media_duration
 from hbt.shared.tts import SynthItem, VoiceProvider
-from hbt.shared.tts_pronunciation import EMOJI_REGEX, normalize_chat_tts
+from hbt.shared.tts_pronunciation import EMOJI_REGEX, normalize_chat_tts, normalize_tts_text
 
 logger = logging.getLogger(__name__)
+
+CHAT_TTS_CACHE_VERSION = "chat_tts_v2"
 
 DEFAULT_CHAR_VOICES = {
     "me": "Adam bựa",
@@ -203,9 +206,101 @@ TIME_PATTERNS = [
 ]
 
 
+_CHAT_TIME_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(\d{1,2})h(\d{1,2})\b", re.IGNORECASE), r"\1 giờ \2"),
+    (re.compile(r"\b(\d{1,2})h\b", re.IGNORECASE), r"\1 giờ"),
+    (re.compile(r"\b(\d{1,2}):(\d{2})\b"), r"\1 giờ \2"),
+    (re.compile(r"\b(\d+)p\b", re.IGNORECASE), r"\1 phút"),
+    (
+        re.compile(r"(?<![A-Za-zÀ-ỹ0-9_])(\d+(?:\.\d{3})*)k(?![A-Za-zÀ-ỹ0-9_])", re.IGNORECASE),
+        r"\1 nghìn",
+    ),
+)
+
+_CHAT_PROTECTED_RE = re.compile(
+    r"(https?://\S+|www\.\S+|(?<!\w)[@#][\w.\-]+"
+    r"|(?<!\w)[A-Za-zÀ-ỹ0-9]+(?:-[A-Za-zÀ-ỹ0-9]+)+(?!\w)"
+    r"|(?<!\w)\d{1,3}(?:\.\d{3})+(?!\w))",
+    re.IGNORECASE | re.UNICODE,
+)
+
+_CHAT_TEENCODE_MAP: dict[str, str] = {
+    "mng": "mọi người",
+    "mn": "mọi người",
+    "cx": "cũng",
+    "ngta": "người ta",
+    "nta": "người ta",
+    "đc": "được",
+    "dc": "được",
+    "ko": "không",
+    "k": "không",
+    "kh": "không",
+    "khg": "không",
+    "hk": "không",
+    "khum": "không",
+    "cv": "công việc",
+    "ny": "người yêu",
+    "nyc": "người yêu cũ",
+    "ib": "nhắn riêng",
+    "inbox": "nhắn riêng",
+    "rep": "trả lời",
+    "trl": "trả lời",
+    "đt": "điện thoại",
+    "dt": "điện thoại",
+    "sđt": "số điện thoại",
+    "sdt": "số điện thoại",
+    "ck": "chuyển khoản",
+    "ntn": "như thế nào",
+    "vs": "với",
+    "nhma": "nhưng mà",
+    "nma": "nhưng mà",
+    "fb": "phây búc",
+    "crush": "cờ rớt",
+    "vkl": "quá trời",
+    "vl": "quá trời",
+    "vcl": "quá trời",
+}
+
+_CHAT_TEENCODE_RE = re.compile(
+    r"(?<![A-Za-zÀ-ỹ0-9_])("
+    + "|".join(sorted((re.escape(k) for k in _CHAT_TEENCODE_MAP), key=len, reverse=True))
+    + r")(?![A-Za-zÀ-ỹ0-9_])",
+    re.IGNORECASE | re.UNICODE,
+)
+_CHAT_B_OI_RE = re.compile(r"(?<![A-Za-zÀ-ỹ0-9_])b(\s+ơi)(?![A-Za-zÀ-ỹ0-9_])", re.IGNORECASE)
+
+
 def normalize_vietnamese_for_tts(text: str) -> str:
     """Chuẩn hóa giờ viết tắt & từ lóng chat sang cách đọc tiếng Việt tự nhiên cho VieNeu-TTS."""
     return normalize_chat_tts(text)
+
+
+def prepare_chat_tts_text(text: str) -> str:
+    """Chuẩn hóa chỉ chuỗi gửi VieNeu-TTS: giờ giấc, teen-code VN & `shared/tts_pronunciation`."""
+    raw = unicodedata.normalize("NFC", (text or "").strip())
+    if not raw:
+        return ""
+    s = raw
+    for pat, repl in _CHAT_TIME_RULES:
+        s = pat.sub(repl, s)
+
+    parts = _CHAT_PROTECTED_RE.split(s)
+    expanded_parts: list[str] = []
+    for idx, part in enumerate(parts):
+        if not part:
+            continue
+        if idx % 2 == 1:
+            expanded_parts.append(part)
+            continue
+        chunk = _CHAT_B_OI_RE.sub(r"bạn\1", part)
+        chunk = _CHAT_TEENCODE_RE.sub(
+            lambda m: _CHAT_TEENCODE_MAP.get(m.group(1).casefold(), m.group(1)),
+            chunk,
+        )
+        expanded_parts.append(chunk)
+
+    joined = re.sub(r"\s+", " ", "".join(expanded_parts)).strip()
+    return normalize_tts_text(joined)
 
 
 META_PATTERNS = [
@@ -248,7 +343,7 @@ def get_voice_cache_dir(project_dir: Path) -> Path:
 
 
 def text_hash(voice_id: str, text: str) -> str:
-    s = f"{voice_id}:{text.strip()}"
+    s = f"{CHAT_TTS_CACHE_VERSION}:{voice_id}:{text.strip()}"
     return hashlib.md5(s.encode("utf-8")).hexdigest()[:16]
 
 
@@ -303,7 +398,7 @@ def synthesize_chat_voices(
             if getattr(msg, "spoken_text", None) is not None
             else clean_spoken_text(msg.text)
         )
-        spoken = normalize_vietnamese_for_tts(raw_spoken)
+        spoken = prepare_chat_tts_text(raw_spoken)
 
         # Nếu là chuyển cảnh ngoặc đơn hoặc sau khi lọc lời thoại mà rỗng
         is_trans = is_scene_transition(msg.text)
