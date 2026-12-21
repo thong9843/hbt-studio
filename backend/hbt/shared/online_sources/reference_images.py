@@ -35,8 +35,9 @@ MIN_RELEVANCE_SCORE = 0.45
 DEFAULT_AI_IMAGE_BUDGET = 10
 DHASH_DEDUPE_THRESHOLD = 6
 NO_TEXT_ILLUSTRATION_DIRECTIVE = (
-    "no text, no letters, no typography, no labels, no arrows, "
-    "no watermark, no emblem text, no stamp lettering, clean symbolic visual only"
+    "no text, no letters, no typography, no signs, no warning boards, no street signs, "
+    "no banners, no labels, no arrows, no document lettering, no emblem text, no stamp lettering, "
+    "no corner star, no sparkle emblem, no logo, no watermark, clean symbolic visual only"
 )
 _BURST_SUFFIX_RE = re.compile(
     r"(?:[_\-\s]+(?:dsc|img|pxl|mvimg|vid|raw)?\d{3,6}|[_\-\s]+\d{1,3}"
@@ -48,6 +49,12 @@ _STAMP_WORDING_RE = re.compile(
     r"\s+stamps?\b"
 )
 _GENERIC_STAMP_WORDING_RE = re.compile(r"(?i)\b(?:rubber|ink|official|document)\s+stamps?\b")
+_SIGN_BOARD_WORDING_RE = re.compile(
+    r"(?i)\b(?:a\s+)?(?:metal\s+|wooden\s+|red\s+|yellow\s+)?"
+    r"(?:warning|danger|restricted|prohibited|keep\s+out|no\s+entry|border)?\s*"
+    r"(?:sign\s+boards?|warning\s+signs?|warning\s+boards?|street\s+signs?|signs?)\s*"
+    r"(?:on\s+a\s+(?:wire|barbed\s+wire|chain[- ]link)?\s*fence)?"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -735,12 +742,23 @@ def sanitize_editorial_flux_prompt(prompt: str, entity: str = "") -> str:
     flux_prompt = re.sub(r"\s+", " ", (prompt or "").strip())
     if clean_entity and clean_entity.lower() not in flux_prompt.lower():
         flux_prompt = f"{clean_entity} — {flux_prompt}" if flux_prompt else clean_entity
-    # Gỡ cụm "top secret stamps" dễ khiến Flux vẽ chữ/con dấu méo nét trên tài liệu
+    # Gỡ cụm con dấu / biển báo dễ khiến Flux vẽ chữ nhỏ méo nét kiểu AI
     flux_prompt = _STAMP_WORDING_RE.sub("blank crimson wax seal emblems", flux_prompt)
     flux_prompt = _GENERIC_STAMP_WORDING_RE.sub("blank symbolic seal emblem", flux_prompt)
+    flux_prompt = _SIGN_BOARD_WORDING_RE.sub(
+        "barbed wire security fence with glowing red hazard beacon and searchlights",
+        flux_prompt,
+    )
     flux_prompt = re.sub(r"\s+", " ", flux_prompt).strip(" ,.")
     low = flux_prompt.lower()
-    required_markers = ("no text", "no letters", "no typography", "no stamp lettering")
+    required_markers = (
+        "no text",
+        "no letters",
+        "no typography",
+        "no warning boards",
+        "no corner star",
+        "no stamp lettering",
+    )
     if not all(m in low for m in required_markers):
         flux_prompt = (
             f"{flux_prompt}, clean 2D editorial illustration, {NO_TEXT_ILLUSTRATION_DIRECTIVE}"
