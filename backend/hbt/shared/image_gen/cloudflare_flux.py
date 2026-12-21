@@ -39,7 +39,9 @@ CORE_NEGATIVE_DIRECTIVE = (
 STICKV_STYLE_ANCHOR = (
     "Clean 2D flat editorial scene illustration, crisp dark ink outlines, "
     "vibrant modern educational colors, pure visual storytelling, "
-    "strictly no text, no labels, no callout lines, no watermark."
+    "no signs, no warning boards, no street signs, no banners, no labels, "
+    "no document lettering, no typography, no callout lines, no corner star, "
+    "no sparkle emblem, no logo, no watermark."
 )
 
 GEN_WIDTH = 768
