@@ -976,6 +976,301 @@ def run_wave3_gate(
     }
 
 
+def run_q3b_gate(
+    slug: str,
+    out_dir: Path,
+    rss_limit: float,
+    cpu_limit: float,
+) -> dict[str, Any]:
+    """Nghiệm thu đo thật Q3B GD3-Chatting: tách Pha 1 VieNeu thật & Pha 2 Profiler render."""
+    from hbt.chatting.packaging import DEFAULT_CHATTING_THUMBNAIL_PRESET
+    from hbt.chatting.voice import (
+        clean_spoken_text,
+        prepare_chat_tts_text,
+        synthesize_chat_voices,
+    )
+    from hbt.shared.tts import VieNeuProvider
+
+    settings = load_settings()
+    src_proj = settings.workspace_dir / "chatting" / slug
+    if not (src_proj / "chat.json").is_file():
+        raise FileNotFoundError(f"Không tìm thấy dự án Chatting thật: {src_proj}")
+
+    ws_tmp = out_dir / "_q3b_ws"
+    if ws_tmp.exists():
+        shutil.rmtree(ws_tmp, ignore_errors=True)
+    dst_proj = ws_tmp / "chatting" / slug
+    dst_proj.mkdir(parents=True, exist_ok=True)
+    for fname in ("chat.json", "source.json"):
+        if (src_proj / fname).is_file():
+            shutil.copy2(src_proj / fname, dst_proj / fname)
+    for sub in ("avatars", "media"):
+        if (src_proj / sub).is_dir():
+            shutil.copytree(src_proj / sub, dst_proj / sub, dirs_exist_ok=True)
+
+    doc = ChatDoc.model_validate_json(
+        (dst_proj / "chat.json").read_text(encoding="utf-8")
+    )
+    source_data = (
+        json.loads((dst_proj / "source.json").read_text(encoding="utf-8"))
+        if (dst_proj / "source.json").is_file()
+        else {}
+    )
+
+    # Pha 1: Chạy thật VieNeu-TTS với chat_tts_v2 trước khi bật ProcessTreeProfiler
+    real_voice = VieNeuProvider(
+        settings.models_dir, cache_file=settings.workspace_dir / "vieneu_voices.json"
+    )
+    t_tts0 = time.perf_counter()
+    synthesize_chat_voices(ws_tmp, slug, doc, real_voice)
+    cold_tts_wall_s = round(time.perf_counter() - t_tts0, 2)
+
+    pron_rows: list[dict[str, str]] = []
+    for m in doc.messages:
+        disp = m.display_text or m.text
+        spoken = prepare_chat_tts_text(clean_spoken_text(m.text))
+        if spoken.lower() != disp.lower():
+            pron_rows.append({"display_text": disp, "spoken_text": spoken})
+    sample_cases = [
+        "Ủa mng ơi 2h sáng nyc nhắn đòi 4.500k thật hả?",
+        "Cx đc đó b ơi, nhma ko nên rep ib gấp đâu",
+        "Hôm qua ngta chạy CR-V qua sa mạc Nevada đó",
+    ]
+    for sample in sample_cases:
+        pron_rows.append(
+            {
+                "display_text": sample,
+                "spoken_text": prepare_chat_tts_text(clean_spoken_text(sample)),
+            }
+        )
+
+    # Pha 2: Đo render 60fps cùng chuẩn Wave 3 (INV-15: RSS <= 480MB, CPU <= 35%)
+    profiler = ProcessTreeProfiler(os.getpid())
+    stop_ev = threading.Event()
+
+    def _poll() -> None:
+        while not stop_ev.is_set():
+            profiler.sample()
+            stop_ev.wait(0.15)
+
+    poll_thread = threading.Thread(target=_poll, daemon=True)
+    poll_thread.start()
+    t0 = time.perf_counter()
+    try:
+        out_mp4 = render_chat_video(
+            workspace_dir=ws_tmp,
+            slug=slug,
+            doc=doc,
+            voice_provider=CachedOrSilentVoice(),
+            library_dir=settings.library_dir,
+            brand_dir=BRAND_DIR,
+            preview=False,
+            outro=True,
+            use_llm_publish_kit=False,
+        )
+    finally:
+        stop_ev.set()
+        poll_thread.join(timeout=2.0)
+        profiler.sample()
+    wall_s = round(time.perf_counter() - t0, 2)
+
+    renders_dir = out_mp4.parent
+    stable_mp4 = out_dir / "q3b_chatting_final.mp4"
+    shutil.copy2(out_mp4, stable_mp4)
+
+    probe_raw = probe(stable_mp4)
+    streams = probe_raw.get("streams") or []
+    vs = next((s for s in streams if s.get("codec_type") == "video"), {})
+    aus = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    fmt_dur = float((probe_raw.get("format") or {}).get("duration") or 0.0)
+    v_dur = float(vs.get("duration") or fmt_dur)
+    a_dur = float(aus.get("duration") or fmt_dur)
+    av_drift_ms = round(abs(v_dur - a_dur) * 1000.0, 2)
+    sample_rate = int(aus.get("sample_rate") or 0)
+    fps_raw = str(vs.get("avg_frame_rate") or vs.get("r_frame_rate") or "0/1")
+    num_f, den_f = (
+        (fps_raw.split("/", 1) + ["1"])[:2] if "/" in fps_raw else (fps_raw, "1")
+    )
+    fps_val = round(float(num_f) / max(1.0, float(den_f)), 3)
+
+    loud = measure_loudness_lufs(stable_mp4)
+    measured_lufs = round(float(loud["input_i"]), 2) if loud else None
+
+    meta_path = renders_dir / "meta.json"
+    meta = (
+        json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    )
+    body_dur = float(meta.get("body_duration") or max(1.0, fmt_dur - 4.0))
+
+    viewport_box = (110, 300, 970, 1320)
+    card_box = (80, 170, 1000, 1430)
+    reverted_ts: list[float] = []
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        early_ref = _extract_frame(
+            stable_mp4, min(4.2, body_dur * 0.1), tdir / "early.png"
+        )
+        for idx, ts in enumerate(range(12, max(13, int(body_dur) - 2), 4)):
+            fr = _extract_frame(stable_mp4, float(ts), tdir / f"s_{idx}.png")
+            d = _mean_abs_diff(early_ref, fr, viewport_box)
+            fr.close()
+            if d < 2.5:
+                reverted_ts.append(float(ts))
+        early_ref.close()
+
+        tail_a = _extract_frame(
+            stable_mp4, max(0.0, body_dur - 1.12), tdir / "tail_a.png"
+        )
+        tail_b = _extract_frame(
+            stable_mp4, max(0.0, body_dur - 0.12), tdir / "tail_b.png"
+        )
+        end_hold_diff = round(_mean_abs_diff(tail_a, tail_b, card_box), 3)
+        tail_a.close()
+        tail_b.close()
+
+    outro_arr = extract_frame_rgb(
+        stable_mp4,
+        min(fmt_dur - 0.05, body_dur + 0.04),
+        width=270,
+        height=480,
+        scale_mode="crop",
+        flags="bilinear",
+    )
+    outro_rgb = (
+        [round(float(outro_arr[:, :, c].mean()), 2) for c in range(3)]
+        if outro_arr is not None
+        else [0.0, 0.0, 0.0]
+    )
+    outro_non_black = bool(
+        outro_rgb[0] > 100.0
+        and outro_rgb[0] > outro_rgb[1] + 40.0
+        and outro_rgb[0] > outro_rgb[2] + 40.0
+    )
+
+    cover_9x16 = renders_dir / "cover_9x16.jpg"
+    yt_3x2 = renders_dir / "youtube_3x2.jpg"
+    pub_json = renders_dir / "publish_kit.json"
+    pub_txt = renders_dir / "publish.txt"
+
+    cover_9_size = None
+    if cover_9x16.is_file():
+        with Image.open(cover_9x16) as im9:
+            cover_9_size = list(im9.size)
+        shutil.copy2(cover_9x16, out_dir / "q3b_cover_9x16.jpg")
+    yt_3_size = None
+    if yt_3x2.is_file():
+        with Image.open(yt_3x2) as im3:
+            yt_3_size = list(im3.size)
+        shutil.copy2(yt_3x2, out_dir / "q3b_youtube_3x2.jpg")
+    kit_data = (
+        json.loads(pub_json.read_text(encoding="utf-8")) if pub_json.is_file() else {}
+    )
+    hook_txt = str(kit_data.get("thumbnail_hook") or doc.title)
+    hook_word_count = len([w for w in hook_txt.split() if w])
+
+    contact_sheet = _build_wave3_contact_sheet(
+        stable_mp4, body_dur, fmt_dur, out_dir / "chatting_q3b_contact_sheet.png"
+    )
+    thumb_grid = out_dir / "chatting_q3b_thumb_check.png"
+    primary_src, secondary_src = resolve_chatting_thumbnail_sources(
+        ws_tmp,
+        slug,
+        doc,
+        settings.library_dir,
+        dst_proj / "build",
+        rendered_mp4=stable_mp4,
+        peak_time_s=body_dur * 0.6,
+    )
+    build_presets_comparison_grid(
+        primary_src,
+        thumb_grid,
+        hook_text=hook_txt,
+        series="Hay Biết Tuốt",
+        secondary_image=secondary_src,
+        brand_dir=BRAND_DIR,
+        banner_title="HBT CHATTING Q3B - DEFAULT SPLIT_CONTRAST THUMBNAIL PRESETS (9:16 + 3:2)",
+    )
+
+    errors: list[str] = []
+    if profiler.peak_rss_mb > rss_limit:
+        errors.append(f"peak_rss={profiler.peak_rss_mb}MB > {rss_limit}MB")
+    if profiler.peak_cpu_pct > cpu_limit:
+        errors.append(f"peak_cpu={profiler.peak_cpu_pct}% > {cpu_limit}%")
+    if int(vs.get("width") or 0) != 1080 or int(vs.get("height") or 0) != 1920:
+        errors.append(f"resolution={vs.get('width')}x{vs.get('height')} != 1080x1920")
+    if abs(fps_val - 60.0) > 0.05:
+        errors.append(f"fps={fps_val} != 60.0")
+    if vs.get("pix_fmt") != "yuv420p":
+        errors.append(f"pix_fmt={vs.get('pix_fmt')} != yuv420p")
+    if str(aus.get("codec_name") or "") != "aac" or sample_rate != 48000:
+        errors.append(f"audio={aus.get('codec_name')}@{sample_rate} != aac@48000")
+    if measured_lufs is None or not (-14.5 <= measured_lufs <= -13.5):
+        errors.append(f"measured_lufs={measured_lufs} outside [-14.5, -13.5]")
+    if av_drift_ms > 30.0:
+        errors.append(f"av_drift_ms={av_drift_ms} > 30.0ms")
+    if not outro_non_black:
+        errors.append(f"outro_first_frame RGB={outro_rgb} is dark/non-brand-red")
+    if reverted_ts:
+        errors.append(f"reverted frames at t={reverted_ts}")
+    if end_hold_diff > 2.0:
+        errors.append(f"end_hold_diff={end_hold_diff} > 2.0")
+    if meta.get("thumbnail_preset") != DEFAULT_CHATTING_THUMBNAIL_PRESET:
+        errors.append(
+            f"thumbnail_preset={meta.get('thumbnail_preset')} != {DEFAULT_CHATTING_THUMBNAIL_PRESET}"
+        )
+    if not (4 <= hook_word_count <= 6):
+        errors.append(f"thumbnail_hook word_count={hook_word_count} outside [4, 6]: {hook_txt!r}")
+    if cover_9_size != [1080, 1920]:
+        errors.append(f"cover_9x16 size={cover_9_size} != [1080, 1920]")
+    if yt_3_size != [1080, 720]:
+        errors.append(f"youtube_3x2 size={yt_3_size} != [1080, 720]")
+    if not (pub_json.is_file() and pub_txt.is_file()):
+        errors.append("missing publish_kit.json or publish.txt")
+
+    return {
+        "slug": slug,
+        "source_title": source_data.get("title") or doc.title,
+        "video": str(stable_mp4),
+        "contact_sheet": str(contact_sheet),
+        "thumb_check": str(thumb_grid),
+        "cold_tts_wall_sec": cold_tts_wall_s,
+        "wall_clock_sec": wall_s,
+        "performance": {
+            "peak_rss_mb": profiler.peak_rss_mb,
+            "peak_cpu_pct": profiler.peak_cpu_pct,
+            "peak_children_count": profiler.peak_children_count,
+            "rss_limit_mb": rss_limit,
+            "cpu_limit_pct": cpu_limit,
+        },
+        "media_metrics": {
+            "width": int(vs.get("width") or 0),
+            "height": int(vs.get("height") or 0),
+            "fps": fps_val,
+            "pix_fmt": str(vs.get("pix_fmt") or ""),
+            "audio_codec": str(aus.get("codec_name") or ""),
+            "audio_sample_rate": sample_rate,
+            "video_duration_s": round(v_dur, 4),
+            "audio_duration_s": round(a_dur, 4),
+            "body_duration_s": round(body_dur, 4),
+            "av_drift_ms": av_drift_ms,
+            "measured_lufs": measured_lufs,
+            "bgm_track": meta.get("bgm_track"),
+            "outro_applied": meta.get("outro"),
+            "outro_first_frame_rgb": outro_rgb,
+            "outro_first_frame_non_black": outro_non_black,
+            "reverted_frames": len(reverted_ts),
+            "end_hold_card_diff": end_hold_diff,
+            "thumbnail_preset": meta.get("thumbnail_preset"),
+            "thumbnail_hook": hook_txt,
+            "thumbnail_hook_words": hook_word_count,
+            "cover_9x16_size": cover_9_size,
+            "youtube_3x2_size": yt_3_size,
+        },
+        "pronunciation_audit_rows": pron_rows,
+        "errors": errors,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Smoke & Resource Gate cho Chatting P2.1 + Wave 3 (INV-15)"
@@ -983,6 +1278,7 @@ def main() -> int:
     parser.add_argument("--render-samples", action="store_true")
     parser.add_argument("--render-media-bubble", action="store_true")
     parser.add_argument("--wave3-gate", action="store_true")
+    parser.add_argument("--q3b-gate", action="store_true")
     parser.add_argument("--wave3-slug", default="chat-aac97e")
     parser.add_argument("--messenger-slug", default="chat-e27242")
     parser.add_argument("--instagram-slug", default="chat-b81df5")
@@ -1003,6 +1299,32 @@ def main() -> int:
     strip_png = out_dir / "chatting_scroll_check.png"
     strip_info = verify_renderer_invariants_and_build_strip(strip_png)
     print(f"[STRIP] Đã xuất {strip_png}: {json.dumps(strip_info, ensure_ascii=False)}")
+
+    if args.q3b_gate:
+        gc.collect()
+        q3b_report = run_q3b_gate(
+            args.wave3_slug,
+            out_dir,
+            args.rss_limit,
+            args.cpu_limit,
+        )
+        all_errors = [*q3b_report["errors"]]
+        payload = {
+            "strip_check": str(strip_png),
+            "strip_info": strip_info,
+            **q3b_report,
+            "passed": len(all_errors) == 0,
+        }
+        q3b_path = out_dir / "perf_chatting_q3b.json"
+        q3b_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"[Q3B GATE] {json.dumps(payload, ensure_ascii=False)}")
+        if all_errors:
+            print("[FAIL]", "; ".join(all_errors))
+            return 1
+        print(f"[PASS] Toàn bộ kiểm chứng Chatting Q3B đạt chuẩn -> {q3b_path}")
+        return 0
 
     if args.wave3_gate:
         gc.collect()

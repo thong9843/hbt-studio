@@ -1599,6 +1599,9 @@ def render_stickv(
             cancel.check()
 
     beats = project.beats[:3] if preview else project.beats
+    from hbt.stickv.llm import assign_stickv_stat_badges
+
+    beats = assign_stickv_stat_badges(beats, max_badges=2)
     fps = 30 if preview else 60
     w, h = STICKV_ASPECT_SIZES[project.aspect]
 
@@ -1687,7 +1690,7 @@ def render_stickv(
         emit(28.0, "Đang trộn SFX & nhạc nền (-14 LUFS)...")
         check_cancel()
         mixed_wav = chunks_dir / "mixed.wav"
-        mix_lufs_box: dict[str, float | None] = {"lufs": None}
+        mix_lufs_box: dict[str, Any] = {"lufs": None, "silence_drop_windows": []}
         mix_stickv_audio(
             beats=beats,
             beat_wavs=beat_wavs,
@@ -2121,6 +2124,12 @@ def render_stickv(
             return round(f_val, 2) if math.isfinite(f_val) else None
 
         final_lufs = _finite_lufs(mix_lufs_box.get("lufs"))
+        silence_drop_windows = list(mix_lufs_box.get("silence_drop_windows") or [])
+        stat_badges_meta = [
+            {"beat_id": b.id, "label": b.stat_badge}
+            for b in beats
+            if getattr(b, "stat_badge", None)
+        ]
         aligner_name = str((align_meta or {}).get("method") or "rms20_vn")
         cover_9x16_name: str | None = None
         youtube_3x2_name: str | None = None
@@ -2189,6 +2198,8 @@ def render_stickv(
                 "lufs": final_lufs,
                 "aligner": aligner_name,
                 "unique_image_ratio": unique_image_ratio,
+                "stat_badges": stat_badges_meta,
+                "silence_drop_windows": silence_drop_windows,
                 "thumbnail_preset": chosen_preset,
             }
             if cover_9x16_name:
@@ -2214,6 +2225,8 @@ def render_stickv(
             "lufs": final_lufs,
             "aligner": aligner_name,
             "unique_image_ratio": unique_image_ratio,
+            "stat_badges": stat_badges_meta,
+            "silence_drop_windows": silence_drop_windows,
             "cover_9x16": cover_9x16_name,
             "youtube_3x2": youtube_3x2_name,
             "publish_txt": pub_txt_name,

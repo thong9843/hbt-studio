@@ -96,6 +96,7 @@ class StickvBeat(BaseModel):
     sfx_tag: StickvSfxTag = "whoosh"
     board_type: StickvBoardType = "bullets"
     board_title: str = Field(default="", max_length=120)
+    stat_badge: str | None = Field(default=None, max_length=24)
     board_items: list[str] = Field(default_factory=list)
     takeaway: str = Field(default="", max_length=160)
     board_data: dict[str, Any] = Field(default_factory=dict)
@@ -157,6 +158,10 @@ class StickvBeat(BaseModel):
             if raw_vm in {"editorial_illustration", "illustration", "editorial", "2d", "ai"}
             else "real_photo"
         )
+        raw_badge = out.get("stat_badge")
+        if raw_badge is not None:
+            clean_badge = " ".join(str(raw_badge).split()).strip().upper()
+            out["stat_badge"] = clean_badge if (clean_badge and len(clean_badge) <= 16) else None
         return out
 
 

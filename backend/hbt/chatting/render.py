@@ -1295,7 +1295,7 @@ def render_chat_video(
     youtube_3x2_name: str | None = None
     publish_txt_name: str | None = None
     publish_kit_dict: dict[str, object] | None = None
-    used_preset = thumbnail_preset or getattr(doc, "thumbnail_preset", "editorial_hook")
+    used_preset = thumbnail_preset or getattr(doc, "thumbnail_preset", None) or "split_contrast"
 
     if not preview:
         tick(92, "Tạo Publish Kit Pro & Ảnh bìa High-CTR")
