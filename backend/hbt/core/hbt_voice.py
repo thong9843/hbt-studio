@@ -25,6 +25,7 @@ from hbt.shared.tts import (
     cache_key,
     join_wavs,
 )
+from hbt.shared.tts_pronunciation import normalize_tts_text
 from hbt.storage import _remove_siblings
 
 META_FILE = "hbt_voice.json"  # trong `build/`
@@ -32,16 +33,33 @@ Progress = Callable[[float, str, str], None]
 
 
 def spoken_chunks(voice: str) -> list[str]:
-    """Lời đọc của một cảnh → các đoạn gửi VieNeu (đã xử lý `{}` và `|`, bỏ đoạn rỗng)."""
+    """Lời đọc của một cảnh → các đoạn gửi VieNeu (ưu tiên `{}` & `|`, chuẩn hóa phần còn lại)."""
     chunks: list[list[str]] = [[]]
+    plain_buf: list[str] = []
+
+    def _flush_plain() -> None:
+        if not plain_buf:
+            return
+        normalized = normalize_tts_text(" ".join(plain_buf))
+        plain_buf.clear()
+        if normalized:
+            chunks[-1].append(normalized)
+
     for raw in RAW_TOKEN_RE.findall(voice):
         if raw == "|":
+            _flush_plain()
             chunks.append([])
             continue
         m = TOKEN_RE.match(raw)
-        word = (m.group("spoken").strip() + m.group("punct")) if m else raw
-        if word.strip():
-            chunks[-1].append(word.strip())
+        if m:
+            _flush_plain()
+            word = (m.group("spoken").strip() + m.group("punct")).strip()
+            if word:
+                chunks[-1].append(word)
+        else:
+            if raw.strip():
+                plain_buf.append(raw.strip())
+    _flush_plain()
     return [" ".join(c) for c in chunks if c]
 
 

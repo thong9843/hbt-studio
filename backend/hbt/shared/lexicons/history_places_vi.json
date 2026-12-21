@@ -8,5 +8,17 @@
   { "pattern": "(?<![A-Za-z0-9À-ỹ])babylon(?![A-Za-z0-9À-ỹ])", "spoken": "ba bi lon" },
   { "pattern": "(?<![A-Za-z0-9À-ỹ])pharaoh(?![A-Za-z0-9À-ỹ])", "spoken": "pha ra ông" },
   { "pattern": "(?<![A-Za-z0-9À-ỹ])kheops(?![A-Za-z0-9À-ỹ])", "spoken": "khê ốp" },
-  { "pattern": "(?<![A-Za-z0-9À-ỹ])nevada(?![A-Za-z0-9À-ỹ])", "spoken": "nê va đa" }
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])nevada(?![A-Za-z0-9À-ỹ])", "spoken": "nê va đa" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])giza(?![A-Za-z0-9À-ỹ])", "spoken": "ghi da" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])colosseum(?![A-Za-z0-9À-ỹ])", "spoken": "cô lô sê um" },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])mariana(?![A-Za-z0-9À-ỹ])", "spoken": "ma ri a na" },
+  {
+    "pattern": "(?<![A-Za-z0-9À-ỹ])mesopotamia(?![A-Za-z0-9À-ỹ])",
+    "spoken": "mê sô pô ta mi a"
+  },
+  { "pattern": "(?<![A-Za-z0-9À-ỹ])assyria(?![A-Za-z0-9À-ỹ])", "spoken": "a xi ri a" },
+  {
+    "pattern": "(?<![A-Za-z0-9À-ỹ])nebuchadnezzar(?![A-Za-z0-9À-ỹ])",
+    "spoken": "nê bu chát nê da"
+  }
 ]

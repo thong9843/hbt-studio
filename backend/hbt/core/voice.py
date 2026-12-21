@@ -24,6 +24,7 @@ from hbt.shared.audio_utils import write_fallback_speech_wav_atomic
 from hbt.shared.tts import DEFAULT_NARRATOR as DEFAULT_VOICE
 from hbt.shared.tts import SynthItem, VoiceProvider
 from hbt.shared.tts_client import resolve_voice_id as _resolve_voice_id
+from hbt.shared.tts_pronunciation import normalize_tts_text
 
 logger = logging.getLogger(__name__)
 
@@ -60,33 +61,61 @@ def _normalize_pcm_rms(pcm: bytes) -> bytes:
 
 
 def spoken_text_for_segment(raw_text: str) -> str:
-    """Chuyển lời thoại có thể chứa `{cách đọc}` hoặc `|` sang văn bản đọc cho VieNeu-TTS."""
+    """Chuyển lời thoại có thể chứa `{cách đọc}` hoặc `|` sang văn bản đọc cho VieNeu-TTS.
+
+    Ưu tiên `{cách đọc}` thủ công & dấu ngắt `|` do tác giả khai sẵn; phần văn bản tự nhiên
+    còn lại được chuẩn hóa qua `shared/tts_pronunciation.normalize_tts_text`.
+    """
     raw = (raw_text or "").strip()
     if not raw:
         return ""
     parts: list[str] = []
+    plain_buf: list[str] = []
     pending_break = False
+
+    def _flush_plain() -> None:
+        nonlocal pending_break
+        if not plain_buf:
+            return
+        normalized = normalize_tts_text(" ".join(plain_buf))
+        plain_buf.clear()
+        if not normalized:
+            return
+        if pending_break and parts and not parts[-1].endswith((",", ".", "!", "?", ";", ":", "…")):
+            parts[-1] = parts[-1] + ","
+        parts.append(normalized)
+        pending_break = False
+
     for token in RAW_TOKEN_RE.findall(raw):
         if token == "|":
+            _flush_plain()
             pending_break = True
             continue
         m = TOKEN_RE.match(token)
         if m:
+            _flush_plain()
             spoken = (m.group("spoken") or "").strip() or (m.group("disp") or "").strip()
             word = f"{spoken}{m.group('punct') or ''}".strip()
-        else:
-            word = token.strip()
-        if not word:
+            if word:
+                if (
+                    pending_break
+                    and parts
+                    and not parts[-1].endswith((",", ".", "!", "?", ";", ":", "…"))
+                ):
+                    parts[-1] = parts[-1] + ","
+                parts.append(word)
+                pending_break = False
             continue
-        if pending_break and parts and not parts[-1].endswith((",", ".", "!", "?", ";", ":", "…")):
-            parts[-1] = parts[-1] + ","
-        parts.append(word)
-        pending_break = False
+        clean_tok = token.strip()
+        if clean_tok:
+            plain_buf.append(clean_tok)
+
+    _flush_plain()
     return " ".join(parts).strip()
 
 
 def _segment_hash(voice_id: str, spoken: str) -> str:
-    payload = f"hbt_core_v1|{voice_id}|{spoken.strip()}".encode()
+    payload = f"hbt_core_v2|{voice_id}|{spoken.strip()}".encode()
     return hashlib.sha256(payload).hexdigest()[:16]
 
 

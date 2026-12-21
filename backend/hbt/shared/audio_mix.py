@@ -814,9 +814,9 @@ def mix_voice_with_bgm_ducking(
         inputs.extend(["-i", str(sp)])
         lbl = f"[sfx{sfx_i}]"
         delay_val = max(0, int(delay_ms))
-        max_vol = max(0.15, float(max_sfx_volume))
+        max_vol = max(0.05, float(max_sfx_volume))
         vol = (
-            max(0.15, min(max_vol, float(sfx_volumes[sfx_i])))
+            max(0.05, min(max_vol, float(sfx_volumes[sfx_i])))
             if sfx_volumes is not None and sfx_i < len(sfx_volumes)
             else 0.36
         )
