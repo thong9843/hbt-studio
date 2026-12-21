@@ -421,7 +421,7 @@ def _extract_source_pause_audio(
             peak = float(np.max(np.abs(arr)))
             if peak > 0.85:
                 arr = arr * np.float32(0.85 / peak)
-        fade_n = min(len(arr) // 6, int(0.025 * MASTER_SR))
+        fade_n = min(len(arr) // 6, int(0.040 * MASTER_SR))
         if fade_n > 2:
             ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)[:, None]
             arr[:fade_n] *= ramp

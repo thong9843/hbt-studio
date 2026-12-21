@@ -31,6 +31,11 @@ STYLE_ANCHOR = (
     "no text, no letters, no watermark."
 )
 
+CORE_NEGATIVE_DIRECTIVE = (
+    "no text, no letters, no numbers, no labels, no signs, "
+    "no corner star, no sparkle emblem, no logo, no watermark."
+)
+
 STICKV_STYLE_ANCHOR = (
     "Clean 2D flat editorial scene illustration, crisp dark ink outlines, "
     "vibrant modern educational colors, pure visual storytelling, "
@@ -54,14 +59,28 @@ class CloudflareImageError(RuntimeError):
         self.status_code = status_code
 
 
-def build_styled_prompt(prompt: str, fallback_context: str = "") -> str:
-    """Gắn tiền tố Style Anchor tranh 2D editorial nếu prompt chưa có."""
+def build_styled_prompt(
+    prompt: str,
+    fallback_context: str = "",
+    *,
+    style_directive: str = "",
+) -> str:
+    """Gắn tiền tố Style Anchor tranh 2D editorial (kèm khóa bảng màu tập nếu có)."""
     base = (prompt or "").strip() or (fallback_context or "").strip()
+    sd = (style_directive or "").strip()
     if not base:
-        return STYLE_ANCHOR
-    if "2d flat editorial" in base.lower():
-        return base
-    return f"{STYLE_ANCHOR} {base}"
+        res = STYLE_ANCHOR
+    elif "2d flat editorial" in base.lower():
+        res = base
+    else:
+        res = f"{STYLE_ANCHOR} {base}"
+
+    if sd:
+        if sd.lower() not in res.lower():
+            res = f"{res.rstrip('. ')}. {sd}"
+        if "no corner star" not in res.lower():
+            res = f"{res.rstrip('. ')}. {CORE_NEGATIVE_DIRECTIVE}"
+    return res
 
 
 def derive_project_seed(slug: str) -> int:
@@ -246,6 +265,7 @@ def generate_scene_image(
     steps: int = DEFAULT_STEPS,
     timeout: float = REQUEST_TIMEOUT,
     fallback_context: str = "",
+    style_directive: str = "",
     client: httpx.Client | None = None,
 ) -> Path:
     """Sinh 1 ảnh 2D 9:16 qua Cloudflare Workers AI, phóng nét 1080x1920 và lưu vào `dest_path`.
@@ -262,7 +282,11 @@ def generate_scene_image(
             status_code=400,
         )
 
-    styled_prompt = build_styled_prompt(prompt, fallback_context=fallback_context)
+    styled_prompt = build_styled_prompt(
+        prompt,
+        fallback_context=fallback_context,
+        style_directive=style_directive,
+    )
     effective_model = FLUX_1_SCHNELL if economy_mode else (model or FLUX_2_KLEIN)
     effective_ref = reference_image if use_style_ref else None
     headers = {"Authorization": f"Bearer {clean_token}"}

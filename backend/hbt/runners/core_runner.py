@@ -85,7 +85,11 @@ def run_hbt_core_auto(manager: JobManager, job: Job) -> None:
 def run_hbt_core_images(manager: JobManager, job: Job) -> None:
     """Thực thi job sinh ảnh tuần tự 1/N -> N/N cho HBT Core và cập nhật `project.json`."""
     from hbt.app_settings import resolve_cloudflare_config
-    from hbt.core.render import CoreImageItemSpec, generate_core_scene_images
+    from hbt.core.render import (
+        CoreImageItemSpec,
+        build_episode_style_directive,
+        generate_core_scene_images,
+    )
     from hbt.jobs import CANCELLED, DONE, FAILED
     from hbt.shared.image_gen.cloudflare_flux import CloudflareImageError, derive_project_seed
 
@@ -105,17 +109,20 @@ def run_hbt_core_images(manager: JobManager, job: Job) -> None:
         core_script_path = folder / "core_script.json"
         core_script_data: dict[str, Any] | None = None
         prompt_by_index: list[str] = []
+        core_topic = ""
         if core_script_path.is_file():
             try:
                 raw = json.loads(core_script_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict) and isinstance(raw.get("segments"), list):
                     core_script_data = raw
+                    core_topic = str(raw.get("topic") or "").strip()
                     prompt_by_index = [
                         str(seg.get("image_prompt") or "").strip() if isinstance(seg, dict) else ""
                         for seg in raw["segments"]
                     ]
             except Exception:  # noqa: BLE001
                 core_script_data = None
+        episode_style = build_episode_style_directive(core_topic, project.title)
 
         specs: list[CoreImageItemSpec] = []
         for idx, scene in enumerate(project.scenes, start=1):
@@ -175,6 +182,7 @@ def run_hbt_core_images(manager: JobManager, job: Job) -> None:
             overwrite=overwrite,
             economy_mode=economy_mode,
             fail_fast=True,
+            style_directive=episode_style,
             initial_scene1_ref=initial_ref,
             on_scene_progress=_on_progress,
             on_scene_saved=_on_saved,
@@ -214,6 +222,7 @@ def run_hbt_core_prepare(manager: JobManager, job: Job) -> None:
     from hbt.core.gemini_client import GeminiClientError, generate_script_from_prompt
     from hbt.core.render import (
         CoreImageItemSpec,
+        build_episode_style_directive,
         generate_core_scene_images,
         sync_script_to_project,
     )
@@ -410,6 +419,7 @@ def run_hbt_core_prepare(manager: JobManager, job: Job) -> None:
                 overwrite=overwrite_images,
                 economy_mode=economy_mode,
                 fail_fast=False,
+                style_directive=build_episode_style_directive(script.topic, script.title),
                 on_scene_progress=_on_prep_progress,
                 on_scene_saved=_on_prep_saved,
                 check_cancel=job.token.check,

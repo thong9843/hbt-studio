@@ -20,7 +20,8 @@ from hbt.shared.ffmpeg_utils import (
     ffmpeg_exe,
     open_rawvideo_encoder_pipe,
 )
-from hbt.viralls.compositor.backdrop_baker import BakedBackdrop
+from hbt.shared.pillow_utils import load_cached_font
+from hbt.viralls.compositor.backdrop_baker import FONT_EXTRABOLD, BakedBackdrop
 from hbt.viralls.compositor.karaoke_cache import KaraokePillCache
 from hbt.viralls.compositor.layout_spec import LayoutSpec
 from hbt.viralls.compositor.transitions import (
@@ -37,6 +38,89 @@ from hbt.viralls.contracts import (
 from hbt.viralls.models import VirallsStyle
 
 logger = logging.getLogger(__name__)
+
+
+def _bake_stat_callout_pill(
+    label: str,
+    layout: LayoutSpec,
+    *,
+    is_twist: bool,
+) -> tuple[np.ndarray, np.ndarray, int, int] | None:
+    """Pre-bake 1 lần/beat huy hiệu số liệu cao trào gọn trong `stat_callout_rect` (0% tăng CPU)."""
+    clean = " ".join((label or "").strip().upper().split())[:16]
+    if not clean:
+        return None
+    rx, ry, max_w, max_h = layout.stat_callout_rect
+    s = layout.width / 1080.0
+    font_sz = max(14, int(round(26 * s)))
+    font = load_cached_font(FONT_EXTRABOLD, font_sz)
+    probe = Image.new("RGBA", (16, 16))
+    d0 = ImageDraw.Draw(probe)
+    while font_sz > 12:
+        font = load_cached_font(FONT_EXTRABOLD, font_sz)
+        bx = d0.textbbox((0, 0), clean, font=font)
+        if (bx[2] - bx[0]) <= max_w - max(16, int(round(28 * s))):
+            break
+        font_sz -= 2
+    bx = d0.textbbox((0, 0), clean, font=font)
+    probe.close()
+
+    pad_x = max(10, int(round(16 * s)))
+    pad_y = max(5, int(round(9 * s)))
+    bw = min(max_w, (bx[2] - bx[0]) + pad_x * 2)
+    bh = min(max_h, (bx[3] - bx[1]) + pad_y * 2)
+    img = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    if is_twist:
+        fill = (217, 35, 46, 238)
+        border = (250, 204, 21, 225)
+        txt_col = (255, 255, 255, 255)
+    else:
+        fill = (250, 204, 21, 240)
+        border = (14, 17, 24, 210)
+        txt_col = (14, 17, 24, 255)
+    d.rounded_rectangle(
+        (0, 0, bw - 1, bh - 1),
+        radius=max(8, bh // 2),
+        fill=fill,
+        outline=border,
+        width=max(1, int(round(2 * s))),
+    )
+    tx = max(4, (bw - (bx[2] - bx[0])) // 2 - bx[0])
+    ty = max(2, (bh - (bx[3] - bx[1])) // 2 - bx[1])
+    d.text((tx, ty), clean, font=font, fill=txt_col)
+    arr = np.asarray(img, dtype=np.uint16)
+    img.close()
+    rgb_u16 = arr[:, :, :3]
+    a_u16 = (arr[:, :, 3:4] * 256) // 255
+    return rgb_u16, a_u16, rx, ry
+
+
+def _blit_stat_callout(
+    frame: np.ndarray,
+    baked_pill: tuple[np.ndarray, np.ndarray, int, int] | None,
+    *,
+    beat_local_s: float,
+    height: int,
+) -> None:
+    if baked_pill is None:
+        return
+    rgb_u16, a_u16, rx, ry = baked_pill
+    bh, bw = rgb_u16.shape[:2]
+    fh, fw = frame.shape[:2]
+    if rx < 0 or ry < 0 or rx + bw > fw or ry + bh > fh:
+        return
+    t_rel = min(1.0, max(0.0, float(beat_local_s) / 0.18))
+    ease = 1.0 - (1.0 - t_rel) ** 3
+    shift_y = int(round((1.0 - ease) * max(3, int(round(10 * (height / 1920.0))))))
+    dy = max(0, min(fh - bh, ry + shift_y))
+    alpha_scale = int(round(ease * 256))
+    if alpha_scale <= 0:
+        return
+    eff_a = (a_u16 * alpha_scale) >> 8
+    eff_inv = 256 - eff_a
+    dst = frame[dy : dy + bh, rx : rx + bw].astype(np.uint16)
+    frame[dy : dy + bh, rx : rx + bw] = ((rgb_u16 * eff_a + dst * eff_inv) >> 8).astype(np.uint8)
 
 
 def _motion_params(motion_style: str, ease: float, *, is_static: bool) -> tuple[float, float]:
@@ -225,6 +309,8 @@ def _emit_subclip_frames(
     prev_end_scale: float,
     enc_stdin,
     profiler: ProcessTreeProfiler | None = None,
+    stat_pill: tuple[np.ndarray, np.ndarray, int, int] | None = None,
+    beat_frame_offset: int = 0,
 ) -> tuple[np.ndarray | None, float]:
     _, _, sw, sh = layout.stage_rect
     is_wiki = (
@@ -288,6 +374,13 @@ def _emit_subclip_frames(
                 frame = _compose_stage_into_frame(
                     stage_arr, backdrop=backdrop, layout=layout, is_wikimedia=is_wiki
                 )
+                if stat_pill is not None:
+                    _blit_stat_callout(
+                        frame,
+                        stat_pill,
+                        beat_local_s=(beat_frame_offset + cf) / float(fps),
+                        height=layout.height,
+                    )
                 k_cache.blit_at_time(frame, phrases, (emitted_start + cf) / float(fps))
                 enc_stdin.write(frame.tobytes())
         finally:
@@ -427,6 +520,13 @@ def _emit_subclip_frames(
                 callout_active=in_freeze,
                 focus_xy=beat.focus_xy,
             )
+            if stat_pill is not None:
+                _blit_stat_callout(
+                    frame,
+                    stat_pill,
+                    beat_local_s=(beat_frame_offset + cf) / float(fps),
+                    height=layout.height,
+                )
             k_cache.blit_at_time(frame, phrases, (emitted_start + cf) / float(fps))
             enc_stdin.write(frame.tobytes())
             if profiler is not None and cf % 30 == 0:
@@ -469,6 +569,7 @@ def stream_viralls_video(
     prev_stage: np.ndarray | None = None
     prev_sc: MediaSubClip | None = None
     prev_end_scale = 1.0
+    used_stat_callout = False
     try:
         assert enc_proc.stdin is not None
         for beat in media_plan.beats:
@@ -478,6 +579,17 @@ def stream_viralls_video(
             beat_frames = max(0, cum_target - emitted)
             if beat_frames <= 0:
                 continue
+            stat_pill = (
+                _bake_stat_callout_pill(
+                    beat.stat_callout,
+                    layout,
+                    is_twist=(beat.slot_type == "twist_reveal"),
+                )
+                if beat.stat_callout
+                else None
+            )
+            if stat_pill is not None:
+                used_stat_callout = True
             durs = [sc.timeline_dur for sc in beat.subclips]
             tot_d = max(0.05, sum(durs))
             counts: list[int] = []
@@ -491,6 +603,7 @@ def stream_viralls_video(
                 counts.append(cf)
                 acc += cf
             seg_emitted = emitted
+            beat_frame_offset = 0
             for sc, cf in zip(beat.subclips, counts, strict=True):
                 if cf <= 0:
                     continue
@@ -510,9 +623,12 @@ def stream_viralls_video(
                     prev_end_scale=prev_end_scale,
                     enc_stdin=enc_proc.stdin,
                     profiler=profiler,
+                    stat_pill=stat_pill,
+                    beat_frame_offset=beat_frame_offset,
                 )
                 prev_sc = sc
                 seg_emitted += cf
+                beat_frame_offset += cf
             emitted += beat_frames
             profiler.sample()
 
@@ -538,7 +654,14 @@ def stream_viralls_video(
         center_x=layout.center_x,
         text_left=layout.text_left,
         text_right=layout.text_right,
-        overlays_used=backdrop.overlays_used,
+        overlays_used=tuple(
+            dict.fromkeys(
+                [
+                    *backdrop.overlays_used,
+                    *(["stat_callout"] if used_stat_callout else []),
+                ]
+            )
+        ),
         render_wall_s=wall_s,
         render_fps=eff_fps,
         peak_cpu_pct=round(profiler.peak_cpu_pct, 2),

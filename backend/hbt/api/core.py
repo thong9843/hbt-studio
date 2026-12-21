@@ -34,6 +34,7 @@ from hbt.core.gemini_client import (
 from hbt.core.models import VALID_TOPICS, HbtCoreScript, infer_music_topic
 from hbt.core.render import (
     TOPIC_SERIES_LABELS,
+    build_episode_style_directive,
     resolve_segment_image,
     sync_script_to_project,
 )
@@ -522,11 +523,13 @@ def generate_hbt_core_scene_image(
     core_script_path = project_dir / "core_script.json"
     core_script_data: dict[str, Any] | None = None
     saved_prompt = ""
+    saved_topic = ""
     if core_script_path.is_file():
         try:
             raw = json.loads(core_script_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("segments"), list):
                 core_script_data = raw
+                saved_topic = str(raw.get("topic") or "").strip()
                 if scene_index < len(raw["segments"]) and isinstance(
                     raw["segments"][scene_index], dict
                 ):
@@ -534,6 +537,7 @@ def generate_hbt_core_scene_image(
                     saved_prompt = str(seg_raw.get("image_prompt") or "").strip()
         except Exception:  # noqa: BLE001
             core_script_data = None
+    episode_style = build_episode_style_directive(saved_topic, project.title)
 
     prompt_text = (body.image_prompt or "").strip() or saved_prompt
     card_text = " ".join(ln.text for ln in scene.card.lines).strip()
@@ -560,6 +564,7 @@ def generate_hbt_core_scene_image(
             use_style_ref=body.use_style_ref,
             economy_mode=body.economy_mode,
             fallback_context=fallback_ctx,
+            style_directive=episode_style,
         )
     except CloudflareImageError as exc:
         return JSONResponse(

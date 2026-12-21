@@ -635,6 +635,8 @@ def _convert_single_token_to_spoken(
 
     if out == core and re.fullmatch(r"\d{1,4}", core):
         out = int_to_vi(int(core))
+    elif out == core and re.fullmatch(r"\d{1,3}(?:\.\d{3})+", core):
+        out = int_to_vi(int(core.replace(".", "")))
     elif out == core and re.fullmatch(r"\d+[.,]\d+", core):
         out = decimal_to_vi(core)
 
