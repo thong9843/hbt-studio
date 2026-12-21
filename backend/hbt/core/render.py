@@ -18,6 +18,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import re
 import shutil
 import time
 from collections.abc import Callable, Sequence
@@ -32,6 +33,7 @@ from hbt.core.audio import (
     build_topic_bgm_playlist,
     compute_punch_duck_windows,
     measure_loudness_lufs,
+    plan_soft_transition_cues,
     prepare_core_sfx_clip,
     render_smart_bgm_wav,
     resolve_sfx_file,
@@ -50,7 +52,7 @@ from hbt.pipeline import cache, cancel, captions
 from hbt.pipeline import whisper as _whisper
 from hbt.pipeline.ffutil import media_duration, probe
 from hbt.pipeline.render import whisper_alignment
-from hbt.pipeline.text import parse_voice, weight
+from hbt.pipeline.text import RAW_TOKEN_RE, TOKEN_RE, norm, parse_voice, weight
 from hbt.pipeline.visual import CARD_Y, CREAM, SIZES, H, W, color_of, font
 from hbt.pipeline.whisper import WhisperConfig, WhisperFailed
 from hbt.shared.audio_mix import (
@@ -68,6 +70,7 @@ from hbt.shared.ffmpeg_utils import (
 from hbt.shared.ffmpeg_utils import (
     run_ffmpeg_low_prio as run_ffmpeg,
 )
+from hbt.shared.image_gen.cloudflare_flux import CORE_NEGATIVE_DIRECTIVE
 from hbt.shared.pipeline.aspect import AspectMode, build_aspect_filter
 from hbt.shared.publish_kit import build_publish_kit, write_publish_kit
 from hbt.shared.sse_manager import SSEProgressEmitter
@@ -77,6 +80,7 @@ from hbt.shared.thumbnail_pro import (
     normalize_thumbnail_preset,
 )
 from hbt.shared.tts import VoiceProvider
+from hbt.shared.tts_pronunciation import analyze_pronunciation
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +127,49 @@ TOPIC_BG_PALETTES: dict[str, tuple[tuple[int, int, int], tuple[int, int, int]]] 
     "science": ((24, 58, 74), (46, 118, 138)),
     "mystery": ((36, 26, 58), (78, 52, 112)),
 }
+
+EPISODE_PALETTE_PRESETS: dict[str, str] = {
+    "history": (
+        "Consistent episode palette: warm terracotta sandstone, aged golden ochre, "
+        "muted azure sky, soft directional sunlit shadows"
+    ),
+    "mystery": (
+        "Consistent episode palette: deep midnight indigo, misty slate gray, "
+        "warm amber lantern highlights, dramatic atmospheric depth"
+    ),
+    "science": (
+        "Consistent episode palette: clean teal blue, warm parchment cream, "
+        "crisp coral orange accents, balanced daylight clarity"
+    ),
+    "fun": (
+        "Consistent episode palette: vibrant warm coral, sunny buttercream, "
+        "fresh sky blue, bright playful even illumination"
+    ),
+    "nature": (
+        "Consistent episode palette: sage olive green, earthy umber, "
+        "soft mineral blue, natural diffused outdoor light"
+    ),
+}
+
+
+def build_episode_style_directive(
+    topic: str = "",
+    title: str = "",
+    *,
+    keywords: Sequence[str] = (),
+) -> str:
+    """Khóa chung 1 bảng màu + ánh sáng nhất quán cho toàn bộ 10-12 cảnh trong 1 tập HBT Core."""
+    kw_text = " ".join(str(k or "") for k in keywords)
+    hay = f"{topic} {title} {kw_text}".lower()
+    if any(k in hay for k in ("rừng", "biển", "đại dương", "động vật", "thiên nhiên", "nature")):
+        palette_key = "nature"
+    else:
+        palette_key = infer_music_topic(topic, f"{title} {kw_text}")
+    palette_desc = EPISODE_PALETTE_PRESETS.get(palette_key, EPISODE_PALETTE_PRESETS["science"])
+    return (
+        f"{palette_desc}. Uniform character proportions, consistent ink line weight "
+        f"across all scenes. {CORE_NEGATIVE_DIRECTIVE}"
+    )
 
 
 def auto_card_headline(text: str, max_words: int = 8) -> str:
@@ -343,6 +390,7 @@ def generate_core_scene_images(
     overwrite: bool = False,
     economy_mode: bool = False,
     fail_fast: bool = False,
+    style_directive: str = "",
     initial_scene1_ref: Path | None = None,
     on_scene_progress: Callable[[str, int, int, str], None] | None = None,
     on_scene_saved: Callable[[int, str], str] | None = None,
@@ -411,6 +459,7 @@ def generate_core_scene_images(
                 reference_image=ref_img,
                 economy_mode=economy_mode,
                 fallback_context=item.fallback_context,
+                style_directive=style_directive,
             )
             res.generated += 1
         except CloudflareImageError as exc:
@@ -436,6 +485,19 @@ def generate_core_scene_images(
     return res
 
 
+_NUMBER_UNIT_RE = re.compile(
+    r"(?i)(?<!\w)([~≈<>]?\s*\d+(?:[.,]\d+)*)\s+"
+    r"(km/h|km²|m²|°c|tấn|triệu|nghìn|ngàn|tháng|phút|ngày|giây|tuổi|năm|giờ|lần|mẫu|lít|tỷ|tcn|"
+    r"km|cm|mm|kg|m|g|l|%)"
+    r"(?=$|[\s,.;:!?…)\]\x22”’])"
+)
+
+
+def _bind_number_unit_tokens(text: str) -> str:
+    """Khóa cụm `số + đơn vị đo` bằng NBSP để không bị rớt dòng tách đôi số và đơn vị."""
+    return _NUMBER_UNIT_RE.sub(lambda m: f"{m.group(1)}\u00a0{m.group(2)}", text)
+
+
 def layout_cream_card_lines(
     text: str,
     *,
@@ -444,23 +506,26 @@ def layout_cream_card_lines(
     min_size: int = 36,
     max_lines: int = 3,
 ) -> tuple[list[str], int]:
-    """Tự động cân đối xuống dòng (tránh rớt lẻ 1 từ) và hạ cỡ chữ (tối thiểu `min_size=36px`)
-    để tiêu đề thẻ kem tuyệt đối không tràn viền hộp `max_text_width`."""
+    """Tự động cân đối xuống dòng (khóa cụm số+đơn vị, tránh rớt lẻ 1 từ) và hạ cỡ chữ
+    (tối thiểu `min_size=36px`) để tiêu đề thẻ kem tuyệt đối không tràn viền `max_text_width`."""
     clean = " ".join((text or "").split()).strip()
     if not clean:
         return [], start_size
 
-    words = clean.split()
+    words = _bind_number_unit_tokens(clean).split(" ")
     scratch = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
     try:
         draw = ImageDraw.Draw(scratch)
+
+        def _measure(s: str, fnt: Any) -> float:
+            return float(draw.textlength(s.replace("\u00a0", " "), font=fnt))
 
         def _wrap(fnt: Any) -> list[str]:
             lines: list[str] = []
             cur = ""
             for tok in words:
                 cand = f"{cur} {tok}".strip()
-                if draw.textlength(cand, font=fnt) <= max_text_width or not cur:
+                if _measure(cand, fnt) <= max_text_width or not cur:
                     cur = cand
                 else:
                     lines.append(cur)
@@ -468,12 +533,12 @@ def layout_cream_card_lines(
             if cur:
                 lines.append(cur)
             # Cân đối để tránh rớt lẻ 1 từ ngắn ở dòng cuối khi tổng có 2–3 dòng
-            if len(lines) >= 2 and len(lines[-1].split()) == 1:
-                prev_words = lines[-2].split()
+            if len(lines) >= 2 and len(lines[-1].split(" ")) == 1:
+                prev_words = lines[-2].split(" ")
                 if len(prev_words) >= 3:
                     cand_prev = " ".join(prev_words[:-1])
                     cand_last = f"{prev_words[-1]} {lines[-1]}"
-                    if draw.textlength(cand_last, font=fnt) <= max_text_width:
+                    if _measure(cand_last, fnt) <= max_text_width:
                         lines[-2] = cand_prev
                         lines[-1] = cand_last
             return lines
@@ -483,7 +548,7 @@ def layout_cream_card_lines(
         for sz in range(start_size, min_size - 1, -4):
             fnt = font("ExtraBold" if sz >= 70 else "Bold", sz)
             wrapped = _wrap(fnt)
-            fits_width = all(draw.textlength(ln, font=fnt) <= max_text_width for ln in wrapped)
+            fits_width = all(_measure(ln, fnt) <= max_text_width for ln in wrapped)
             if fits_width and len(wrapped) <= max_lines:
                 chosen_size = sz
                 chosen_lines = wrapped
@@ -497,7 +562,7 @@ def layout_cream_card_lines(
         # Cắt gọn an toàn nếu một từ đơn quá dài vượt biên ngay cả ở cỡ tối thiểu 36px
         safe_lines: list[str] = []
         for ln in chosen_lines:
-            cur_ln = ln
+            cur_ln = ln.replace("\u00a0", " ")
             while cur_ln and draw.textlength(cur_ln, font=fnt_final) > max_text_width:
                 cur_ln = cur_ln[:-1].rstrip()
             if cur_ln:
@@ -841,6 +906,43 @@ def token_spoken_weight(tok: Any) -> float:
     return base
 
 
+def _parse_core_voice_tokens(raw_text: str) -> list[dict[str, Any]]:
+    """Tách token hiển thị gốc cho Karaoke, gắn âm tiết phát âm Việt hóa ngoài vùng `{...}`."""
+    tokens = parse_voice(raw_text)
+    if not tokens:
+        return tokens
+    raw_items = [r for r in RAW_TOKEN_RE.findall(raw_text) if r != "|"]
+    if len(raw_items) != len(tokens):
+        return tokens
+
+    def _enrich_run(run_indices: list[int]) -> None:
+        if not run_indices:
+            return
+        plain_str = " ".join(tokens[i]["disp"] for i in run_indices)
+        pr = analyze_pronunciation(plain_str)
+        if len(pr.display_tokens) == len(run_indices):
+            for idx_tok, (lo, hi) in zip(run_indices, pr.token_map, strict=True):
+                syl = [norm(s) for s in pr.spoken_syllables[lo:hi] if norm(s)]
+                if syl:
+                    tokens[idx_tok]["syl"] = syl
+            return
+        for idx_tok in run_indices:
+            pr_one = analyze_pronunciation(tokens[idx_tok]["disp"])
+            syl = [norm(s) for s in pr_one.spoken_syllables if norm(s)]
+            if syl:
+                tokens[idx_tok]["syl"] = syl
+
+    plain_run: list[int] = []
+    for idx_tok, raw_item in enumerate(raw_items):
+        if TOKEN_RE.match(raw_item):
+            _enrich_run(plain_run)
+            plain_run.clear()
+        else:
+            plain_run.append(idx_tok)
+    _enrich_run(plain_run)
+    return tokens
+
+
 def _align_core_karaoke_phrases(
     segments: list[HbtCoreSegment],
     timings: list[SegmentVoiceTiming],
@@ -857,7 +959,7 @@ def _align_core_karaoke_phrases(
     per_scene_tokens: list[tuple[int, SegmentVoiceTiming, list[Any]]] = []
 
     for seg_idx, (seg, timing) in enumerate(zip(segments, timings, strict=False)):
-        toks = parse_voice(seg.text or "")
+        toks = _parse_core_voice_tokens(seg.text or "")
         if not toks:
             continue
         all_tokens.extend(toks)
@@ -870,7 +972,7 @@ def _align_core_karaoke_phrases(
     if voice_full_wav is not None and voice_full_wav.is_file() and whisper_cfg is not None:
         timing_file = (cache_dir / "timing.json") if cache_dir is not None else None
         script_sig = "|".join(s.text or "" for s in segments)
-        cache_key = cache.digest("core_whisper_v1", voice_full_wav, script_sig, whisper_cfg.model)
+        cache_key = cache.digest("core_whisper_v2", voice_full_wav, script_sig, whisper_cfg.model)
         if timing_file is not None and cache.is_fresh(timing_file, cache_key):
             try:
                 cached = json.loads(timing_file.read_text(encoding="utf-8"))
@@ -1255,6 +1357,7 @@ def _render_hbt_core_auto_impl(
                 model=cf_model,
                 seed=derive_project_seed(project.slug),
                 fail_fast=False,
+                style_directive=build_episode_style_directive(script.topic, script.title),
                 on_scene_progress=_on_img_prog,
             )
             warnings.extend(img_res.warnings)
@@ -1379,16 +1482,29 @@ def _render_hbt_core_auto_impl(
             logger.warning("Không nối được nhạc nền BGM: %s", exc)
             warnings.append(f"Bỏ qua BGM do lỗi FFmpeg: {exc}")
 
-    # 4. Quét & chuẩn bị SFX chuyển nhịp / punch từ library/sfx/ + ducking trước punchline
+    # 4. Quét & chuẩn bị SFX chuyển nhịp / punch từ library/sfx/ + cầu nối âm thanh êm + ducking
     emit(45.0, "sfx", "Quét thư viện library/sfx/ và chèn hiệu ứng âm thanh chuyển cảnh")
+    scene_roles = [
+        infer_core_scene_role(seg, i, total_segs) for i, seg in enumerate(script.segments, start=1)
+    ]
     sfx_events: list[tuple[Path, int]] = []
     sfx_volumes: list[float] = []
     sfx_used: list[str] = []
+    soft_transition_cues: list[dict[str, Any]] = []
+    occupied_sfx_indices: set[int] = set()
     sfx_cache_dir = build_dir / "sfx"
     sfx_cache_dir.mkdir(parents=True, exist_ok=True)
 
     for idx, (seg, timing) in enumerate(zip(script.segments, timings, strict=False)):
         raw_sfx = (seg.sfx or "").strip().lower()
+        is_punch = bool(seg.punch or raw_sfx == "impact")
+        explicit_sfx = (
+            is_punch
+            or (raw_sfx not in ("", "none", "off", "whoosh"))
+            or (idx == 0 and raw_sfx == "whoosh")
+        )
+        if not explicit_sfx:
+            continue
         sfx_req = "impact" if (seg.punch and raw_sfx in ("", "whoosh")) else raw_sfx
         sfx_src = resolve_sfx_file(lib_dir, sfx_req, index=idx)
         if sfx_src is not None:
@@ -1403,8 +1519,38 @@ def _render_hbt_core_auto_impl(
                 anchor_s = scene_starts[idx] if idx < len(scene_starts) else timing.start_s
                 delay_ms = int(round(max(0.0, anchor_s) * 1000.0))
                 sfx_events.append((prepped_sfx, delay_ms))
-                sfx_volumes.append(0.40 if (seg.punch or sfx_req == "impact") else 0.32)
+                sfx_volumes.append(0.40 if is_punch else 0.32)
+                occupied_sfx_indices.add(idx)
             sfx_used.append(sfx_src.name)
+
+    for cue in plan_soft_transition_cues(
+        script.segments,
+        scene_starts,
+        scene_roles,
+        lib_dir,
+        punch_or_sfx_indices=occupied_sfx_indices,
+    ):
+        cue_src: Path = cue["sfx_file"]
+        cue_idx = int(cue["scene_index"])
+        prepped_soft = sfx_cache_dir / f"soft_{cue_idx + 1:02d}_{cue_src.stem}.wav"
+        if not prepped_soft.is_file():
+            try:
+                prepare_core_sfx_clip(cue_src, prepped_soft, max_dur_s=float(cue["max_dur_s"]))
+            except Exception as exc:
+                logger.warning("Không chuẩn bị được soft transition %s: %s", cue_src.name, exc)
+                continue
+        sfx_events.append((prepped_soft, int(cue["delay_ms"])))
+        sfx_volumes.append(float(cue["volume"]))
+        sfx_used.append(cue_src.name)
+        soft_transition_cues.append(
+            {
+                "scene_order": int(cue["scene_order"]),
+                "role": str(cue["role"]),
+                "delay_ms": int(cue["delay_ms"]),
+                "volume": float(cue["volume"]),
+                "file": cue_src.name,
+            }
+        )
 
     punch_duck_windows = compute_punch_duck_windows(script.segments, scene_starts)
 
@@ -1463,7 +1609,6 @@ def _render_hbt_core_auto_impl(
         )
 
     resolved_images: list[Path] = []
-    scene_roles: list[str] = []
     ken_burns_modes: list[str] = []
     render_tasks: list[tuple[int, Path, Path, float, bool, str, Path | None, Path]] = []
     for idx, (seg, seg_dur_s, seg_start_s) in enumerate(
@@ -1513,7 +1658,7 @@ def _render_hbt_core_auto_impl(
             watermark_png=wm_png,
         )
 
-        scene_role = infer_core_scene_role(seg, idx, total_segs)
+        scene_role = scene_roles[idx - 1]
         is_punch = bool(seg.punch or seg.sfx == "impact")
         kb_mode, _ = build_ken_burns_filter(
             idx,
@@ -1524,7 +1669,6 @@ def _render_hbt_core_auto_impl(
             punch=is_punch,
             scene_role=scene_role,
         )
-        scene_roles.append(scene_role)
         ken_burns_modes.append(kb_mode)
 
         seg_cap_concat = _write_segment_caption_ffconcat(
@@ -1749,6 +1893,7 @@ def _render_hbt_core_auto_impl(
         "render_seconds": elapsed,
         "bgm_tracks": bgm_names,
         "sfx_used": sfx_used,
+        "soft_transition_cues": soft_transition_cues,
         "punch_duck_windows": [list(w) for w in punch_duck_windows],
         "scene_roles": scene_roles,
         "ken_burns_modes": ken_burns_modes,

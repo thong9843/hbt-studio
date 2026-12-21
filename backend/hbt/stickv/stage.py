@@ -1039,6 +1039,95 @@ def _build_visual_first_photo_patch(
     return patch
 
 
+def compute_stat_badge_rect(
+    inner_rect: tuple[int, int, int, int],
+    text: str,
+    *,
+    pad_px: int = 20,
+    max_height_px: int = 52,
+) -> tuple[int, int, int, int]:
+    """Tính khung pill `stat_badge` góc trên-trái bên trong `inner_rect` (0px va chạm tiêu đề)."""
+    ix0, iy0, ix1, iy1 = inner_rect
+    inner_w = max(80, ix1 - ix0)
+    inner_h = max(80, iy1 - iy0)
+    pad = max(16, int(pad_px))
+    max_w = max(120, int(inner_w * 0.54))
+    bh = max(40, min(int(max_height_px), max(40, inner_h // 8)))
+    label = " ".join((text or "").split()).strip().upper()[:16]
+    est_w = max(140, len(label) * 16 + 44)
+    bw = min(max_w, est_w)
+    x0 = ix0 + pad
+    y0 = iy0 + pad
+    return (x0, y0, min(ix1 - pad, x0 + bw), min(iy1 - pad, y0 + bh))
+
+
+def _draw_stat_badge_pill(
+    layer: Image.Image,
+    inner_rect: tuple[int, int, int, int],
+    badge_text: str | None,
+    *,
+    alpha: float = 1.0,
+    amber: bool = False,
+) -> tuple[int, int, int, int] | None:
+    """Vẽ huy hiệu cao trào `stat_badge` nổi bật (Đỏ HBT #D9232E hoặc Vàng #FACC15)."""
+    label = " ".join((badge_text or "").split()).strip().upper()
+    if not label or len(label) > 16 or alpha <= 0.015:
+        return None
+    ix0, iy0, ix1, iy1 = inner_rect
+    max_w = max(120, int((ix1 - ix0) * 0.54))
+    bh = max(44, min(52, max(44, (iy1 - iy0) // 8)))
+    pad = 20
+
+    bg_fill = (250, 204, 21, 245) if amber else (217, 35, 46, 245)
+    outline_col = (15, 23, 42, 235) if amber else (250, 204, 21, 240)
+    text_col = (15, 23, 42, 255) if amber else (255, 255, 255, 255)
+
+    probe = ImageDraw.Draw(layer)
+    chosen_font = _load_font(FONT_EXTRABOLD, 18)
+    tw = 0
+    for fsz in range(24, 15, -1):
+        cand = _load_font(FONT_EXTRABOLD, fsz)
+        bb = probe.textbbox((0, 0), label, font=cand)
+        cw = bb[2] - bb[0]
+        chosen_font = cand
+        tw = cw
+        if cw + 40 <= max_w:
+            break
+
+    bw = max(108, min(max_w, tw + 40))
+    x0 = ix0 + pad
+    y0 = iy0 + pad
+    x1 = min(ix1 - pad, x0 + bw)
+    y1 = min(iy1 - pad, y0 + bh)
+    pw = max(16, x1 - x0 + 6)
+    ph = max(16, y1 - y0 + 6)
+
+    pill = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+    try:
+        pd = ImageDraw.Draw(pill)
+        pd.rounded_rectangle(
+            (3, 4, x1 - x0 + 3, y1 - y0 + 4),
+            radius=999,
+            fill=(15, 23, 42, 105),
+        )
+        pd.rounded_rectangle(
+            (0, 0, x1 - x0, y1 - y0),
+            radius=999,
+            fill=bg_fill,
+            outline=outline_col,
+            width=3,
+        )
+        tbb = pd.textbbox((0, 0), label, font=chosen_font)
+        tx = max(12, ((x1 - x0) - (tbb[2] - tbb[0])) // 2) - tbb[0]
+        ty = max(4, ((y1 - y0) - (tbb[3] - tbb[1])) // 2) - tbb[1]
+        pd.text((tx, ty), label, font=chosen_font, fill=text_col)
+        _scale_alpha_inplace(pill, alpha)
+        layer.alpha_composite(pill, (x0, y0))
+        return (x0, y0, x1, y1)
+    finally:
+        pill.close()
+
+
 def _draw_visual_first_board(
     canvas: Image.Image,
     beat: StickvBeat,
@@ -1066,6 +1155,8 @@ def _draw_visual_first_board(
             patch.close()
         d = ImageDraw.Draw(layer)
         d.rounded_rectangle((ix0, iy0, ix1, iy1), radius=18, outline=pal["card_border"], width=2)
+        if getattr(beat, "stat_badge", None):
+            _draw_stat_badge_pill(layer, rects["inner"], beat.stat_badge, alpha=1.0)
 
         _scale_alpha_inplace(layer, content_alpha)
         canvas.alpha_composite(layer)
@@ -1353,6 +1444,14 @@ def _composite_transitioned_board(
                     outline=pal["card_border"],
                     width=2,
                 )
+                if getattr(beat, "stat_badge", None):
+                    badge_alpha = _cosine_ease_in_out(min(1.0, t_sec / 0.20))
+                    _draw_stat_badge_pill(
+                        sub_frame,
+                        (rel_ix0, rel_iy0, rel_ix1, rel_iy1),
+                        beat.stat_badge,
+                        alpha=badge_alpha,
+                    )
 
                 # 4. Tiêu đề 2 pha tách rời (0% chồng 2 dòng chữ)
                 cur_headline = _pick_visual_first_title(beat).upper()

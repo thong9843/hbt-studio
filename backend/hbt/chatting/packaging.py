@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,65 @@ from hbt.shared.thumbnail_pro import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_CHATTING_THUMBNAIL_PRESET = "split_contrast"
+
+_GENERIC_HOOKS = frozenset({"đoạn chat vui", "hay biết tuốt", "tin nhắn mới", "câu chuyện hay"})
+_CLICKBAIT_HOOK_RE = re.compile(
+    r"(?i)\b(?:cực\s+sốc|gây\s+sốc|sốc\s+nặng|chấn\s+động|gây\s+bão|"
+    r"không\s+thể\s+tin\s+nổi|xem\s+ngay\s+kẻo\s+lỡ)\b[!?:]*"
+)
+_TAIL_STOP_WORDS = frozenset(
+    {"và", "của", "cho", "với", "là", "mà", "thì", "rồi", "để", "nhé", "nha", "ạ", "ơi", "luôn"}
+)
+
+
+def refine_chatting_thumbnail_hook(doc: ChatDoc, candidate: str | None = None) -> str:
+    """Chốt câu hook bìa Chatting 4–6 từ giàu tò mò, không clickbait, ưu tiên cú bẻ lái."""
+
+    def _clean(raw: str) -> list[str]:
+        s = _CLICKBAIT_HOOK_RE.sub("", raw or "")
+        s = re.sub(r"[\"'“”‘’()\[\]{}]+", " ", s)
+        s = re.sub(r"\s+", " ", s).strip(" ,.;:!?…-")
+        return [w for w in s.split() if w]
+
+    def _fit_4_to_6(words: list[str]) -> str:
+        ws = list(words)
+        if len(ws) > 6:
+            ws = ws[:6]
+            while len(ws) > 4 and ws[-1].lower().strip(",.;:!?…") in _TAIL_STOP_WORDS:
+                ws.pop()
+        if len(ws) == 3:
+            ws = ["Sự", "thật", *ws]
+        elif len(ws) == 2:
+            ws = ["Sự", "thật", "về", *ws]
+        elif len(ws) == 1:
+            ws = ["Bất", "ngờ", "với", *ws]
+        elif not ws:
+            ws = ["Tin", "nhắn", "bất", "ngờ"]
+        return " ".join(ws[:6]).strip(" ,.;:…")
+
+    cand_words = _clean(candidate or "")
+    cand_low = " ".join(cand_words).lower()
+    if 4 <= len(cand_words) <= 6 and cand_low not in _GENERIC_HOOKS:
+        return " ".join(cand_words)
+
+    title_words = _clean(doc.title)
+    if title_words and " ".join(title_words).lower() not in _GENERIC_HOOKS:
+        if 4 <= len(title_words) <= 6:
+            return " ".join(title_words)
+        if len(title_words) < 4:
+            return _fit_4_to_6(title_words)
+
+    for role in ("twist", "punchline", "turn"):
+        for m in doc.messages:
+            if str(getattr(m, "beat_role", "") or "").lower() == role:
+                mw = _clean(m.display_text or m.text)
+                if len(mw) >= 4:
+                    return _fit_4_to_6(mw)
+
+    return _fit_4_to_6(cand_words or title_words)
+
 
 _MOOD_TO_KIT_TOPIC: dict[str, str] = {
     "vui_nhon": "fun",
@@ -82,7 +143,7 @@ def build_chatting_publish_kit(
     topic = _MOOD_TO_KIT_TOPIC.get(mood_key, "fun")
     eff_llm = bool(use_llm and os.environ.get("CHATTING_FAKE_LLM") != "1")
 
-    return build_publish_kit(
+    kit = build_publish_kit(
         title=doc.title,
         segments_text=segments_text,
         topic=topic,
@@ -95,6 +156,8 @@ def build_chatting_publish_kit(
         source_title=doc.title,
         source_platform=source_platform,
     )
+    refined_hook = refine_chatting_thumbnail_hook(doc, kit.thumbnail_hook)
+    return replace(kit, thumbnail_hook=refined_hook)
 
 
 def format_chatting_publish_text(
@@ -301,9 +364,13 @@ def generate_chatting_thumbnails(
     publish_kit: PublishKit | None = None,
 ) -> ThumbnailProResult:
     """Dựng cặp ảnh bìa `cover_9x16.jpg` (1080x1920) + `youtube_3x2.jpg` (1080x720) cho Chatting."""
-    eff_preset = normalize_thumbnail_preset(preset or getattr(doc, "thumbnail_preset", None))
+    eff_preset = normalize_thumbnail_preset(
+        preset or getattr(doc, "thumbnail_preset", None) or DEFAULT_CHATTING_THUMBNAIL_PRESET
+    )
     kit = publish_kit or build_chatting_publish_kit(doc, use_llm=False)
-    eff_hook = (hook_text or "").strip() or kit.thumbnail_hook or doc.title
+    eff_hook = (hook_text or "").strip() or refine_chatting_thumbnail_hook(
+        doc, kit.thumbnail_hook or doc.title
+    )
     build_dir = workspace_dir / "chatting" / slug / "build"
 
     primary_img, secondary_img = resolve_chatting_thumbnail_sources(
@@ -328,11 +395,13 @@ def generate_chatting_thumbnails(
 
 
 __all__ = [
+    "DEFAULT_CHATTING_THUMBNAIL_PRESET",
     "THUMBNAIL_PRESETS",
     "build_chatting_publish_kit",
     "format_chatting_publish_text",
     "generate_chatting_thumbnails",
     "pick_peak_message_index",
+    "refine_chatting_thumbnail_hook",
     "resolve_chatting_thumbnail_sources",
     "write_chatting_publish_kit",
 ]

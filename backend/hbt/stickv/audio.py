@@ -18,7 +18,7 @@ import numpy as np
 
 from hbt.app_settings import resolve_online_api_key
 from hbt.pipeline.render import whisper_alignment
-from hbt.pipeline.text import parse_voice
+from hbt.pipeline.text import RAW_TOKEN_RE, TOKEN_RE, norm
 from hbt.pipeline.whisper import WhisperConfig, WhisperFailed
 from hbt.shared.audio_mix import (
     MASTER_SR,
@@ -43,6 +43,7 @@ from hbt.shared.online_sources.freesound_audio import (
 )
 from hbt.shared.tts import SynthItem, VoiceProvider
 from hbt.shared.tts_client import DEFAULT_VIENEU_VOICE, resolve_voice_id
+from hbt.shared.tts_pronunciation import analyze_pronunciation, normalize_tts_text
 from hbt.stickv.models import StickvBeat
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,117 @@ def sanitize_tts_text(text: str, *, ensure_terminal: bool = True) -> str:
         if s and not s.endswith((".", "?", "!", "…")):
             s = f"{s}."
     return s
+
+
+def format_stickv_tts_text(raw_text: str) -> str:
+    """Chuẩn hóa phát âm gửi VieNeu: giữ nguyên `{cách đọc}` thủ công & bỏ dấu `|`."""
+    clean = sanitize_tts_text(raw_text, ensure_terminal=True)
+    if not clean:
+        return ""
+    out_parts: list[str] = []
+    plain_buf: list[str] = []
+
+    def _flush_plain() -> None:
+        if not plain_buf:
+            return
+        spoken = normalize_tts_text(" ".join(plain_buf))
+        plain_buf.clear()
+        if spoken:
+            out_parts.append(spoken)
+
+    for tok in RAW_TOKEN_RE.findall(clean):
+        if tok == "|":
+            _flush_plain()
+            continue
+        m = TOKEN_RE.match(tok)
+        if m:
+            _flush_plain()
+            manual = (m.group("spoken").strip() + m.group("punct")).strip()
+            if manual:
+                out_parts.append(manual)
+        elif tok.strip():
+            plain_buf.append(tok.strip())
+    _flush_plain()
+    joined = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", " ".join(out_parts)).strip()
+    return _MULTI_SPACE_RE.sub(" ", joined)
+
+
+def _strip_tts_markup_for_display(raw_text: str) -> str:
+    """Bóc cú pháp `{cách đọc}` và `|`, chỉ giữ chữ hiển thị gốc sạch cho Karaoke/SRT."""
+    clean = sanitize_tts_text(raw_text, ensure_terminal=False)
+    if not clean:
+        return ""
+    parts: list[str] = []
+    for tok in RAW_TOKEN_RE.findall(clean):
+        if tok == "|":
+            continue
+        m = TOKEN_RE.match(tok)
+        if m:
+            disp = (m.group("disp") + m.group("punct")).strip()
+            if disp:
+                parts.append(disp)
+        elif tok.strip():
+            parts.append(tok.strip())
+    joined = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", " ".join(parts)).strip()
+    return _MULTI_SPACE_RE.sub(" ", joined)
+
+
+def _parse_stickv_voice_tokens(raw_text: str) -> list[dict[str, Any]]:
+    """Tạo token Karaoke giữ chữ gốc `disp` nhưng âm tiết `syl` đã phiên âm để khớp Whisper."""
+    PHRASE_END_RE = re.compile(r"[,.!?:;…]+[\"”’)]*$")
+    SENTENCE_END_RE = re.compile(r"[.!?…]+[\"”’)]*$")
+    tokens: list[dict[str, Any]] = []
+    pending_break = False
+    plain_buf: list[str] = []
+
+    def _push_token(disp: str, syl: list[str], *, force_break: bool = False) -> None:
+        nonlocal pending_break
+        use_syl = syl or [norm(disp) or "_"]
+        tokens.append(
+            {
+                "disp": disp,
+                "syl": use_syl,
+                "chunk_start": force_break
+                or pending_break
+                or not tokens
+                or tokens[-1]["phrase_end"],
+                "phrase_end": bool(PHRASE_END_RE.search(disp)),
+                "sentence_end": bool(SENTENCE_END_RE.search(disp)),
+            }
+        )
+        pending_break = False
+
+    def _flush_plain() -> None:
+        if not plain_buf:
+            return
+        res = analyze_pronunciation(" ".join(plain_buf))
+        plain_buf.clear()
+        for idx, disp in enumerate(res.display_tokens):
+            lo, hi = res.token_map[idx]
+            syl = [
+                n
+                for piece in res.spoken_syllables[lo:hi]
+                for n in (norm(p) for p in piece.split())
+                if n
+            ]
+            _push_token(disp, syl)
+
+    for raw in RAW_TOKEN_RE.findall(raw_text or ""):
+        if raw == "|":
+            _flush_plain()
+            pending_break = True
+            continue
+        m = TOKEN_RE.match(raw)
+        if m:
+            _flush_plain()
+            disp = m.group("disp") + m.group("punct")
+            spoken = m.group("spoken")
+            syl = [n for n in (norm(p) for p in spoken.split()) if n]
+            _push_token(disp, syl)
+        elif raw.strip():
+            plain_buf.append(raw.strip())
+    _flush_plain()
+    return tokens
 
 
 def split_beat_sentences(text: str, *, min_words: int = 5) -> list[str]:
@@ -637,7 +749,8 @@ def _beat_tts_cache_sig(
 ) -> str:
     raw = json.dumps(
         [
-            narration or "",
+            "stickv_tts_v2",
+            format_stickv_tts_text(narration or ""),
             voice_id,
             round(scale, 4),
             round(lead_s, 4),
@@ -714,12 +827,14 @@ def synth_stickv_beats_audio(
                 beat_sub_wavs.append(([], []))
                 continue
             sents = split_beat_sentences(beat.narration)
+            disp_sents = [_strip_tts_markup_for_display(s) or s for s in sents]
             sub_paths: list[Path] = []
             for s_idx, sent in enumerate(sents, start=1):
                 sp = audio_dir / f"{beat.id}_s{s_idx}.wav"
                 sub_paths.append(sp)
-                synth_items.append(SynthItem(text=sent, voice_id=chosen_voice, out=sp))
-            beat_sub_wavs.append((sub_paths, sents))
+                spoken = format_stickv_tts_text(sent) or sent
+                synth_items.append(SynthItem(text=spoken, voice_id=chosen_voice, out=sp))
+            beat_sub_wavs.append((sub_paths, disp_sents))
         if synth_items:
             if cancel is not None and hasattr(cancel, "check"):
                 cancel.check()
@@ -727,12 +842,14 @@ def synth_stickv_beats_audio(
     else:
         for beat in beats:
             sents = split_beat_sentences(beat.narration) or ["stickv."]
+            disp_sents = [_strip_tts_markup_for_display(s) or s for s in sents]
             sub_paths = []
             for s_idx, sent in enumerate(sents, start=1):
                 sp = audio_dir / f"{beat.id}_s{s_idx}.wav"
-                _write_fallback_wav(sp, sent)
+                spoken = format_stickv_tts_text(sent) or sent
+                _write_fallback_wav(sp, spoken)
                 sub_paths.append(sp)
-            beat_sub_wavs.append((sub_paths, sents))
+            beat_sub_wavs.append((sub_paths, disp_sents))
 
     results: list[tuple[Path, float]] = []
     total_beats_count = max(1, len(beats))
@@ -1118,9 +1235,9 @@ def _compute_timing_cache_key(
     for b in beats:
         h.update(f"|{b.id}:{b.narration}".encode())
     cfg_sig = (
-        f"whisper_v2:{whisper_cfg.model}:{whisper_cfg.device}:{whisper_cfg.timeout}"
+        f"whisper_v3:{whisper_cfg.model}:{whisper_cfg.device}:{whisper_cfg.timeout}"
         if whisper_cfg is not None
-        else "rms20_vn_v2"
+        else "rms20_vn_v3"
     )
     h.update(f"|{cfg_sig}|{lead_offset_s:.4f}".encode())
     return h.hexdigest()
@@ -1176,7 +1293,7 @@ def align_stickv_master_karaoke(
         all_tokens: list[Any] = []
         all_beat_idxs: list[int] = []
         for idx, beat in enumerate(beats):
-            toks = parse_voice(beat.narration or "")
+            toks = _parse_stickv_voice_tokens(beat.narration or "")
             if not toks:
                 continue
             all_tokens.extend(toks)
@@ -1274,6 +1391,92 @@ def verify_zero_drift_timeline(
     return round(drift, 5)
 
 
+def compute_stickv_twist_duck_windows(
+    beats: list[StickvBeat],
+    beat_timeline: list[BeatTimelineEntry],
+    *,
+    drop_duration_s: float = 0.28,
+    max_drops: int = 2,
+) -> list[tuple[float, float]]:
+    """Chọn tối đa 2 cửa sổ hạ BGM 0.25-0.28s trước beat cao trào / cú twist (tránh beat đầu)."""
+    n = min(len(beats), len(beat_timeline))
+    if n < 2 or max_drops <= 0:
+        return []
+    drop_d = max(0.25, min(0.28, float(drop_duration_s)))
+    candidates: list[tuple[int, int, float, float]] = []
+    for idx in range(1, n):
+        beat = beats[idx]
+        entry = beat_timeline[idx]
+        if entry.beat_start_s <= 0.30:
+            continue
+        low_nar = (beat.narration or "").lower()
+        is_cta = (
+            idx == n - 1
+            and n >= 3
+            and (
+                beat.face_mood == "warm_cta"
+                or any(
+                    k in low_nar
+                    for k in ("bình luận", "theo dõi", "đăng ký", "follow", "subscribe")
+                )
+            )
+        )
+        if is_cta:
+            continue
+        score = 0
+        if getattr(beat, "stat_badge", None):
+            score += 5
+        if beat.sfx_tag == "vine_boom":
+            score += 4
+        if beat.emotion in ("shock", "idea"):
+            score += 2
+        if beat.pose in ("shock_hands_up", "lean_secret"):
+            score += 2
+        if score <= 0:
+            continue
+        end_s = round(float(entry.beat_start_s), 4)
+        start_s = round(max(0.05, end_s - drop_d), 4)
+        if end_s - start_s >= 0.25:
+            candidates.append((score, idx, start_s, end_s))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    chosen: list[tuple[int, float, float]] = []
+    for _score, idx, ws, we in candidates:
+        if any(abs(idx - prev_idx) < 2 for prev_idx, _, _ in chosen):
+            continue
+        if any(not (we <= ps or ws >= pe) for _, ps, pe in chosen):
+            continue
+        chosen.append((idx, ws, we))
+        if len(chosen) >= max_drops:
+            break
+    chosen.sort(key=lambda item: item[1])
+    return [(ws, we) for _, ws, we in chosen]
+
+
+def _build_bgm_silence_drop_filter(windows: list[tuple[float, float]]) -> str:
+    """Sinh biểu thức volume mượt (ramp 30ms xuống 0.04 rồi lên 1.0) tránh click/pop."""
+    if not windows:
+        return ""
+    ramp = 0.03
+    floor = 0.04
+    terms: list[str] = []
+    for ws, we in windows:
+        r = min(ramp, max(0.01, (we - ws) * 0.25))
+        d_in = ws + r
+        d_out = we - r
+        span = round(r, 4)
+        term = (
+            f"if(between(t,{ws:.4f},{d_in:.4f}),"
+            f"1-{1.0 - floor:.2f}*(t-{ws:.4f})/{span:.4f},"
+            f"if(between(t,{d_in:.4f},{d_out:.4f}),{floor:.2f},"
+            f"if(between(t,{d_out:.4f},{we:.4f}),"
+            f"{floor:.2f}+{1.0 - floor:.2f}*(t-{d_out:.4f})/{span:.4f},1)))"
+        )
+        terms.append(term)
+    expr = "*".join(terms)
+    return f"volume=volume='{expr}':eval=frame"
+
+
 def mix_stickv_audio(
     *,
     beats: list[StickvBeat],
@@ -1288,7 +1491,7 @@ def mix_stickv_audio(
     voice_full_wav: Path | None = None,
     beat_timeline: list[BeatTimelineEntry] | None = None,
     record_freshness: bool = False,
-    lufs_out: dict[str, float | None] | None = None,
+    lufs_out: dict[str, Any] | None = None,
 ) -> Path:
     """Trộn song song `stickv_voice_full.wav` + SFX + BGM và master 2-pass `-14 LUFS` @ 48kHz."""
     out_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -1361,6 +1564,10 @@ def mix_stickv_audio(
         workspace_dir=workspace_dir,
         record_freshness=record_freshness,
     )
+    drop_windows = compute_stickv_twist_duck_windows(beats, timeline)
+    if lufs_out is not None:
+        lufs_out["silence_drop_windows"] = [[round(a, 3), round(b, 3)] for a, b in drop_windows]
+
     if bgm_tracks:
         bgm_start_idx = next_idx
         for t in bgm_tracks:
@@ -1368,13 +1575,24 @@ def mix_stickv_audio(
         bgm_fc, bgm_lbl = build_acrossfade_filter_graph(len(bgm_tracks), total_dur)
         for k in range(len(bgm_tracks) - 1, -1, -1):
             bgm_fc = bgm_fc.replace(f"[{k}:a]", f"[{bgm_start_idx + k}:a]")
+        drop_filter = _build_bgm_silence_drop_filter(drop_windows)
+        if drop_filter:
+            duck_chain = (
+                "[bgm_low][fg_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=220,"
+                f"{drop_filter}[bgm_duck];"
+            )
+        else:
+            duck_chain = (
+                "[bgm_low][fg_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=220"
+                "[bgm_duck];"
+            )
         filter_parts.append(bgm_fc)
         filter_parts.append(
             f"{bgm_lbl}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f},asetpts=PTS-STARTPTS,"
             f"loudnorm=I=-27:TP=-2.0:LRA=11,volume={bgm_volume:.2f}[bgm_low];"
             "[fg_bus]asplit=2[fg_sc][fg_mix];"
-            "[bgm_low][fg_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=220[bgm_duck];"
+            f"{duck_chain}"
             "[fg_mix][bgm_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
             "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"asetpts=PTS-STARTPTS,apad=whole_dur={total_dur:.4f},atrim=0:{total_dur:.4f}[aout]"

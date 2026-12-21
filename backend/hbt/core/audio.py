@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import wave
@@ -21,6 +22,7 @@ from typing import Any
 from hbt.core.models import SegmentVoiceTiming
 from hbt.core.voice import LEAD_PAD_US, SAMPLE_RATE, _read_mono_16bit_pcm, trim_wav_speech_bounds
 from hbt.shared.audio_mix import (
+    AUDIO_EXTS,
     BGM_PRENORM_LUFS,
 )
 from hbt.shared.audio_mix import (
@@ -191,3 +193,104 @@ def compute_punch_duck_windows(
                 if w_end - w_start >= 0.05:
                     windows.append((w_start, w_end))
     return windows
+
+
+SOFT_TRANSITION_SFX_VOLUME = 0.11  # ~ -19.2 dB dưới mức giọng đọc chuẩn
+_SOFT_TRANSITION_KEYWORDS = ("whoosh", "swoosh", "transition", "swipe", "wind")
+
+
+def resolve_soft_transition_sfx(library_dir: Path, *, index: int = 0) -> Path | None:
+    """Tìm 1 file transition/whoosh thật đang có trong `library/sfx/` (bỏ qua nếu thiếu)."""
+    sfx_dir = Path(library_dir) / "sfx"
+    if not sfx_dir.is_dir():
+        return None
+    files = sorted(
+        f
+        for f in sfx_dir.iterdir()
+        if f.is_file() and f.suffix.lower() in AUDIO_EXTS and f.stat().st_size > 128
+    )
+    if not files:
+        return None
+
+    meta_by_file: dict[str, str] = {}
+    index_path = sfx_dir / "index.json"
+    if index_path.is_file():
+        try:
+            entries = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(entries, list):
+                for item in entries:
+                    if isinstance(item, dict) and item.get("file"):
+                        tokens = [
+                            str(item.get("title") or ""),
+                            *(str(m) for m in (item.get("moods") or [])),
+                            *(str(t) for t in (item.get("tags") or [])),
+                        ]
+                        meta_by_file[str(item["file"])] = " ".join(tokens).lower()
+        except Exception:
+            pass
+
+    whooshes = [
+        f
+        for f in files
+        if any(
+            kw in f"{f.stem.lower()} {meta_by_file.get(f.name, '')}"
+            for kw in _SOFT_TRANSITION_KEYWORDS
+        )
+    ]
+    if not whooshes:
+        return None
+    return whooshes[index % len(whooshes)]
+
+
+def plan_soft_transition_cues(
+    segments: Sequence[Any],
+    scene_starts: Sequence[float],
+    scene_roles: Sequence[str],
+    library_dir: Path,
+    *,
+    punch_or_sfx_indices: set[int] | None = None,
+    volume: float = SOFT_TRANSITION_SFX_VOLUME,
+    max_dur_s: float = 0.45,
+) -> list[dict[str, Any]]:
+    """Đặt cầu nối âm thanh thật êm (`-20..-18 dB`) tại các mốc chuyển hồi lớn.
+
+    Loại trừ cảnh 0, cảnh punchline/twist và mọi cảnh đã có SFX punch/pop để tránh chồng âm.
+    """
+    occupied = punch_or_sfx_indices or set()
+    cues: list[dict[str, Any]] = []
+    last_cue_idx = 0
+    for idx, seg in enumerate(segments):
+        if idx == 0 or idx in occupied:
+            continue
+        role = scene_roles[idx] if idx < len(scene_roles) else "explain"
+        prev_role = (
+            scene_roles[idx - 1] if idx - 1 >= 0 and (idx - 1) < len(scene_roles) else "hook"
+        )
+        raw_sfx = str(getattr(seg, "sfx", "") or "").strip().lower()
+        is_punch = bool(getattr(seg, "punch", False)) or role == "punch" or raw_sfx == "impact"
+        if is_punch or raw_sfx in ("off", "tat", "ắt"):
+            continue
+        is_major_boundary = (
+            role == "cta"
+            or (role == "explain" and prev_role != "explain")
+            or (idx - last_cue_idx >= 2)
+        )
+        if not is_major_boundary:
+            continue
+        src = resolve_soft_transition_sfx(library_dir, index=idx)
+        if src is None or not src.is_file():
+            continue
+        anchor_s = float(scene_starts[idx]) if idx < len(scene_starts) else 0.0
+        cues.append(
+            {
+                "scene_index": idx,
+                "scene_order": int(getattr(seg, "order", idx + 1) or (idx + 1)),
+                "role": role,
+                "delay_ms": int(round(max(0.0, anchor_s) * 1000.0)),
+                "volume": float(volume),
+                "max_dur_s": float(max_dur_s),
+                "sfx_file": src,
+            }
+        )
+        last_cue_idx = idx
+    return cues

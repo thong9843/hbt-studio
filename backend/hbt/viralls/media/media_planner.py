@@ -22,7 +22,7 @@ from hbt.viralls.contracts import (
 from hbt.viralls.director.blueprint import (
     DETAIL_VISUAL_FOCUSES,
     compute_forward_slot_windows,
-    extract_era_year_hint,
+    extract_era_year_info,
     infer_visual_focus,
     should_lock_source_video_only,
 )
@@ -532,6 +532,7 @@ def _resolve_wiki_fallback(
     transport: httpx.BaseTransport | None,
     part_index: int = 0,
     era_year_hint: int | None = None,
+    explicit_model_year: bool | None = None,
 ) -> tuple[Path, WikimediaCredit] | None:
     for cand_ent, cand_q in _build_wiki_query_candidates(
         entity=entity,
@@ -553,6 +554,7 @@ def _resolve_wiki_fallback(
             used_series=used_wiki_series,
             transport=transport,
             era_year_hint=era_year_hint,
+            explicit_model_year=explicit_model_year,
         )
         if res is not None:
             return res
@@ -650,16 +652,14 @@ def build_media_plan(
         or (story_plan.blueprint.central_subject if story_plan.blueprint else "")
         or story_plan.headline_text
     ).strip()
-    era_hint = (
-        story_plan.era_year_hint
-        if story_plan.era_year_hint is not None
-        else extract_era_year_hint(
-            story_subject,
-            project.source.original_title,
-            project.source.story_angle,
-            project.source.topic_prompt,
-        )
+    inf_era, inf_explicit = extract_era_year_info(
+        story_subject,
+        project.source.original_title,
+        project.source.story_angle,
+        project.source.topic_prompt,
     )
+    era_hint = story_plan.era_year_hint if story_plan.era_year_hint is not None else inf_era
+    explicit_era = bool(story_plan.explicit_model_year or inf_explicit)
     existing_beats = {b.id: b for b in project.beats}
 
     talking_head_ids: set[str] = {
@@ -690,7 +690,7 @@ def build_media_plan(
             break
         v_dur = float(voice_durations.get(sb.beat_id, 0.0) or 0.0)
         if sb.orig_audio_mode == "pause_listen" or sb.evidence_mode == "sfx_evidence":
-            target_dur = max(1.6, min(4.2, sb.src_end - sb.src_start))
+            target_dur = max(1.8, min(3.8, sb.src_end - sb.src_start))
         else:
             pad = 0.14 if idx < len(story_plan.beats) - 1 else 0.20
             target_dur = max(1.3, v_dur + pad)
@@ -797,8 +797,8 @@ def build_media_plan(
                 consec_same_motion += 1
             prev_global_motion = motion
             subclip_counter += 1
-            q_st = max(src_cursor, min(max(0.0, src_dur - 1.5), float(sb.src_start)))
-            q_span = max(1.6, min(2.85, float(sb.src_end - sb.src_start) or target_dur))
+            q_st = max(src_cursor, min(max(0.0, src_dur - 1.8), float(sb.src_start)))
+            q_span = max(1.8, min(3.8, float(sb.src_end - sb.src_start) or target_dur))
             q_en = round(min(src_dur, q_st + q_span), 3)
             actual_dur = round(max(0.5, q_en - q_st), 3)
             src_cursor = max(src_cursor, q_en)
@@ -1040,6 +1040,7 @@ def build_media_plan(
                     transport=transport,
                     part_index=p_i,
                     era_year_hint=era_hint,
+                    explicit_model_year=explicit_era,
                 )
                 if wiki_res is not None:
                     dest_p, cred = wiki_res
@@ -1125,6 +1126,7 @@ def build_media_plan(
                     transport=transport,
                     part_index=p_i,
                     era_year_hint=era_hint,
+                    explicit_model_year=explicit_era,
                 )
                 if wiki_res is not None:
                     dest_p, cred = wiki_res
@@ -1206,6 +1208,7 @@ def build_media_plan(
                     transport=transport,
                     part_index=p_i,
                     era_year_hint=era_hint,
+                    explicit_model_year=explicit_era,
                 )
                 if wiki_res is not None:
                     dest_p, cred = wiki_res
@@ -1306,6 +1309,15 @@ def build_media_plan(
                 orig_audio_mode=sb.orig_audio_mode,
                 evidence_mode=sb.evidence_mode,
                 wikimedia_credit=beat_credit,
+                stat_callout=(
+                    sb.stat_callout
+                    if (
+                        sb.stat_callout
+                        and sb.orig_audio_mode != "pause_listen"
+                        and sb.slot_type in ("tension_clue", "twist_reveal")
+                    )
+                    else None
+                ),
             )
         )
 

@@ -16,6 +16,7 @@ from hbt.api.deps import State
 from hbt.chatting.llm import DEFAULT_MODEL, GeminiChatClient, sanitize_chat_raw
 from hbt.chatting.models import ChatDoc, Message
 from hbt.chatting.packaging import (
+    DEFAULT_CHATTING_THUMBNAIL_PRESET,
     THUMBNAIL_PRESETS,
     build_chatting_publish_kit,
     format_chatting_publish_text,
@@ -630,7 +631,9 @@ def get_chatting_thumbnail_pro(slug: str, state: State) -> dict[str, Any]:
         "slug": slug,
         "title": doc.title,
         "presets": list(THUMBNAIL_PRESETS),
-        "preset": normalize_thumbnail_preset(getattr(doc, "thumbnail_preset", None)),
+        "preset": normalize_thumbnail_preset(
+            getattr(doc, "thumbnail_preset", None) or DEFAULT_CHATTING_THUMBNAIL_PRESET
+        ),
         "cover_9x16_url": f"/api/chatting/{slug}/renders/{c9.name}" if c9.is_file() else None,
         "youtube_3x2_url": f"/api/chatting/{slug}/renders/{y3.name}" if y3.is_file() else None,
     }
@@ -652,7 +655,9 @@ def generate_chatting_thumbnail_pro_api(
     chosen_preset = (
         normalize_thumbnail_preset(req.preset)
         if req.preset is not None
-        else normalize_thumbnail_preset(getattr(doc, "thumbnail_preset", None))
+        else normalize_thumbnail_preset(
+            getattr(doc, "thumbnail_preset", None) or DEFAULT_CHATTING_THUMBNAIL_PRESET
+        )
     )
     if req.preset is not None and doc.thumbnail_preset != chosen_preset:
         doc.thumbnail_preset = chosen_preset

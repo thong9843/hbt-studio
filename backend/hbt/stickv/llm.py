@@ -89,9 +89,11 @@ def _build_system_prompt(available_poses: list[str] | None = None) -> str:
         "`prop_query` (2-5 từ tiếng Anh neo đúng thực thể + bối cảnh từng beat để ưu tiên tìm ảnh "
         "thật Wikimedia Commons -> Pixabay, cấm từ chung chung như 'ruler', 'blueprint', "
         "'old building'), `image_prompt` (1 câu tiếng Anh mô tả tranh minh họa editorial 2D "
-        "trực quan, không chữ, không nhãn chú thích, không mũi tên sơ đồ, không con dấu văn bản, "
-        "không watermark: no text, no letters, no typography, no watermark, no emblem text, "
-        "no stamp lettering, clean symbolic visual only) và "
+        "bằng VẬT THỂ & HÌNH TƯỢNG TRỰC QUAN KHÔNG CHỮ — vd hàng rào thép gai + đèn pha chiếu sáng "
+        "thay cho 'warning sign board', hồ sơ mật có ổ khóa + dải niêm phong thay 'stamped paper'; "
+        "không chữ, không nhãn, không mũi tên, cấm tuyệt đối: no signs, no warning boards, "
+        "no street signs, no banners, no labels, no arrows, no document lettering, no typography, "
+        "no corner star, no sparkle emblem, no logo, no watermark, clean symbolic visual only) và "
         "`visual_mode` (`real_photo` CHỈ cho địa danh/công trình/máy móc/vật thể/nhân vật có ảnh "
         "chụp thật rõ ràng; `editorial_illustration` BẮT BUỘC cho khái niệm trừu tượng, tâm lý, "
         "giả thuyết bí ẩn, cảm xúc, ẩn dụ, tài liệu văn bản hoặc beat CTA cuối video).\n"
@@ -1265,6 +1267,111 @@ def split_raw_narration_to_beats(raw_text: str, *, title: str = "") -> tuple[str
     return final_title, beats
 
 
+_STAT_BADGE_CTA_RE = re.compile(
+    r"(?i)\b(?:bình luận|theo dõi|đăng ký|follow|subscribe|like và share|chia sẻ ý kiến)\b"
+)
+_STAT_BADGE_NUM_RE = re.compile(
+    r"(?i)(?:khu vực\s+\d+|area\s+\d+|năm\s+\d{3,4}"
+    r"|(?:hơn|gần|tới|khoảng)?\s*\d+(?:[.,]\d+)?\s*"
+    r"(?:năm|tháng|ngày|giờ|phút|giây|tỷ|triệu|nghìn|ngàn|km/h|km²|m²|km|cm|mm|m|kg|tấn|lít|%|°c|lần|tuổi)?)"
+)
+_BADGE_STOP_TAIL = frozenset(
+    {"CỦA", "VÀ", "VỀ", "CHO", "TẠI", "TRÊN", "VỚI", "NHỮNG", "CÁC", "LÀ", "CÓ", "Ở", "BỊ", "ĐÃ"}
+)
+
+
+def _extract_stat_badge_label(beat: StickvBeat, *, max_len: int = 16) -> str | None:
+    """Trích nhãn pill `<= 16` ký tự in hoa, nguyên từ, bám sát lời thoại/board_title của beat."""
+    existing = " ".join((beat.stat_badge or "").split()).strip().upper()
+    if existing and len(existing) <= max_len:
+        return existing
+    nar = " ".join((beat.narration or "").split()).strip()
+    if nar:
+        for m in _STAT_BADGE_NUM_RE.finditer(nar):
+            cand = " ".join(m.group(0).split()).strip(" ,.;:!?…").upper()
+            if 2 <= len(cand) <= max_len and any(ch.isdigit() for ch in cand):
+                return cand
+    title = " ".join((beat.board_title or "").replace("**", "").split()).strip(" ,.;:!?…").upper()
+    if not title:
+        return None
+    if 4 <= len(title) <= max_len:
+        return title
+    words = title.split()
+    for take in (3, 2):
+        if len(words) < take:
+            continue
+        sub = list(words[:take])
+        while len(sub) > 1 and sub[-1] in _BADGE_STOP_TAIL:
+            sub.pop()
+        cand = " ".join(sub)
+        if 4 <= len(cand) <= max_len:
+            return cand
+    return None
+
+
+def assign_stickv_stat_badges(beats: list[StickvBeat], *, max_badges: int = 2) -> list[StickvBeat]:
+    """Gắn tối đa `max_badges` huy hiệu cao trào `stat_badge` (<=16 ký tự, bỏ b001/CTA/cuối)."""
+    if len(beats) < 3 or max_badges <= 0:
+        return beats
+
+    def _is_cta(idx: int, beat: StickvBeat) -> bool:
+        if idx == len(beats) - 1:
+            return True
+        if beat.face_mood == "warm_cta":
+            return True
+        return bool(_STAT_BADGE_CTA_RE.search(f"{beat.narration or ''} {beat.board_title or ''}"))
+
+    kept: list[int] = []
+    for idx, beat in enumerate(beats):
+        clean = " ".join((beat.stat_badge or "").split()).strip().upper()
+        if (
+            not clean
+            or len(clean) > 16
+            or idx == 0
+            or _is_cta(idx, beat)
+            or len(kept) >= max_badges
+            or any(abs(idx - k) < 2 for k in kept)
+        ):
+            beat.stat_badge = None
+            continue
+        beat.stat_badge = clean
+        kept.append(idx)
+
+    if len(kept) >= max_badges:
+        return beats
+
+    scored: list[tuple[int, int, str]] = []
+    for idx, beat in enumerate(beats):
+        if idx == 0 or idx in kept or _is_cta(idx, beat):
+            continue
+        label = _extract_stat_badge_label(beat, max_len=16)
+        if not label:
+            continue
+        score = 0
+        if any(ch.isdigit() for ch in label):
+            score += 4
+        if beat.sfx_tag == "vine_boom":
+            score += 4
+        if beat.emotion in ("shock", "idea", "excited"):
+            score += 2
+        if beat.pose in ("shock_hands_up", "lean_secret", "point_up"):
+            score += 2
+        if beat.sfx_tag == "ding":
+            score += 1
+        if score >= 2:
+            scored.append((score, idx, label))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    for _score, idx, label in scored:
+        if len(kept) >= max_badges:
+            break
+        if any(abs(idx - k) < 2 for k in kept):
+            continue
+        beats[idx].stat_badge = label
+        kept.append(idx)
+    return beats
+
+
 def generate_stickv_script(
     *,
     idea: str,
@@ -1314,6 +1421,7 @@ def generate_stickv_script(
         )
         beats = _ensure_balanced_pinned_photos(beats, primary_entity_en=primary_entity_en)
         beats = anchor_beat_image_queries(beats, primary_entity_en=primary_entity_en)
+        beats = assign_stickv_stat_badges(beats, max_badges=2)
         return (
             title,
             beats,
@@ -1383,6 +1491,7 @@ def generate_stickv_script(
     all_beats = enforce_pose_diversity(_enforce_meaningful_boards(all_beats))
     all_beats = _ensure_balanced_pinned_photos(all_beats, primary_entity_en=primary_entity_en)
     all_beats = anchor_beat_image_queries(all_beats, primary_entity_en=primary_entity_en)
+    all_beats = assign_stickv_stat_badges(all_beats, max_badges=2)
     return (
         title,
         all_beats,

@@ -53,6 +53,7 @@ class StoryBeatSpec:
     orig_audio_mode: OrigAudioMode
     evidence_mode: EvidenceMode
     visual_focus: str = "general"
+    stat_callout: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,8 @@ class StoryPlan:
     central_subject: str = ""
     talking_head_cabin_shot_ids: tuple[str, ...] = ()
     era_year_hint: int | None = None
+    explicit_model_year: bool = False
+    numeric_consistency_violations: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,7 @@ class MediaBeatSpec:
     orig_audio_mode: OrigAudioMode = "duck"
     evidence_mode: EvidenceMode = "narration"
     wikimedia_credit: WikimediaCredit | None = None
+    stat_callout: str | None = None
 
 
 @dataclass(frozen=True)
